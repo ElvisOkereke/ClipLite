@@ -5,10 +5,11 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import type { Clip, ExportFormat } from "../../types";
 import { EXPORT_FORMATS } from "../../types";
-import { appName, displayTitle, groupByDay } from "../../library";
+import { appName, dayLabel, displayTitle } from "../../library";
 import { formatBytes, formatClock, formatLocalTime } from "../../format";
 import { InlineRename } from "./ClipCard";
 import type { ClipActions } from "./ClipMenu";
+import { releaseVideo } from "./media";
 
 /** Trim handles stay at least this far apart (seconds). */
 export const MIN_TRIM_SECS = 1;
@@ -33,6 +34,9 @@ interface Props {
 
 export const parseTags = (s: string) => s.split(",").map(t => t.trim()).filter(Boolean);
 
+/** About one handle width in px (styles.css `.scrub .handle`, plus a little slack). */
+const HANDLE_PX = 12;
+
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 const snap = (v: number) => Math.round(v * 10) / 10;
 
@@ -41,7 +45,9 @@ function TrimBar({ duration, start, end, playhead, onChange, onSeek }: {
   onChange(start: number, end: number): void; onSeek(t: number): void;
 }) {
   const track = useRef<HTMLDivElement>(null);
-  const drag = useRef<"start" | "end" | null>(null);
+  /** "pick": the handles overlap; the first move's direction chooses one. */
+  const drag = useRef<"start" | "end" | "pick" | null>(null);
+  const downX = useRef(0);
   const usable = duration >= MIN_TRIM_SECS;
   const pct = (t: number) => (duration > 0 ? (clamp(t, 0, duration) / duration) * 100 : 0);
   const timeAt = (clientX: number) => {
@@ -73,9 +79,21 @@ function TrimBar({ duration, start, end, playhead, onChange, onSeek }: {
       if (!usable) return;
       e.stopPropagation();
       e.currentTarget.setPointerCapture(e.pointerId);
-      drag.current = which;
+      // With the handles (nearly) on top of each other only one is grabbable,
+      // so let the drag direction decide: left moves start, right moves end.
+      const w = track.current?.getBoundingClientRect().width ?? 0;
+      const gapPx = duration > 0 ? ((end - start) / duration) * w : 0;
+      drag.current = gapPx < HANDLE_PX ? "pick" : which;
+      downX.current = e.clientX;
     },
-    onPointerMove: (e: PointerEvent<HTMLDivElement>) => { if (drag.current === which) move(which, timeAt(e.clientX)); },
+    onPointerMove: (e: PointerEvent<HTMLDivElement>) => {
+      if (drag.current === "pick") {
+        const dx = e.clientX - downX.current;
+        if (Math.abs(dx) < 2) return;
+        drag.current = dx < 0 ? "start" : "end";
+      }
+      if (drag.current === "start" || drag.current === "end") move(drag.current, timeAt(e.clientX));
+    },
     onPointerUp: () => { drag.current = null; },
     onPointerCancel: () => { drag.current = null; },
     onKeyDown: (e: KeyboardEvent<HTMLDivElement>) => {
@@ -154,6 +172,8 @@ export function DetailPanel(p: Props) {
 
   const outerRef = p.videoRef;
   const setVideo = useCallback((el: HTMLVideoElement | null) => {
+    // Unmounting (clip switched, panel closed): drop the file handle now.
+    if (!el) releaseVideo(localVideo.current);
     localVideo.current = el;
     if (typeof outerRef === "function") outerRef(el);
     else if (outerRef) (outerRef as { current: HTMLVideoElement | null }).current = el;
@@ -167,7 +187,7 @@ export function DetailPanel(p: Props) {
   const title = displayTitle(c, now);
   const trimmed = start > 0.05 || end < duration - 0.05;
   const canExport = !c.missing && duration >= MIN_TRIM_SECS && !exporting;
-  const saved = `${groupByDay([c], now)[0]?.label ?? ""} ${formatLocalTime(c.created_at, now)}`.trim();
+  const saved = `${dayLabel(c.created_at, now)} ${formatLocalTime(c.created_at, now)}`;
   const tags = parseTags(c.tags);
   const src = c.missing || p.suspended ? undefined : convertFileSrc(c.filepath);
 
@@ -177,7 +197,11 @@ export function DetailPanel(p: Props) {
   };
 
   return (
-    <aside className="detail" aria-label="Clip details">
+    <aside className="detail" aria-label="Clip details"
+      onKeyDown={e => {
+        // Esc closes the panel from anywhere inside it (inputs and menus handle their own Esc).
+        if (e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); p.onClose(); }
+      }}>
       <div className="detail-head">
         {p.renaming ? (
           <InlineRename className="detail-rename" initial={title}

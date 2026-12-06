@@ -388,14 +388,22 @@ input::placeholder { color: #5d6470; }
   content-visibility: auto; contain-intrinsic-size: auto 200px;
 }
 .clip-card:focus-visible { outline: none; }
-.clip-card:focus-visible .thumb { outline: 2px solid var(--accent); outline-offset: 2px; }
 .thumb {
   position: relative; aspect-ratio: 16 / 9; border-radius: var(--radius); overflow: hidden;
   border: 1px solid var(--line); background: var(--panel);
   transition: border-color 0.15s;
 }
 .clip-card:hover .thumb { border-color: #3a414d; }
-.clip-card.sel .thumb { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* Selection and focus rings sit inside the thumbnail: `content-visibility`
+   on the card clips anything painted outside it. Drawn by an overlay so the
+   image and preview video can't cover them. */
+.thumb::after {
+  content: ""; position: absolute; inset: 0; z-index: 3; pointer-events: none;
+  border-radius: inherit; box-shadow: none; transition: box-shadow 0.12s;
+}
+.clip-card.sel .thumb::after { box-shadow: inset 0 0 0 2px var(--accent); }
+.clip-card:focus-visible .thumb::after { box-shadow: inset 0 0 0 2px var(--accent), inset 0 0 0 4px rgba(6, 36, 49, 0.9); }
+.clip-card.sel:focus-visible .thumb::after { box-shadow: inset 0 0 0 3px var(--accent), inset 0 0 0 5px rgba(6, 36, 49, 0.9); }
 .thumb img, .thumb video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
 .thumb video { opacity: 0; transition: opacity 0.18s; background: #000; }
 .clip-card.playing .thumb video { opacity: 1; }

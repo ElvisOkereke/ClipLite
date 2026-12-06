@@ -1,10 +1,11 @@
 /** The clip grid, grouped by day, with one shared right-click menu. */
-import { useState, type KeyboardEvent, type MouseEvent } from "react";
+import { useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import * as ContextMenu from "@radix-ui/react-context-menu";
 import type { Clip } from "../../types";
 import type { DayGroup } from "../../library";
 import { ClipCard, type CardHandlers } from "./ClipCard";
 import { ClipMenuItems, type ClipActions } from "./ClipMenu";
+import { focusCard } from "./media";
 
 interface Props {
   /** Groups to show; a group with an empty label renders without a heading. */
@@ -56,6 +57,10 @@ function moveFocus(e: KeyboardEvent<HTMLDivElement>, byId: Map<number, Clip>, se
 
 export function ClipGrid({ groups, now, selectedId, previewId, renamingId, handlers, actions, byId }: Props) {
   const [menuClip, setMenuClip] = useState<Clip | null>(null);
+  const menuClipId = useRef<number | null>(null);
+  const renamingRef = useRef(renamingId); renamingRef.current = renamingId;
+  // Ungrouped (sorted by length or size): cards show their date.
+  const showDate = !groups.some(g => g.label);
   const firstId = groups[0]?.clips[0]?.id ?? null;
   const tabbableId = selectedId !== null && byId.has(selectedId) ? selectedId : firstId;
 
@@ -64,6 +69,7 @@ export function ClipGrid({ groups, now, selectedId, previewId, renamingId, handl
     const clip = card ? byId.get(Number(card.dataset.clipId)) : undefined;
     if (!clip) { e.preventDefault(); return; } // empty space: no menu (and no WebView menu)
     handlers.stopPreview(clip.id);
+    menuClipId.current = clip.id;
     setMenuClip(clip);
   };
 
@@ -85,6 +91,7 @@ export function ClipGrid({ groups, now, selectedId, previewId, renamingId, handl
                     tabbable={c.id === tabbableId}
                     previewing={c.id === previewId}
                     renaming={c.id === renamingId}
+                    showDate={showDate}
                     handlers={handlers}
                   />
                 ))}
@@ -94,7 +101,14 @@ export function ClipGrid({ groups, now, selectedId, previewId, renamingId, handl
         </div>
       </ContextMenu.Trigger>
       <ContextMenu.Portal>
-        <ContextMenu.Content className="menu" collisionPadding={8}>
+        <ContextMenu.Content className="menu" collisionPadding={8}
+          onCloseAutoFocus={e => {
+            // Radix would focus the trigger (the whole grid), which also blurs
+            // and cancels a rename just started from the menu. Return focus to
+            // the card instead, unless a rename input now owns it.
+            e.preventDefault();
+            if (renamingRef.current === null && menuClipId.current !== null) focusCard(menuClipId.current);
+          }}>
           {menuClip && <ClipMenuItems clip={menuClip} actions={actions} />}
         </ContextMenu.Content>
       </ContextMenu.Portal>

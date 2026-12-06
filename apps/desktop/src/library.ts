@@ -38,24 +38,39 @@ export function displayTitle(c: Clip, now: Date): string {
 
 const dayKey = (d: Date) => `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
 
+export const isSameLocalDay = (a: Date, b: Date) => dayKey(a) === dayKey(b);
+
+// Parsed once per clip object (rows are reused across refreshes, see mergeClips).
+const parsed = new WeakMap<Clip, Date>();
+/** The clip's stored UTC time as a Date (cached). */
+export function clipDate(c: Clip): Date {
+  let d = parsed.get(c);
+  if (!d) { d = parseSqliteUtc(c.created_at); parsed.set(c, d); }
+  return d;
+}
+
+function labelFor(d: Date, now: Date): string {
+  if (Number.isNaN(d.getTime())) return "Unknown date";
+  if (isSameLocalDay(d, now)) return "Today";
+  if (isSameLocalDay(d, new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1))) return "Yesterday";
+  return d.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" });
+}
+
+/** "Today", "Yesterday", or e.g. "Mon 1 Dec" for a stored UTC timestamp, in local time. */
+export const dayLabel = (utcSqlite: string, now: Date) => labelFor(parseSqliteUtc(utcSqlite), now);
+
 /** Groups by local calendar day, newest day first; order within a day is kept.
  *  Labels: "Today", "Yesterday", then e.g. "Mon 1 Dec". */
 export function groupByDay(clips: Clip[], now: Date): DayGroup[] {
-  const today = dayKey(now);
-  const yesterday = dayKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1));
   const groups = new Map<string, { label: string; start: number; clips: Clip[] }>();
   for (const c of clips) {
-    const d = parseSqliteUtc(c.created_at);
+    const d = clipDate(c);
     const valid = !Number.isNaN(d.getTime());
     const key = valid ? dayKey(d) : "?";
     let g = groups.get(key);
     if (!g) {
-      const label = !valid ? "Unknown date"
-        : key === today ? "Today"
-        : key === yesterday ? "Yesterday"
-        : d.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" });
       const start = valid ? new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() : -Infinity;
-      g = { label, start, clips: [] };
+      g = { label: labelFor(d, now), start, clips: [] };
       groups.set(key, g);
     }
     g.clips.push(c);
@@ -63,6 +78,23 @@ export function groupByDay(clips: Clip[], now: Date): DayGroup[] {
   return [...groups.values()]
     .sort((a, b) => b.start - a.start)
     .map(({ label, clips }) => ({ label, clips }));
+}
+
+const sameRow = (a: Clip, b: Clip) =>
+  (Object.keys(b) as (keyof Clip)[]).every(k => a[k] === b[k]) && Object.keys(a).length === Object.keys(b).length;
+
+/** The new list, reusing the previous object for every unchanged row (and the
+ *  previous array when nothing changed), so memoized cards don't re-render. */
+export function mergeClips(prev: Clip[], next: Clip[]): Clip[] {
+  const old = new Map(prev.map(c => [c.id, c]));
+  let same = prev.length === next.length;
+  const out = next.map((n, i) => {
+    const o = old.get(n.id);
+    const keep = o !== undefined && sameRow(o, n) ? o : n;
+    if (keep !== prev[i]) same = false;
+    return keep;
+  });
+  return same ? prev : out;
 }
 
 function matchesView(c: Clip, view: LibraryViewKind): boolean {
@@ -86,7 +118,7 @@ export function filterClips(clips: Clip[], f: ClipFilter): Clip[] {
 }
 
 const time = (c: Clip) => {
-  const t = parseSqliteUtc(c.created_at).getTime();
+  const t = clipDate(c).getTime();
   return Number.isNaN(t) ? -Infinity : t;
 };
 

@@ -3,7 +3,7 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import type { Clip, ClipKind } from "../../types";
-import { displayTitle } from "../../library";
+import { dayLabel, displayTitle } from "../../library";
 import { formatBytes, formatClock, formatLocalTime } from "../../format";
 
 /** Hover this long before the preview starts. */
@@ -30,6 +30,8 @@ interface Props {
   tabbable: boolean;
   previewing: boolean;
   renaming: boolean;
+  /** The grid isn't grouped by day: show the date in the facts. */
+  showDate: boolean;
   handlers: CardHandlers;
 }
 
@@ -64,12 +66,13 @@ export function InlineRename({ initial, className, onSave, onCancel }: {
         if (e.key === "Enter") { e.preventDefault(); finish(true); }
         else if (e.key === "Escape") { e.preventDefault(); finish(false); }
       }}
-      onBlur={() => finish(true)}
+      // Alt-tabbing away mid-rename blurs too; that must not commit.
+      onBlur={() => { if (document.hasFocus()) finish(true); }}
     />
   );
 }
 
-function ClipCardImpl({ clip: c, now, selected, tabbable, previewing, renaming, handlers: h }: Props) {
+function ClipCardImpl({ clip: c, now, selected, tabbable, previewing, renaming, showDate, handlers: h }: Props) {
   const [thumbFailed, setThumbFailed] = useState(false);
   const [videoFailed, setVideoFailed] = useState(false);
   const [playing, setPlaying] = useState(false);
@@ -82,7 +85,8 @@ function ClipCardImpl({ clip: c, now, selected, tabbable, previewing, renaming, 
   useEffect(() => () => window.clearTimeout(timer.current), []);
 
   const title = displayTitle(c, now);
-  const facts = [formatLocalTime(c.created_at, now)];
+  const time = formatLocalTime(c.created_at, now);
+  const facts = [showDate ? `${dayLabel(c.created_at, now)} ${time}` : time];
   if (c.width > 0 && c.height > 0) facts.push(`${c.width}×${c.height}`);
   if (c.filesize_b > 0) facts.push(formatBytes(c.filesize_b));
 
@@ -93,7 +97,8 @@ function ClipCardImpl({ clip: c, now, selected, tabbable, previewing, renaming, 
       className={`clip-card${selected ? " sel" : ""}${c.missing ? " missing" : ""}${playing ? " playing" : ""}`}
       role="option"
       aria-selected={selected}
-      aria-label={`${title}, ${KIND_LABEL[c.kind]}, ${formatClock(c.duration_s)}${c.missing ? ", file missing" : ""}`}
+      aria-label={`${title}, ${KIND_LABEL[c.kind]}, ${formatClock(c.duration_s)}`
+        + `${c.favorite ? ", favorite" : ""}${c.missing ? ", file missing" : ""}`}
       tabIndex={tabbable ? 0 : -1}
       data-clip-id={c.id}
       onClick={() => h.select(c)}
@@ -120,6 +125,7 @@ function ClipCardImpl({ clip: c, now, selected, tabbable, previewing, renaming, 
         {previewing && canPreview && (
           <video
             ref={h.previewRef}
+            data-preview-id={c.id}
             src={convertFileSrc(c.filepath)}
             muted loop autoPlay playsInline preload="auto"
             disablePictureInPicture
@@ -137,7 +143,7 @@ function ClipCardImpl({ clip: c, now, selected, tabbable, previewing, renaming, 
           />
         )}
         <span className="kind">{KIND_LABEL[c.kind]}</span>
-        {c.favorite && <span className="fav" aria-label="Favorite">★</span>}
+        {c.favorite && <span className="fav" aria-hidden>★</span>}
         <span className="dur">{formatClock(c.duration_s)}</span>
         {c.missing && <div className="missing-veil">File missing</div>}
         {previewing && canPreview && <span className="progress" ref={bar} />}

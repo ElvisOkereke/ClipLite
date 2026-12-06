@@ -10,14 +10,16 @@ interface Props {
   busy: boolean;
   onChoose(mode: RemoveMode): void;
   onCancel(): void;
+  /** Where focus goes on close (Radix would return it to the trigger). */
+  onCloseAutoFocus(e: Event): void;
 }
 
-export function ConfirmDelete({ title, missing, busy, onChoose, onCancel }: Props) {
+export function ConfirmDelete({ title, missing, busy, onChoose, onCancel, onCloseAutoFocus }: Props) {
   return (
     <Dialog.Root open={title !== null} onOpenChange={o => { if (!o && !busy) onCancel(); }}>
       <Dialog.Portal>
         <Dialog.Overlay className="sheet-overlay confirm-overlay" />
-        <Dialog.Content className="confirm" role="alertdialog">
+        <Dialog.Content className="confirm" role="alertdialog" onCloseAutoFocus={onCloseAutoFocus}>
           <Dialog.Title className="confirm-title">Delete “{title}”?</Dialog.Title>
           <Dialog.Description className="confirm-text">
             {missing

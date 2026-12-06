@@ -8,7 +8,8 @@ import {
 } from "../api";
 import type { Clip, ExportFormat, FolderUsage, RemoveMode } from "../types";
 import {
-  counts as countClips, displayTitle, filterClips, groupByDay, sortClips, type DayGroup, type SortKey,
+  counts as countClips, displayTitle, filterClips, groupByDay, isSameLocalDay, mergeClips, sortClips,
+  type DayGroup, type SortKey,
 } from "../library";
 import { formatClock } from "../format";
 import { splitDisplay } from "../hotkeys";
@@ -20,6 +21,7 @@ import type { CardHandlers } from "./library/ClipCard";
 import type { ClipActions } from "./library/ClipMenu";
 import { DetailPanel } from "./library/DetailPanel";
 import { ConfirmDelete } from "./library/ConfirmDelete";
+import { focusCard, releaseVideo } from "./library/media";
 
 interface Props {
   /** Bound shortcuts (for the empty-library hint). */
@@ -37,14 +39,6 @@ const SORTS: { key: SortKey; label: string }[] = [
 /** Events after which the clip list may have changed. "library-changed"
  *  follows "replay-saved" once the new row (and thumbnail) exist. */
 const REFRESH_EVENTS = ["replay-saved", "recording-finished", "library-changed"];
-
-/** Let go of a file shown in a `<video>` so Windows can rename or delete it. */
-function releaseVideo(v: HTMLVideoElement | null) {
-  if (!v) return;
-  v.pause();
-  v.src = "";
-  v.load();
-}
 
 /** Typing targets and controls keep their own keys; a modal owns the keyboard. */
 const OWN_KEYS = "input, textarea, select, button, a, video, [role=slider], [role=menu], [role=menuitem], [contenteditable=true]";
@@ -105,7 +99,12 @@ export function LibraryView({ hotkeys, bufferSecs }: Props) {
     const n = ++seq.current;
     const [c, s] = await Promise.allSettled([getClips(), storageSummary()]);
     if (n !== seq.current) return; // a newer refresh started; its answer wins
-    if (c.status === "fulfilled") { setClips(c.value); setNow(new Date()); }
+    if (c.status === "fulfilled") {
+      setClips(prev => mergeClips(prev, c.value));
+      // Only a new local day changes labels; keeping `now` stable lets cards skip rendering.
+      const t = new Date();
+      setNow(prev => (isSameLocalDay(prev, t) ? prev : t));
+    }
     else toast({ title: "Couldn't load the library", detail: String(c.reason), kind: "error" });
     if (s.status === "fulfilled") setStorage(s.value);
     setLoaded(true);
@@ -125,11 +124,17 @@ export function LibraryView({ hotkeys, bufferSecs }: Props) {
     };
   }, [refresh]);
 
+  /** An optimistic local change: answers of refreshes already in flight are stale. */
+  const invalidate = () => { seq.current++; };
+
   // ── Derived ───────────────────────────────────────────────────────────────
   const byId = useMemo(() => new Map(clips.map(c => [c.id, c])), [clips]);
   const selected = selectedId !== null ? byId.get(selectedId) ?? null : null;
   const totals = useMemo(() => countClips(clips), [clips]);
   const visible = useMemo(() => sortClips(filterClips(clips, { ...nav, query }), sort), [clips, nav, query, sort]);
+  const visibleRef = useRef(visible); visibleRef.current = visible;
+  const navRef = useRef(nav); navRef.current = nav;
+  const queryRef = useRef(query); queryRef.current = query;
   const groups: DayGroup[] = useMemo(
     () => (sort === "newest" ? groupByDay(visible, now) : [{ label: "", clips: visible }]),
     [visible, sort, now],
@@ -164,22 +169,32 @@ export function LibraryView({ hotkeys, bufferSecs }: Props) {
     release(c.id);
     try {
       const updated = await renameClip(c.id, title);
+      invalidate();
       setClips(cs => cs.map(x => (x.id === updated.id ? updated : x)));
       toast({ title: "Renamed", detail: updated.filename, kind: "success" });
     } catch (e) {
       fail("Couldn't rename the clip")(e);
     } finally {
       setSuspendedId(null);
+      focusCard(c.id);
       void refresh();
     }
   };
 
+  /** Where focus goes when the delete dialog closes. */
+  const focusAfterDelete = useRef<number | null>(null);
   const remove = async (c: Clip, mode: RemoveMode) => {
     setDeleteBusy(true);
     release(c.id);
+    // The next card (or the previous one, if this was the last) takes over.
+    const i = visibleRef.current.findIndex(x => x.id === c.id);
+    const neighbour = i < 0 ? undefined : visibleRef.current[i + 1] ?? visibleRef.current[i - 1];
     try {
       await removeClip(c.id, mode);
-      if (selectedIdRef.current === c.id) setSelectedId(null);
+      invalidate();
+      setClips(cs => cs.filter(x => x.id !== c.id));
+      if (neighbour) { setSelectedId(neighbour.id); focusAfterDelete.current = neighbour.id; focusCard(neighbour.id); }
+      else { setSelectedId(null); focusAfterDelete.current = null; }
       toast({
         title: mode === "recycle" ? "Moved to the Recycle Bin" : "Removed from library",
         detail: displayTitle(c, new Date()),
@@ -216,18 +231,29 @@ export function LibraryView({ hotkeys, bufferSecs }: Props) {
     trim: c => setSelectedId(c.id),
     toggleFavorite: c => {
       const fav = !c.favorite;
+      invalidate();
       setClips(cs => cs.map(x => (x.id === c.id ? { ...x, favorite: fav } : x)));
       setFavorite(c.id, fav)
-        .catch(e => { fail("Couldn't update favorites")(e); void refresh(); });
+        .catch(fail("Couldn't update favorites"))
+        .finally(() => void refresh());
     },
-    askDelete: c => setDeleting(c),
+    askDelete: c => { focusAfterDelete.current = c.id; setDeleting(c); },
     removeFromLibrary: c => void remove(c, "library"),
   };
 
   const onExport = async (c: Clip, start: number, end: number, format: ExportFormat) => {
     try {
       const out = await exportClip(c.id, start, end, format);
-      toast({ title: "Exported", detail: out.filename, kind: "success" });
+      invalidate();
+      setClips(cs => [out, ...cs.filter(x => x.id !== out.id)]);
+      // Show the new clip, even if the current filter would hide it.
+      if (filterClips([out], { ...navRef.current, query: queryRef.current }).length === 0) {
+        setNav({ view: "all" });
+        setQuery("");
+      }
+      setSelectedId(out.id);
+      focusCard(out.id);
+      toast({ title: "Exported", detail: out.title ?? out.filename, kind: "success" });
     } catch (e) {
       fail("Export failed")(e);
     } finally {
@@ -237,22 +263,33 @@ export function LibraryView({ hotkeys, bufferSecs }: Props) {
 
   const onTagsChange = async (c: Clip, tags: string[]) => {
     const joined = tags.join(", ");
+    invalidate();
     setClips(cs => cs.map(x => (x.id === c.id ? { ...x, tags: joined } : x)));
     try { await updateClipTags(c.id, joined); }
-    catch (e) { fail("Couldn't save the tags")(e); void refresh(); }
+    catch (e) { fail("Couldn't save the tags")(e); }
+    finally { void refresh(); }
   };
 
   // Cards are memoized: hand them one stable object that calls the latest code.
-  const latest = useRef({ actions, commitRename });
-  latest.current = { actions, commitRename };
+  const latest = useRef({ actions, commitRename, closePanel: () => {} });
+  latest.current = { actions, commitRename, closePanel: () => closePanel() };
   const handlers: CardHandlers = useMemo(() => ({
     select: c => setSelectedId(c.id),
     open: c => latest.current.actions.open(c),
     startPreview,
     stopPreview,
-    previewRef: el => { previewVideo.current = el; },
+    previewRef: el => {
+      if (el) { previewVideo.current = el; return; }
+      // The preview video unmounted (card filtered out, list refreshed, error):
+      // release its file, and forget it unless another card already took over.
+      const old = previewVideo.current;
+      previewVideo.current = null;
+      if (!old) return;
+      releaseVideo(old);
+      if (Number(old.dataset.previewId) === previewIdRef.current) setPreviewId(null);
+    },
     commitRename: (c, t) => void latest.current.commitRename(c, t),
-    cancelRename: () => setRenaming(null),
+    cancelRename: () => setRenaming(r => { if (r) focusCard(r.id); return null; }),
   }), [startPreview, stopPreview]);
 
   // ── Keyboard: the focused card, else the selected clip ────────────────────
@@ -269,7 +306,7 @@ export function LibraryView({ hotkeys, bufferSecs }: Props) {
       const plain = !e.ctrlKey && !e.altKey && !e.metaKey;
       const ctrl = e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey;
       const k = e.key.toLowerCase();
-      if (plain && e.key === "Escape" && selectedIdRef.current !== null) setSelectedId(null);
+      if (plain && e.key === "Escape" && selectedIdRef.current !== null) latest.current.closePanel();
       else if (plain && e.key === " " && card) setSelectedId(clip.id);
       else if (plain && e.key === "Delete") setDeleting(clip);
       else if (clip.missing) return; // only "Remove from library" applies
@@ -287,7 +324,12 @@ export function LibraryView({ hotkeys, bufferSecs }: Props) {
     return () => window.removeEventListener("keydown", onKey);
   }, [byId, selected]);
 
-  const closePanel = () => { setSelectedId(null); if (renaming?.where === "panel") setRenaming(null); };
+  const closePanel = () => {
+    const id = selectedIdRef.current;
+    setSelectedId(null);
+    if (renaming?.where === "panel") setRenaming(null);
+    if (id !== null) focusCard(id);
+  };
   const filtered = nav.view !== "all" || nav.app !== undefined || nav.folder !== undefined || query.trim() !== "";
 
   return (
@@ -347,7 +389,7 @@ export function LibraryView({ hotkeys, bufferSecs }: Props) {
           actions={actions}
           renaming={renaming?.where === "panel" && renaming.id === selected.id}
           onCommitRename={(c, t) => void commitRename(c, t)}
-          onCancelRename={() => setRenaming(null)}
+          onCancelRename={handlers.cancelRename}
           videoRef={panelVideo}
           suspended={suspendedId === selected.id}
           onPlay={() => { if (previewIdRef.current !== null) stopPreview(previewIdRef.current); }}
@@ -363,6 +405,10 @@ export function LibraryView({ hotkeys, bufferSecs }: Props) {
         busy={deleteBusy}
         onChoose={mode => { if (deleting) void remove(deleting, mode); }}
         onCancel={() => setDeleting(null)}
+        onCloseAutoFocus={e => {
+          e.preventDefault(); // Radix would refocus a menu or button that may be gone
+          if (focusAfterDelete.current !== null) focusCard(focusAfterDelete.current);
+        }}
       />
     </div>
   );

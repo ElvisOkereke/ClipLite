@@ -1,5 +1,7 @@
 import { describe, it, expect } from "vitest";
-import { counts, displayTitle, filterClips, groupByDay, parentDir, sortClips } from "./library";
+import {
+  counts, dayLabel, displayTitle, filterClips, groupByDay, isSameLocalDay, mergeClips, parentDir, sortClips,
+} from "./library";
 import type { Clip } from "./types";
 
 /** SQLite `datetime('now')` text (UTC, no zone) for a given instant. */
@@ -32,7 +34,7 @@ function clip(p: Partial<Clip> = {}): Clip {
 
 const sameLocalDay = (a: Date, b: Date) =>
   a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
-const dayLabel = (d: Date) => d.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" });
+const shortDate = (d: Date) => d.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" });
 
 describe("groupByDay", () => {
   // Built from local Date parts, so the test holds in any zone.
@@ -41,7 +43,7 @@ describe("groupByDay", () => {
   it("puts a stored UTC time in the local day it maps to", () => {
     const at = new Date("2026-12-06T04:30:00Z");
     const yesterday = new Date(2026, 11, 5, 12, 0);
-    const expected = sameLocalDay(at, now) ? "Today" : sameLocalDay(at, yesterday) ? "Yesterday" : dayLabel(at);
+    const expected = sameLocalDay(at, now) ? "Today" : sameLocalDay(at, yesterday) ? "Yesterday" : shortDate(at);
     const groups = groupByDay([clip({ created_at: "2026-12-06 04:30:00" })], now);
     expect(groups.map(g => g.label)).toEqual([expected]);
   });
@@ -77,7 +79,7 @@ describe("groupByDay", () => {
     const c3b = clip({ created_at: sqliteUtc(d3b) });
     const ct = clip({ created_at: sqliteUtc(today) });
     const groups = groupByDay([c1, c3a, ct, c3b], now);
-    expect(groups.map(g => g.label)).toEqual(["Today", dayLabel(d3a), dayLabel(d1)]);
+    expect(groups.map(g => g.label)).toEqual(["Today", shortDate(d3a), shortDate(d1)]);
     expect(groups[1].clips).toEqual([c3a, c3b]);
   });
 });
@@ -171,5 +173,47 @@ describe("parentDir", () => {
   it("drops the last path component, either slash", () => {
     expect(parentDir("C:\\Clips\\a.mp4")).toBe("C:\\Clips");
     expect(parentDir("C:/Clips/sub/a.mp4")).toBe("C:/Clips/sub");
+  });
+});
+
+describe("mergeClips", () => {
+  it("keeps the old object for an unchanged row, so memoized cards skip rendering", () => {
+    const a = clip({ title: "a" });
+    const b = clip({ title: "b" });
+    const next = mergeClips([a, b], [{ ...a }, { ...b, favorite: true }]);
+    expect(next[0]).toBe(a);
+    expect(next[1]).not.toBe(b);
+    expect(next[1].favorite).toBe(true);
+  });
+  it("follows the new list's order and membership", () => {
+    const a = clip();
+    const b = clip();
+    const c = clip();
+    const next = mergeClips([a, b], [{ ...c }, { ...a }]);
+    expect(next.map(x => x.id)).toEqual([c.id, a.id]);
+    expect(next[1]).toBe(a);
+  });
+  it("returns the previous array when nothing changed", () => {
+    const a = clip();
+    const prev = [a];
+    expect(mergeClips(prev, [{ ...a }])).toBe(prev);
+  });
+});
+
+describe("dayLabel", () => {
+  const now = new Date(2026, 11, 6, 10, 0);
+  it("Today, Yesterday, then the short date", () => {
+    const older = new Date(2026, 11, 1, 9, 0);
+    expect(dayLabel(sqliteUtc(new Date(2026, 11, 6, 0, 5)), now)).toBe("Today");
+    expect(dayLabel(sqliteUtc(new Date(2026, 11, 5, 23, 55)), now)).toBe("Yesterday");
+    expect(dayLabel(sqliteUtc(older), now)).toBe(
+      older.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" }));
+  });
+});
+
+describe("sameLocalDay", () => {
+  it("compares local calendar days", () => {
+    expect(isSameLocalDay(new Date(2026, 11, 6, 0, 1), new Date(2026, 11, 6, 23, 59))).toBe(true);
+    expect(isSameLocalDay(new Date(2026, 11, 6, 0, 1), new Date(2026, 11, 5, 23, 59))).toBe(false);
   });
 });
