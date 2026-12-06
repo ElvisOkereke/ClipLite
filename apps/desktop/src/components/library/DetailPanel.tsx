@@ -200,7 +200,8 @@ export function DetailPanel(p: Props) {
     <aside className="detail" aria-label="Clip details"
       onKeyDown={e => {
         // Esc closes the panel from anywhere inside it (inputs and menus handle their own Esc).
-        if (e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); p.onClose(); }
+        // In fullscreen, Esc only leaves fullscreen.
+        if (e.key === "Escape" && !e.defaultPrevented && !document.fullscreenElement) { e.preventDefault(); p.onClose(); }
       }}>
       <div className="detail-head">
         {p.renaming ? (

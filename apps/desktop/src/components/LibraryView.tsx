@@ -83,6 +83,7 @@ export function LibraryView({ hotkeys, bufferSecs }: Props) {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [previewId, setPreviewId] = useState<number | null>(null);
   const [renaming, setRenaming] = useState<{ id: number; where: "card" | "panel" } | null>(null);
+  const renamingRef = useRef(renaming); renamingRef.current = renaming;
   const [deleting, setDeleting] = useState<Clip | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   /** A clip whose file is being renamed or deleted: no `<video>` may hold it. */
@@ -176,7 +177,7 @@ export function LibraryView({ hotkeys, bufferSecs }: Props) {
       fail("Couldn't rename the clip")(e);
     } finally {
       setSuspendedId(null);
-      focusCard(c.id);
+      focusCard(c.id, true);
       void refresh();
     }
   };
@@ -193,8 +194,14 @@ export function LibraryView({ hotkeys, bufferSecs }: Props) {
       await removeClip(c.id, mode);
       invalidate();
       setClips(cs => cs.filter(x => x.id !== c.id));
-      if (neighbour) { setSelectedId(neighbour.id); focusAfterDelete.current = neighbour.id; focusCard(neighbour.id); }
-      else { setSelectedId(null); focusAfterDelete.current = null; }
+      if (selectedIdRef.current === c.id) {
+        // The selected clip went: the next one takes over the selection.
+        setSelectedId(neighbour?.id ?? null);
+      }
+      // Focus moves to where the deleted card was; the selection is otherwise kept.
+      focusAfterDelete.current = neighbour?.id ?? selectedIdRef.current;
+      if (focusAfterDelete.current !== null && focusAfterDelete.current !== c.id) focusCard(focusAfterDelete.current);
+      else focusAfterDelete.current = null;
       toast({
         title: mode === "recycle" ? "Moved to the Recycle Bin" : "Removed from library",
         detail: displayTitle(c, new Date()),
@@ -289,7 +296,11 @@ export function LibraryView({ hotkeys, bufferSecs }: Props) {
       if (Number(old.dataset.previewId) === previewIdRef.current) setPreviewId(null);
     },
     commitRename: (c, t) => void latest.current.commitRename(c, t),
-    cancelRename: () => setRenaming(r => { if (r) focusCard(r.id); return null; }),
+    cancelRename: () => {
+      const r = renamingRef.current;
+      setRenaming(null);
+      if (r) focusCard(r.id, true);
+    },
   }), [startPreview, stopPreview]);
 
   // ── Keyboard: the focused card, else the selected clip ────────────────────
@@ -306,9 +317,9 @@ export function LibraryView({ hotkeys, bufferSecs }: Props) {
       const plain = !e.ctrlKey && !e.altKey && !e.metaKey;
       const ctrl = e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey;
       const k = e.key.toLowerCase();
-      if (plain && e.key === "Escape" && selectedIdRef.current !== null) latest.current.closePanel();
+      if (plain && e.key === "Escape") { if (selectedIdRef.current !== null && !document.fullscreenElement) latest.current.closePanel(); }
       else if (plain && e.key === " " && card) setSelectedId(clip.id);
-      else if (plain && e.key === "Delete") setDeleting(clip);
+      else if (plain && e.key === "Delete") a.askDelete(clip);
       else if (clip.missing) return; // only "Remove from library" applies
       else if (plain && e.key === "Enter") a.open(clip);
       else if (ctrl && k === "e") a.reveal(clip);
