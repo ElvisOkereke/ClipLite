@@ -75,7 +75,7 @@ All hotkeys are configurable in Settings → Hotkeys; press Save in the panel to
 - Don't add `hwdownload` to the NVENC pipeline — it caps at ~18fps at 1440p.
 - Don't use dshow for mic capture in FFmpeg — it causes the same GPU kernel lock stalls as NVIDIA audio.
 - Don't call `detectHwEncoder()` from a component that remounts — it spawns FFmpeg each time. `App.tsx` calls it once.
-- Don't poll `getRecordingStatus()` more often than every 5s during recording — it adds GPU scheduler pressure.
+- Recording status is polled every 3 s by `useCapture` (capture.ts); avoid adding faster polling elsewhere — it adds IPC and GPU scheduler pressure.
 - Don't use `std::env::temp_dir()` for named pipe paths — may return an 8.3 short path FFmpeg can't open.
 - Don't hardcode audio sample rate as 44100 — read from `IAudioClient::GetMixFormat().nSamplesPerSec`.
 
