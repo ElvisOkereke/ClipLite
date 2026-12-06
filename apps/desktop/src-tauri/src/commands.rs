@@ -963,7 +963,7 @@ pub(crate) fn export_output_path(
 /// any library row (compared without case), so a stale row never collides.
 pub(crate) fn export_target(conn: &rusqlite::Connection, source: &std::path::Path, format: &str) -> PathBuf {
     export_output_path(source, format, |p| {
-        p.exists() || library::path_taken(conn, p, None).unwrap_or(true)
+        p.exists() || library::path_taken(conn, p, None).unwrap_or(false)
     })
 }
 

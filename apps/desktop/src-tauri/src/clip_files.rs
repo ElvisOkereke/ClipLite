@@ -131,7 +131,7 @@ pub fn rename_clip_in(
     // The clip's own file is not "taken", so a case-only change is a rename.
     let is_self = |p: &Path| p.as_os_str().eq_ignore_ascii_case(from.as_os_str());
     let taken = |p: &Path| {
-        !is_self(p) && (p.exists() || library::path_taken(conn, p, Some(clip_id)).unwrap_or(true))
+        !is_self(p) && (p.exists() || library::path_taken(conn, p, Some(clip_id)).unwrap_or(false))
     };
     let to = unique_path(dir, &sanitize_title(typed), &ext, taken);
 
