@@ -6,7 +6,7 @@ import { LibraryView } from "./components/LibraryView";
 import { SettingsView } from "./components/SettingsView";
 import { TopBar } from "./components/TopBar";
 import { AudioSettings, useAudioDevices } from "./components/AudioSettings";
-import { ToastProvider, statusToToast, useToast } from "./components/Toasts";
+import { ToastProvider, useToast } from "./components/Toasts";
 import { useCapture } from "./capture";
 
 import { getSettings, saveSettings, applyHotkeys, detectHwEncoder, applyCaptureSettings } from "./api";
@@ -162,14 +162,13 @@ function Shell() {
   }, [settingsLoaded, audio]);
 
   const capture = useCapture({ settings, hwEncoder, audio: audio.config });
-  const onStatus = useCallback((msg: string) => toast(statusToToast(msg)), [toast]);
 
   return (
     <div className="shell">
       <TopBar capture={capture} hotkeys={settings.hotkeys} onOpenSettings={() => goTo("settings")} />
 
       <main className="main">
-        <LibraryView onStatus={onStatus} />
+        <LibraryView hotkeys={settings.hotkeys} bufferSecs={capture.bufferTargetSecs} />
       </main>
 
       <Dialog.Root open={view === "settings"} onOpenChange={o => goTo(o ? "settings" : "library")}>

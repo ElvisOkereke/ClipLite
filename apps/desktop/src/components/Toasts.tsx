@@ -77,8 +77,3 @@ export function useToast() {
   if (!toast) throw new Error("useToast must be used inside <ToastProvider>");
   return useMemo(() => ({ toast }), [toast]);
 }
-
-/** Adapter for older components that report a one-line status string. */
-export function statusToToast(msg: string): ToastInput {
-  return { title: msg, kind: /error|failed|cannot|could not|invalid/i.test(msg) ? "error" : "info" };
-}

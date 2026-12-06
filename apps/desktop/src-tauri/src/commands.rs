@@ -344,16 +344,25 @@ fn apply_ring_limits(app: &AppHandle, settings: &Settings) {
 }
 
 /// Add a finished clip (`kind` = `"recording"` or `"replay"`) to the library
-/// and make its thumbnail, off the calling thread.
-fn add_clip_in_background(path: &str, kind: &'static str, app: Option<String>) {
+/// and make its thumbnail, off the calling thread. `done_event`, if any, is
+/// emitted with the path once the row (and its thumbnail) exist, so the
+/// library can refresh.
+fn add_clip_in_background(
+    handle: &AppHandle, path: &str, kind: &'static str, source: Option<String>,
+    done_event: Option<&'static str>,
+) {
     if path.is_empty() || !std::path::Path::new(path).exists() {
         return;
     }
     let p = path.to_string();
+    let handle = handle.clone();
     std::thread::spawn(move || {
         if let Ok(meta) = probe_file(&p) {
-            if let Ok(clip) = library::add_clip_to_db(&p, &meta, kind, app.as_deref(), None) {
+            if let Ok(clip) = library::add_clip_to_db(&p, &meta, kind, source.as_deref(), None) {
                 attach_thumbnail(&p, clip.id);
+                if let Some(ev) = done_event {
+                    handle.emit(ev, &p).ok();
+                }
             }
         }
     });
@@ -378,13 +387,13 @@ fn recording_finished(app: &AppHandle, path: Option<&str>) {
     };
     tray::set_recording_state(app, false);
     if let Some(p) = path {
-        add_clip_in_background(p, "recording", source);
+        add_clip_in_background(app, p, "recording", source, Some("recording-finished"));
     }
 }
 
 /// `source`: the app captured when the save was requested.
 fn replay_saved(app: &AppHandle, path: &str, source: Option<String>) {
-    add_clip_in_background(path, "replay", source);
+    add_clip_in_background(app, path, "replay", source, Some("library-changed"));
     let filename = std::path::Path::new(path)
         .file_name().unwrap_or_default()
         .to_string_lossy().to_string();

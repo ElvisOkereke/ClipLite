@@ -25,7 +25,7 @@ function Tip({ label, children }: { label: ReactNode; children: ReactElement }) 
 }
 
 /** Display string of the bound `replay_save` shortcut, or "" when unbound/invalid. */
-function useSaveShortcut(hotkeys: Record<string, string>): string {
+export function useSaveShortcut(hotkeys: Record<string, string>): string {
   const [display, setDisplay] = useState("");
   useEffect(() => {
     let current = true;
