@@ -136,8 +136,15 @@ pub fn spawn_poller(app: tauri::AppHandle) {
                         if !p.own && p.elevation == Elevation::Unknown {
                             log::debug!("foreground elevation unknown ({}); no notice", p.exe);
                         }
-                        if !p.own && !p.path.is_empty() {
-                            *last_app.0.lock().unwrap() = Some(crate::source_app::app_info(&p.path));
+                        use crate::source_app::Kind;
+                        let path = Some(p.path.as_str()).filter(|s| !s.is_empty());
+                        match crate::source_app::classify(p.own, &win::window_class(key.0), path) {
+                            Kind::App => {
+                                *last_app.0.lock().unwrap() = Some(crate::source_app::app_info(&p.path));
+                            }
+                            // No app is focused (or it cannot be read): never keep a stale one.
+                            Kind::Desktop | Kind::Unknown => *last_app.0.lock().unwrap() = None,
+                            Kind::Own | Kind::Denied => {}
                         }
                         last = Some((key, p.clone()));
                         Some(p)
@@ -165,16 +172,16 @@ pub fn spawn_poller(app: tauri::AppHandle) {
 #[cfg(not(windows))]
 pub fn spawn_poller(_app: tauri::AppHandle) {}
 
-/// The foreground window's process now: `(is_clip_lite, full exe path if readable)`.
+/// The foreground window now: `(is_clip_lite, window class, full exe path if readable)`.
 #[cfg(windows)]
-pub fn foreground_exe() -> Option<(bool, Option<String>)> {
-    let (_, pid) = win::foreground_window()?;
+pub fn foreground_now() -> Option<(bool, String, Option<String>)> {
+    let (hwnd, pid) = win::foreground_window()?;
     let p = win::probe_process(pid);
-    Some((p.own, Some(p.path).filter(|s| !s.is_empty())))
+    Some((p.own, win::window_class(hwnd), Some(p.path).filter(|s| !s.is_empty())))
 }
 
 #[cfg(not(windows))]
-pub fn foreground_exe() -> Option<(bool, Option<String>)> {
+pub fn foreground_now() -> Option<(bool, String, Option<String>)> {
     None
 }
 
@@ -190,7 +197,8 @@ mod win {
         GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
         PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId};
 
     #[derive(Clone)]
     pub struct FgProcess {
@@ -248,6 +256,13 @@ mod win {
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             (pid != 0).then_some((hwnd.0 as isize, pid))
         }
+    }
+
+    /// Window class name of a handle from [`foreground_window`].
+    pub fn window_class(hwnd: isize) -> String {
+        let mut buf = [0u16; 256];
+        let n = unsafe { GetClassNameW(HWND(hwnd as *mut _), &mut buf) };
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
     }
 
     /// Elevation and exe name of `pid`. ClipLite itself is not probed.

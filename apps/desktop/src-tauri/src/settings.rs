@@ -202,10 +202,11 @@ impl Settings {
     fn apply_template(&self, template: &str, now: &chrono::DateTime<chrono::Local>, app: Option<&str>) -> String {
         let app = crate::clip_files::sanitize_title(app.unwrap_or("Desktop"));
         template
-            .replace("{app}",      &app)
             .replace("{datetime}", &now.format("%Y%m%d_%H%M%S").to_string())
             .replace("{date}",     &now.format("%Y%m%d").to_string())
             .replace("{time}",     &now.format("%H%M%S").to_string())
+            // Last: an app name containing "{date}" must stay literal.
+            .replace("{app}",      &app)
     }
 }
 
@@ -381,5 +382,6 @@ mod tests {
         assert!(name(Some("Valorant")).starts_with("Valorant_"));
         assert!(name(None).starts_with("Desktop_"));
         assert!(name(Some("A/B: C")).starts_with("AB C_"));
+        assert!(name(Some("{time}")).starts_with("{time}_"));
     }
 }
