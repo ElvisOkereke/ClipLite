@@ -202,6 +202,17 @@ pub fn update_name(conn: &Connection, clip_id: i64, filename: &str, filepath: &s
     Ok(())
 }
 
+/// A row other than `except_id` already uses `path` (compared without case,
+/// as Windows does; SQLite's NOCASE folds ASCII letters only).
+pub fn path_taken(conn: &Connection, path: &Path, except_id: Option<i64>) -> Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM clips WHERE filepath = ?1 COLLATE NOCASE AND id IS NOT ?2",
+        params![path.to_string_lossy(), except_id],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
 pub fn delete_row(conn: &Connection, clip_id: i64) -> Result<()> {
     conn.execute("DELETE FROM clips WHERE id = ?1", params![clip_id])?;
     Ok(())
@@ -411,6 +422,15 @@ mod tests {
 
         delete_row(&conn, c.id).unwrap();
         assert!(get_clip(&conn, c.id).is_err());
+    }
+
+    #[test]
+    fn path_taken_is_case_insensitive_and_skips_self() {
+        let conn = mem_db();
+        let id = insert_clip(&conn, r"C:\c\Ace.mp4", &meta(1), "replay", None, None).unwrap().id;
+        assert!(path_taken(&conn, Path::new(r"c:\C\ace.MP4"), None).unwrap());
+        assert!(!path_taken(&conn, Path::new(r"C:\c\Ace.mp4"), Some(id)).unwrap());
+        assert!(!path_taken(&conn, Path::new(r"C:\c\other.mp4"), None).unwrap());
     }
 
     #[test]

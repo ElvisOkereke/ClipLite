@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 pub const IN_USE_MESSAGE: &str = "The file is open in another program. Close it and try again.";
 
 const MAX_TITLE_CHARS: usize = 120;
+/// Longest title stored in the library (the file name is capped at 120).
+const MAX_STORED_TITLE_CHARS: usize = 200;
 const ERROR_SHARING_VIOLATION: i32 = 32;
+const ERROR_LOCK_VIOLATION: i32 = 33;
 
 /// A file name stem from a user-typed title: drops `<>:"/\|?*` and control
 /// characters, trims surrounding spaces and trailing dots, caps the length at
@@ -63,10 +66,10 @@ pub fn unique_path(dir: &Path, stem: &str, ext: &str, exists: impl Fn(&Path) -> 
         .expect("an unused name exists")
 }
 
-/// User-facing text for an I/O error: a sharing violation becomes
+/// User-facing text for an I/O error: a sharing or lock violation becomes
 /// [`IN_USE_MESSAGE`], anything else keeps its own text.
 pub fn friendly_io_error(e: &io::Error) -> String {
-    if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+    if matches!(e.raw_os_error(), Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)) {
         IN_USE_MESSAGE.into()
     } else {
         e.to_string()
@@ -100,6 +103,60 @@ pub fn rename_file(from: &Path, to: &Path) -> Result<(), String> {
         return Err(format!("{} already exists.", to.display()));
     }
     std::fs::rename(from, to).map_err(|e| io_error_at(&e, from))
+}
+
+/// Rename a library clip to the user-typed `title`: the file becomes the
+/// sanitized title plus the original extension, with ` (2)`… when another
+/// file or another library row (compared without case) already has that
+/// name; the row gets the new file name, path and title (capped at 200
+/// characters). A title that maps to the current name only sets the title.
+/// `rename` moves the file (injected for tests). If the DB update fails, the
+/// file is moved back.
+pub fn rename_clip_in(
+    conn: &rusqlite::Connection,
+    clip_id: i64,
+    title: &str,
+    rename: impl Fn(&Path, &Path) -> Result<(), String>,
+) -> Result<crate::library::Clip, String> {
+    use crate::library;
+    let typed = title.trim();
+    if typed.is_empty() {
+        return Err("Enter a name.".into());
+    }
+    let stored: String = typed.chars().take(MAX_STORED_TITLE_CHARS).collect();
+    let clip = library::get_clip(conn, clip_id).map_err(|e| e.to_string())?;
+    let from = PathBuf::from(&clip.filepath);
+    let dir = from.parent().ok_or("The clip has no folder.")?;
+    let ext = from.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    // The clip's own file is not "taken", so a case-only change is a rename.
+    let is_self = |p: &Path| p.as_os_str().eq_ignore_ascii_case(from.as_os_str());
+    let taken = |p: &Path| {
+        !is_self(p) && (p.exists() || library::path_taken(conn, p, Some(clip_id)).unwrap_or(true))
+    };
+    let to = unique_path(dir, &sanitize_title(typed), &ext, taken);
+
+    if to == from {
+        library::update_name(conn, clip_id, &clip.filename, &clip.filepath, Some(&stored))
+            .map_err(|e| e.to_string())?;
+    } else {
+        if !from.exists() {
+            return Err("The file is missing, so it can't be renamed.".into());
+        }
+        rename(&from, &to)?;
+        let filename = to.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let filepath = to.to_string_lossy().into_owned();
+        if let Err(e) = library::update_name(conn, clip_id, &filename, &filepath, Some(&stored)) {
+            // Keep the file and the library in step.
+            if let Err(re) = rename(&to, &from) {
+                log::error!(
+                    "rename_clip: DB update failed ({e}) and moving {} back to {} failed: {re}",
+                    to.display(), from.display()
+                );
+            }
+            return Err(format!("Could not save the new name: {e}"));
+        }
+    }
+    library::get_clip(conn, clip_id).map_err(|e| e.to_string())
 }
 
 /// Send a file to the Recycle Bin. A file that is already gone is fine.
@@ -156,9 +213,12 @@ pub fn dropfiles_block(paths: &[String]) -> Vec<u8> {
 }
 
 /// Put files on the clipboard as CF_HDROP, so they paste into Explorer,
-/// Discord and other apps as attachments.
+/// Discord and other apps as attachments. `owner` is the HWND (as `isize`)
+/// of one of our windows: with a null owner `EmptyClipboard` leaves the
+/// clipboard ownerless and `SetClipboardData` can fail, so pass the main
+/// window when there is one.
 #[cfg(windows)]
-pub fn copy_files_to_clipboard(paths: &[String]) -> Result<(), String> {
+pub fn copy_files_to_clipboard(paths: &[String], owner: Option<isize>) -> Result<(), String> {
     use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
     use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
@@ -187,10 +247,11 @@ pub fn copy_files_to_clipboard(paths: &[String]) -> Result<(), String> {
         // Returns an "error" when the lock count reaches zero, which is the goal.
         let _ = GlobalUnlock(hmem);
 
+        let owner_hwnd = HWND(owner.unwrap_or(0) as *mut core::ffi::c_void);
         // Another app may hold the clipboard for a moment.
         let mut opened = false;
         for _ in 0..10 {
-            if OpenClipboard(HWND::default()).is_ok() {
+            if OpenClipboard(owner_hwnd).is_ok() {
                 opened = true;
                 break;
             }
@@ -214,7 +275,7 @@ pub fn copy_files_to_clipboard(paths: &[String]) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-pub fn copy_files_to_clipboard(_paths: &[String]) -> Result<(), String> {
+pub fn copy_files_to_clipboard(_paths: &[String], _owner: Option<isize>) -> Result<(), String> {
     Err("Copying files is only supported on Windows.".into())
 }
 

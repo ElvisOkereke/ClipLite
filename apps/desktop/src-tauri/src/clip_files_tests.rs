@@ -107,3 +107,146 @@ fn in_use_hresults_are_recognised() {
     assert!(!is_in_use_hresult(0x8007_0005_u32 as i32)); // E_ACCESSDENIED
     assert!(!is_in_use_hresult(0));
 }
+
+#[test]
+fn lock_violation_is_in_use_too() {
+    assert_eq!(friendly_io_error(&std::io::Error::from_raw_os_error(33)), IN_USE_MESSAGE);
+}
+
+// ── rename_clip_in (DB + file system) ─────────────────────────────────────────
+
+mod rename {
+    use super::super::*;
+    use crate::library::{self, ClipMeta};
+    use rusqlite::Connection;
+    use std::cell::Cell;
+    use std::path::{Path, PathBuf};
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("cliplite rename {name} {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn db() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        library::create_schema(&c).unwrap();
+        c
+    }
+
+    fn meta() -> ClipMeta {
+        ClipMeta { duration_s: 1.0, width: 1, height: 1, fps: 1.0, filesize_b: 1, format: "mp4".into() }
+    }
+
+    fn add(conn: &Connection, p: &Path, on_disk: bool) -> i64 {
+        if on_disk { std::fs::write(p, b"x").unwrap(); }
+        library::insert_clip(conn, &p.to_string_lossy(), &meta(), "replay", None, None).unwrap().id
+    }
+
+    fn real_rename(from: &Path, to: &Path) -> Result<(), String> {
+        rename_file(from, to)
+    }
+
+    /// Names in `dir`, exactly as stored on disk.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir).unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn collision_gets_suffix() {
+        let dir = temp_dir("collision");
+        let conn = db();
+        let id = add(&conn, &dir.join("a.mp4"), true);
+        std::fs::write(dir.join("b.mp4"), b"other").unwrap();
+        let c = rename_clip_in(&conn, id, "b", real_rename).unwrap();
+        assert_eq!(c.filename, "b (2).mp4");
+        assert_eq!(c.title.as_deref(), Some("b"));
+        assert_eq!(names(&dir), ["b (2).mp4", "b.mp4"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn stale_db_row_counts_as_taken() {
+        let dir = temp_dir("stale");
+        let conn = db();
+        let id = add(&conn, &dir.join("a.mp4"), true);
+        // A row for c.mp4 whose file is gone, spelled in another case.
+        add(&conn, &dir.join("C.MP4"), false);
+        let c = rename_clip_in(&conn, id, "c", real_rename).unwrap();
+        assert_eq!(c.filename, "c (2).mp4");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn case_only_rename_changes_the_name() {
+        let dir = temp_dir("case");
+        let conn = db();
+        let id = add(&conn, &dir.join("clip.mp4"), true);
+        let c = rename_clip_in(&conn, id, "CLIP", real_rename).unwrap();
+        assert_eq!(c.filename, "CLIP.mp4");
+        assert_eq!(names(&dir), ["CLIP.mp4"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn same_name_sets_title_only() {
+        let dir = temp_dir("same");
+        let conn = db();
+        let id = add(&conn, &dir.join("x.mp4"), true);
+        let calls = Cell::new(0);
+        let c = rename_clip_in(&conn, id, "  x  ", |_: &Path, _: &Path| { calls.set(calls.get() + 1); Ok(()) }).unwrap();
+        assert_eq!(calls.get(), 0, "no file operation");
+        assert_eq!((c.filename.as_str(), c.title.as_deref()), ("x.mp4", Some("x")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn db_failure_reverts_the_file_rename() {
+        let dir = temp_dir("revert");
+        let conn = db();
+        let id = add(&conn, &dir.join("a.mp4"), true);
+        let target = dir.join("b.mp4");
+        let first = Cell::new(true);
+        // Another row claims the target path between the file rename and the
+        // DB update, so the UNIQUE constraint fails.
+        let err = rename_clip_in(&conn, id, "b", |from: &Path, to: &Path| {
+            rename_file(from, to)?;
+            if first.replace(false) {
+                library::insert_clip(&conn, &target.to_string_lossy(), &meta(), "replay", None, None).unwrap();
+            }
+            Ok(())
+        }).unwrap_err();
+        assert!(!err.is_empty());
+        assert_eq!(names(&dir), ["a.mp4"], "file renamed back");
+        let row = library::get_clip(&conn, id).unwrap();
+        assert_eq!((row.filename.as_str(), row.title.as_deref()), ("a.mp4", None));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn missing_source_file_is_an_error() {
+        let dir = temp_dir("missing");
+        let conn = db();
+        let id = add(&conn, &dir.join("gone.mp4"), false);
+        assert!(rename_clip_in(&conn, id, "new", real_rename).is_err());
+        assert_eq!(library::get_clip(&conn, id).unwrap().filename, "gone.mp4");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn empty_title_is_rejected_and_long_title_is_capped() {
+        let dir = temp_dir("title");
+        let conn = db();
+        let id = add(&conn, &dir.join("a.mp4"), true);
+        assert!(rename_clip_in(&conn, id, "   ", real_rename).is_err());
+        let long = "t".repeat(300);
+        let c = rename_clip_in(&conn, id, &long, real_rename).unwrap();
+        assert_eq!(c.title.unwrap().chars().count(), 200);
+        assert_eq!(c.filename, format!("{}.mp4", "t".repeat(120)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
