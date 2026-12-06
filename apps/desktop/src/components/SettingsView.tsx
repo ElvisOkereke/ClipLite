@@ -1,19 +1,27 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import type { Settings } from "../types";
+import type { MonitorInfo, Settings } from "../types";
 import { HotkeyRecorder } from "./HotkeyRecorder";
 import { FPS_OPTIONS, QUALITY_PRESETS } from "../types";
+import { getMonitors } from "../api";
+import { REPLAY_OPTIONS, replayTargetSecs } from "../replay";
 
 interface Props {
   settings: Settings;
   onSave: (s: Settings) => void | Promise<void>;
   /** False until the real settings arrived (never save the placeholder). */
   ready?: boolean;
+  /** Encoder detected at startup ("auto" resolves to this). */
+  hwEncoder?: string;
+  /** The monitor can't change mid-recording. */
+  recording?: boolean;
 }
 
-export function SettingsView({ settings, onSave, ready = true }: Props) {
+export function SettingsView({ settings, onSave, ready = true, hwEncoder, recording = false }: Props) {
   const [appliedTick, setAppliedTick] = useState(0);
   const [s, setS] = useState<Settings>({ ...settings });
+  const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
+  useEffect(() => { getMonitors().then(setMonitors).catch(() => {}); }, []);
 
   const update = (key: keyof Settings, value: any) =>
     setS(prev => ({ ...prev, [key]: value }));
@@ -51,6 +59,16 @@ export function SettingsView({ settings, onSave, ready = true }: Props) {
           </div>
 
           <div className="form-row">
+            <span className="form-label">Monitor</span>
+            <select value={s.selected_monitor ?? 0} disabled={recording}
+              onChange={e => update("selected_monitor", +e.target.value)}>
+              {monitors.length > 0
+                ? monitors.map((m, i) => <option key={i} value={i}>{m.name || `Display ${i + 1}`} ({m.width}×{m.height})</option>)
+                : <option value={0}>Display 1 (1920×1080)</option>}
+            </select>
+          </div>
+
+          <div className="form-row">
             <span className="form-label">FPS</span>
             <select value={s.default_fps} onChange={e => update("default_fps", +e.target.value)}>
               {FPS_OPTIONS.map(f => <option key={f} value={f}>{f}</option>)}
@@ -77,6 +95,7 @@ export function SettingsView({ settings, onSave, ready = true }: Props) {
               <option value="libx264">Software (libx264)</option>
             </select>
           </div>
+          {hwEncoder && <p className="form-hint">Detected encoder: {hwEncoder}</p>}
 
           <div className="checkbox-row">
             <input type="checkbox" id="cursor" checked={s.capture_cursor} onChange={e => update("capture_cursor", e.target.checked)} />
@@ -94,6 +113,19 @@ export function SettingsView({ settings, onSave, ready = true }: Props) {
       <div className="settings-section">
         <h3>Replay Buffer</h3>
         <div className="card">
+          <div className="form-row">
+            <span className="form-label" title="Keep a rolling buffer of recent footage; Save clip keeps the last N minutes.">
+              Length
+            </span>
+            <select
+              aria-label="Replay buffer length"
+              value={replayTargetSecs(s.replay_buffer_duration_secs)}
+              onChange={e => update("replay_buffer_duration_secs", +e.target.value)}
+            >
+              {REPLAY_OPTIONS.map(o => <option key={o.secs} value={o.secs}>{o.label}</option>)}
+            </select>
+          </div>
+
           <div className="form-row">
             <span className="form-label" title="Where replay clips are saved. Leave empty to use the same folder as recordings.">
               Save folder

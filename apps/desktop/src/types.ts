@@ -102,7 +102,7 @@ export interface Settings {
   replay_clear_after_save: boolean;     // true = a saved clip is dropped from the buffer (next clip starts fresh)
 }
 
-export type View = "recorder" | "library" | "settings";
+export type View = "library" | "settings";
 
 export const QUALITY_PRESETS = [
   { label: "Low",       crf: 35 },

@@ -16,3 +16,17 @@ export interface EngineRestartedEvent { reason: string; restarts: number; notify
 export function shouldAnnounceRestart(e: EngineRestartedEvent | null | undefined): boolean {
   return e?.notify !== false;
 }
+
+/** Replay buffer lengths offered in the UI (0 = off). */
+export const REPLAY_OPTIONS = [
+  { label: "Off",   secs: 0   },
+  { label: "1 min", secs: 60  },
+  { label: "2 min", secs: 120 },
+  { label: "3 min", secs: 180 },
+  { label: "5 min", secs: 300 },
+] as const;
+
+/** The configured buffer length; a value the UI doesn't offer counts as off. */
+export function replayTargetSecs(configured: number): number {
+  return REPLAY_OPTIONS.some(o => o.secs === configured) ? configured : 0;
+}
