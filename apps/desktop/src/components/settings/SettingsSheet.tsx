@@ -78,7 +78,7 @@ function SettingsPanel({ settings, onSave, ready, hwEncoder, recording, audio, o
       </div>
       <div className="sheet-foot">
         <span className="sheet-foot-note" aria-live="polite">{dirty ? "Unsaved changes" : ""}</span>
-        <button type="button" className="btn" disabled={!dirty || saving} onClick={() => setDraft(baseline)}>Discard</button>
+        <button type="button" className="btn" disabled={!dirty || saving} onClick={() => setDraft(baseline)}>Revert</button>
         <button type="button" className="btn btn-primary" disabled={!ready || !dirty || saving} onClick={save}>
           {saving ? "Saving…" : "Save"}
         </button>

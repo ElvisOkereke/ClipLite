@@ -26,7 +26,7 @@ export function DebugPanel() {
   const [hotkeyEvents, setHotkeyEvents] = useState<HotkeyEvent[]>([]);
   const eventListRef = useRef<HTMLDivElement>(null);
 
-  // Poll backend debug state every 1 second (runs even when collapsed)
+  // Poll backend debug state every 1 second (only mounted while Diagnostics is expanded)
   useEffect(() => {
     const pollState = async () => {
       try {
