@@ -65,6 +65,10 @@ struct Rec {
 
 impl Rec {
     fn spawn(name: &str) -> Rec {
+        Rec::spawn_with_env(name, &[])
+    }
+
+    fn spawn_with_env(name: &str, env: &[(&str, &str)]) -> Rec {
         let home = std::env::temp_dir()
             .join("cliplite engine it")
             .join(format!("{name} {}", std::process::id()));
@@ -72,6 +76,7 @@ impl Rec {
         std::fs::create_dir_all(&home).unwrap();
         let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_cliplite-recorder"))
             .env("CLIPLITE_HOME", &home)
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -332,6 +337,49 @@ fn capture_restart_keeps_saves_and_recordings_valid() {
     let d = valid_av(&rec);
     assert!(d >= 6.0, "recording spanning the restart: duration {d}");
     assert_eq!(r.status()["restarts"], 1);
+}
+
+/// The owner's 2026-12-06 log: ddagrab lost the desktop, video stopped, but
+/// the audio input kept FFmpeg alive, so nothing restarted it and every save
+/// returned the same frozen window. Reproduced headless: the test pattern ends
+/// after 3 s while the tone keeps FFmpeg running.
+#[test]
+fn stalled_video_restarts_capture() {
+    let mut r = Rec::spawn_with_env("stall", &[("CLIPLITE_TEST_VIDEO_SECS", "3")]);
+    let v = r.request(Command::StartEngine { args: engine_args(true), max_secs: 30, max_mb: 64 }, secs(10));
+    expect_event(&v, "engine_started");
+    let rec = r.out("rec.mp4");
+    let v = r.request(Command::StartRecording { output_path: rec.to_string_lossy().into_owned() }, secs(5));
+    expect_event(&v, "recording_started");
+
+    let t0 = Instant::now();
+    let v = r.wait(secs(20), "engine_restarted", |v| v["event"] == "engine_restarted");
+    let waited = t0.elapsed();
+    let reason = v["reason"].as_str().unwrap_or_default();
+    assert!(reason.starts_with("stalled: no video for "), "{v}");
+    assert_eq!(v["restarts"], 1, "{v}");
+    // 3 s of video, then STALL_TIMEOUT (5 s) after the last chunk.
+    assert!(waited >= secs(5), "restarted after only {waited:?}");
+
+    sleep(secs(1));
+    let before = r.status()["buffered_secs"].as_f64().unwrap();
+    sleep(secs(4));
+    let s = r.status();
+    let after = s["buffered_secs"].as_f64().unwrap();
+    assert!(after >= before + 2.5, "ring did not keep filling after the restart: {before} -> {after}");
+    assert_eq!(s["restarts"], 1, "{s}");
+    assert_eq!(s["recording"], true, "the recording survives the restart: {s}");
+
+    let clip = r.out("clip.mp4");
+    let cid = r.save(5, &clip);
+    expect_event(&r.reply(&cid, secs(5)), "replay_saved");
+    let d = valid_av(&clip);
+    assert!((5.0..=7.5).contains(&d), "clip after the restart: duration {d}");
+
+    let v = r.request(Command::StopRecording, secs(10));
+    expect_event(&v, "recording_stopped");
+    let d = valid_av(&rec);
+    assert!(d >= 5.0, "recording spanning the stall restart: duration {d}");
 }
 
 #[test]

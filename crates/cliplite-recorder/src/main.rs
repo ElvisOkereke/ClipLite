@@ -12,6 +12,7 @@ use std::sync::Arc;
 mod engine;
 mod recorder;
 mod recording;
+mod stall;
 
 use cliplite_core::ipc::{Command, Envelope, Event};
 use cliplite_core::ring::RingLimits;
