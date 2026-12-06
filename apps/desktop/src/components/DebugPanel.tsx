@@ -19,21 +19,12 @@ interface HotkeyEvent {
 // Actions the Rust dispatcher runs (simulate_hotkey takes these names).
 const SIMULATE_ACTIONS = HOTKEY_ACTIONS.map(a => a.key);
 
-interface Props {
-  enabled: boolean;
-}
-
-export function DebugPanel({ enabled }: Props) {
+/** Hotkey diagnostics, shown inline by the settings Diagnostics section
+ *  (which mounts it only while expanded, so nothing polls while hidden). */
+export function DebugPanel() {
   const [debugState, setDebugState] = useState<DebugState | null>(null);
   const [hotkeyEvents, setHotkeyEvents] = useState<HotkeyEvent[]>([]);
-  // Start collapsed to avoid hiding content
-  const [isExpanded, setIsExpanded] = useState(false);
   const eventListRef = useRef<HTMLDivElement>(null);
-
-  // Don't render at all if disabled
-  if (!enabled) {
-    return null;
-  }
 
   // Poll backend debug state every 1 second (runs even when collapsed)
   useEffect(() => {
@@ -79,40 +70,9 @@ export function DebugPanel({ enabled }: Props) {
     }
   };
 
-  // If not expanded, show just the button
-  if (!isExpanded) {
-    return (
-      <button
-        onClick={() => setIsExpanded(true)}
-        style={{
-          position: "fixed",
-          bottom: 20,
-          right: 20,
-          padding: "8px 12px",
-          background: "rgba(100, 100, 255, 0.9)",
-          color: "#fff",
-          border: "none",
-          borderRadius: 4,
-          cursor: "pointer",
-          fontSize: 12,
-          fontWeight: 600,
-          zIndex: 1000,
-          boxShadow: "0 2px 8px rgba(0,0,0,0.3)",
-        }}
-        title="Click to open debug panel"
-      >
-        🐛 Debug
-      </button>
-    );
-  }
-
   return (
     <div
       style={{
-        position: "fixed",
-        bottom: 20,
-        right: 20,
-        width: 500,
         maxHeight: 600,
         background: "rgba(20, 20, 40, 0.95)",
         border: "1px solid rgba(100, 100, 255, 0.5)",
@@ -121,10 +81,8 @@ export function DebugPanel({ enabled }: Props) {
         color: "#fff",
         fontSize: 11,
         fontFamily: "monospace",
-        zIndex: 1000,
         display: "flex",
         flexDirection: "column",
-        boxShadow: "0 4px 20px rgba(0,0,0,0.5)",
       }}
     >
       {/* Header */}
@@ -138,19 +96,7 @@ export function DebugPanel({ enabled }: Props) {
           borderBottom: "1px solid rgba(100, 100, 255, 0.3)",
         }}
       >
-        <span style={{ fontWeight: 600, color: "#6495ED" }}>🐛 Debug Panel</span>
-        <button
-          onClick={() => setIsExpanded(false)}
-          style={{
-            background: "transparent",
-            border: "none",
-            color: "#fff",
-            cursor: "pointer",
-            fontSize: 14,
-          }}
-        >
-          ✕
-        </button>
+        <span style={{ fontWeight: 600, color: "#6495ED" }}>Hotkey diagnostics</span>
       </div>
 
       {/* State Info */}

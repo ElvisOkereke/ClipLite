@@ -3,14 +3,15 @@ import { listen } from "@tauri-apps/api/event";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import { LibraryView } from "./components/LibraryView";
-import { SettingsView } from "./components/SettingsView";
+import { SettingsSheet } from "./components/settings/SettingsSheet";
 import { TopBar } from "./components/TopBar";
-import { AudioSettings, useAudioDevices } from "./components/AudioSettings";
+import { useAudioDevices } from "./components/AudioSettings";
 import { ToastProvider, useToast } from "./components/Toasts";
 import { useCapture } from "./capture";
 
 import { getSettings, saveSettings, applyHotkeys, detectHwEncoder, applyCaptureSettings } from "./api";
 import type { Settings, View } from "./types";
+import { captureChanged, CAPTURE_KEYS } from "./settingsDiff";
 import { firedMessage, elevatedNoticeText, hotkeysChanged, type HotkeyFiredEvent } from "./hotkeys";
 
 const DEFAULT_SETTINGS: Settings = {
@@ -35,11 +36,6 @@ const DEFAULT_SETTINGS: Settings = {
   max_replay_buffer_size_mb: 500,
   replay_clear_after_save: true,
 };
-
-/** Settings that change what the capture engine records. */
-const CAPTURE_KEYS: (keyof Settings)[] = [
-  "selected_monitor", "default_fps", "default_quality_crf", "mic_device_id", "sys_audio_device_id",
-];
 
 export default function App() {
   return (
@@ -134,15 +130,15 @@ function Shell() {
       await saveSettings(s);
       settingsRef.current = s;
       setSettings(s);
-      if (CAPTURE_KEYS.some(k => old[k] !== s[k])) {
-        await applyCaptureSettings().catch(e =>
-          toast({ title: "Could not apply capture settings", detail: String(e), kind: "error" }));
-      }
       // Restart the hotkey listener only when the bindings changed (a restart
       // drops held-key state and briefly removes the hooks), and only here, not
       // on every incremental save.
       if (hotkeysChanged(old.hotkeys, s.hotkeys)) {
         await applyHotkeys().catch(console.error);
+      }
+      if (captureChanged(old, s)) {
+        await applyCaptureSettings().catch(e =>
+          toast({ title: "Could not apply capture settings", detail: String(e), kind: "error" }));
       }
       toast({ title: "Settings saved", kind: "success" });
     });
@@ -171,28 +167,17 @@ function Shell() {
         <LibraryView hotkeys={settings.hotkeys} bufferSecs={capture.bufferTargetSecs} />
       </main>
 
-      <Dialog.Root open={view === "settings"} onOpenChange={o => goTo(o ? "settings" : "library")}>
-        <Dialog.Portal>
-          <Dialog.Overlay className="sheet-overlay" />
-          <Dialog.Content className="sheet" aria-describedby={undefined}>
-            <div className="sheet-head">
-              <Dialog.Title className="sheet-title">Settings</Dialog.Title>
-              <Dialog.Close className="icon-btn" aria-label="Close settings">×</Dialog.Close>
-            </div>
-            <div className="sheet-body">
-              <AudioSettings audio={audio} disabled={capture.recording} />
-              <SettingsView
-                settings={settings}
-                onSave={handleSaveSettings}
-                ready={settingsLoaded}
-                hwEncoder={hwEncoder}
-                recording={capture.recording}
-                onDirtyChange={setDirty}
-              />
-            </div>
-          </Dialog.Content>
-        </Dialog.Portal>
-      </Dialog.Root>
+      <SettingsSheet
+        open={view === "settings"}
+        onRequestClose={() => goTo("library")}
+        settings={settings}
+        onSave={handleSaveSettings}
+        ready={settingsLoaded}
+        hwEncoder={hwEncoder}
+        recording={capture.recording}
+        audio={audio}
+        onDirtyChange={setDirty}
+      />
 
       <Dialog.Root open={confirmDiscard} onOpenChange={setConfirmDiscard}>
         <Dialog.Portal>
