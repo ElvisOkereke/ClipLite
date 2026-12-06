@@ -1,6 +1,6 @@
 # ClipLite — Library-first UI redesign (Graphite)
 
-Status: draft for owner approval · 2026-12-06
+Status: approved by owner 2026-12-06; implemented on phase2/ui-redesign
 Base branch: `phase1/hardening` (contains WS2 engine, WS1 hotkeys, replay/thumbnail fixes)
 Mockup: `.superpowers/mockups/cliplite-library.html`, "Graphite" scheme (local, gitignored). The owner chose Graphite and accepted the layout without changes.
 

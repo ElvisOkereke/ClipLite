@@ -924,7 +924,7 @@ pub fn default_hotkeys() -> std::collections::HashMap<String, String> {
 }
 
 /// Re-register global hotkeys from the current settings.
-/// Called explicitly after the user confirms changes in SettingsView —
+/// Called explicitly after the user confirms changes in the settings panel (SettingsSheet) —
 /// NOT on every incremental save (which fires for every slider/dropdown change).
 #[tauri::command]
 pub fn apply_hotkeys(app: AppHandle, state: State<'_, SettingsState>) -> Result<(), String> {

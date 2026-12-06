@@ -45,16 +45,23 @@ cliplite-tauri/                ← repo root (Cargo workspace)
 ├── docs/                      ← specs, plans, benchmarks
 └── apps/desktop/              ← Tauri app (layout below is relative to this folder)
     ├── src/                 ← React + TypeScript frontend
-    │   ├── App.tsx          ← Root: nav, view routing, settings load, event listeners
+    │   ├── App.tsx          ← Shell: TopBar + LibraryView + SettingsSheet, settings load/save, event listeners
+    │   ├── capture.ts       ← useCapture(): status polling, replay buffer, recording actions
+    │   ├── library.ts       ← Pure helpers: displayTitle, filter, sort, group by day, counts
+    │   ├── format.ts        ← Durations, sizes, local time of stored UTC timestamps
+    │   ├── settingsDiff.ts  ← Which settings changes need a capture-engine restart
     │   ├── api.ts           ← Typed invoke() wrappers for all Tauri commands
     │   ├── types.ts         ← Shared TS types (Region, Clip, Settings…)
-    │   ├── styles.css       ← Dark theme design system
+    │   ├── styles.css       ← Graphite dark theme
     │   └── components/
-    │       ├── RecorderView.tsx  ← Recorder UI, hotkey listeners, optimistic state
-    │       ├── LibraryView.tsx   ← Clip grid, search, delete, trim
-    │       ├── TrimDialog.tsx    ← In/out sliders, stream-copy export
-    │       ├── SettingsView.tsx  ← All settings + keybind capture UI
-    │       └── DebugPanel.tsx    ← Dev-only: backend state, simulate hotkeys
+    │       ├── TopBar.tsx        ← Capture status, replay-buffer toggle, Save clip, Record, settings button
+    │       ├── LibraryView.tsx   ← Owns the clip list, selection, previews and clip actions
+    │       ├── library/          ← Sidebar, ClipGrid/ClipCard, ClipMenu, DetailPanel (player, rename, tags, trim/export), ConfirmDelete
+    │       ├── settings/         ← SettingsSheet (side panel, draft + Save) and its sections: Capture, Replay, Audio, Hotkeys, Storage, Diagnostics
+    │       ├── Toasts.tsx        ← In-app toasts (Radix Toast)
+    │       ├── HotkeyRecorder.tsx← Hotkey capture field (driven by `hotkey-capture` events)
+    │       ├── AudioSettings.tsx ← Device pickers + useAudioDevices()
+    │       └── DebugPanel.tsx    ← Backend state, simulate hotkeys (inside Settings → Diagnostics)
     ├── apps/desktop/src-tauri/
     │   ├── Cargo.toml            ← Two binary targets: cliplite + cliplite-recorder
     │   ├── tauri.conf.json       ← Window config, WebView2 browser args
@@ -69,8 +76,12 @@ cliplite-tauri/                ← repo root (Cargo workspace)
     │       ├── ffmpeg.rs         ← FFmpeg discovery and encoder detection
     │       ├── recorder.rs       ← Direct FFmpeg management (fallback path)
     │       ├── audio.rs          ← WASAPI enumeration
-    │       ├── library.rs        ← SQLite CRUD (rusqlite, bundled)
-    │       ├── settings.rs       ← Settings struct + JSON load/save
+    │       ├── library.rs        ← SQLite CRUD (rusqlite, bundled), schema v2 + migrate
+    │       ├── clip_files.rs     ← Title→file name rules, unique names, rename, Recycle Bin, reveal, copy file
+    │       ├── source_app.rs     ← Foreground app per clip (display name; last non-ClipLite app)
+    │       ├── hotkey_actions.rs ← Hotkey/tray actions run in Rust (start, stop, save, library…)
+    │       ├── elevation.rs      ← Foreground watcher: elevated-app notice, RegisterHotKey policy
+    │       ├── settings.rs       ← Settings struct + JSON load/save, output path templates
     │       ├── tray.rs           ← System tray icon and menu
     │       ├── recorder_bin.rs   ← Entry point for cliplite-recorder.exe
     │       ├── rec_recorder.rs   ← Recorder binary's process management
@@ -147,8 +158,29 @@ The thread checks a `stop_flag` every 50ms and exits cleanly. Wrapped in `Hotkey
 ### `settings.rs`
 `#[serde(default)]` on the `Settings` struct is critical — without it, adding any new field to the struct causes all settings to reset to defaults (deserialization fails on old JSON files).
 
-### `tray.rs`
-`set_recording_state()` updates tray tooltip and menu label. Single left-click toggles window visibility.
+### `library.rs` — schema v2
+One `clips` table. `create_schema` creates the v1 table if missing, then `migrate` adds `kind` (`replay` / `recording` / `export`, inferred from the file name for old rows), `app`, `title` and `favorite`. It is safe to run on every start. `missing` is computed when rows are read (the file is gone), never stored.
+
+### `clip_files.rs`
+`sanitize_title` and `unique_path` (`name (2).mp4` on collision) build file names; `rename_clip_in` renames the file and stores the typed title; `recycle` sends a file to the Recycle Bin; `reveal_in_explorer`, `copy_files_to_clipboard` (CF_HDROP) and `free_space` back the library's context menu and storage summary. Windows sharing violations become a plain "open in another program" message. Output paths for new recordings and replays also go through `unique_path`, because FFmpeg runs with `-y`.
+
+### `source_app.rs`
+The foreground watcher keeps the last app that was not ClipLite; a clip records that app's display name when a recording starts or a replay is saved. Desktop and unreadable (protected or elevated) windows record no app, never a stale one.
+
+### `hotkey_actions.rs` and `tray.rs`
+Hotkeys and the tray menu run the same actions in Rust. `tray_start` shows the window, then starts exactly like the Start hotkey (unless already recording) and emits `hotkey-fired`; the Library action shows the window and emits `navigate`. `tray.rs` builds the icon and menu (Open ClipLite, Start Recording, Quit); a single left-click toggles window visibility.
+
+### Events (Rust → UI)
+| Event | Meaning |
+|---|---|
+| `replay-saved` | A replay file was written (payload: path). The row and thumbnail follow. |
+| `recording-finished` | A recording was added to the library. |
+| `library-changed` | A replay clip's row (and thumbnail) now exist; the library refetches. |
+| `hotkey-fired` | A hotkey or tray action ran (payload: action, `display`, or `error`); the UI re-syncs capture state and toasts failures. |
+| `engine-restarted` | The capture engine restarted (reason, count, whether to notify). |
+| `navigate` | Show `"library"` or `"settings"`. |
+| `elevated-foreground` | An elevated app has focus; shortcuts may be blocked. |
+| `hotkey-capture` | Progress of a hotkey capture started from Settings. |
 
 ---
 
@@ -178,37 +210,22 @@ Uses MKV (not MP4) for the temp file — MKV is seekable while still being writt
 ## 6. React Frontend
 
 ### `App.tsx`
-Root component. Manages global state (current view, settings, status bar, replay toast). Event listeners registered once on mount with `[]` deps:
-- `"tray-start-recording"` → switch to recorder view
-- `"hotkey-open-library"` → switch to library view
-- `"replay-saved"` → show `ReplaySavedToast`
+The shell. Wraps everything in `ToastProvider` and the tooltip provider, and renders **TopBar**, **LibraryView** and **SettingsSheet**. It loads settings once, detects the hardware encoder once on mount, saves settings (a change to a key in `CAPTURE_KEYS` re-applies capture settings, which restarts the engine; replay length and size cap apply live), and registers the event listeners once with stable deps: `navigate`, `hotkey-fired` (toast), `elevated-foreground` (sticky toast) and `replay-saved` (toast). Closing the settings sheet with unsaved edits asks before discarding them.
 
-### `RecorderView.tsx`
-**Always mounted** (uses `display: none` not conditional render) so recording state survives tab switches.
+### `capture.ts` — `useCapture()`
+Capture state and actions for the top bar: buffer on/off and buffered seconds, recording / paused / elapsed, restart count, and the busy flags. It polls recording status every 3 s and again straight after a `hotkey-fired` event, refreshes on `replay-saved`, and reacts to `engine-restarted`. It never re-detects the encoder.
 
-Uses **optimistic UI** — `isRecording` flips immediately on button press, no waiting for backend confirmation. A 5s background poll detects unexpected FFmpeg crashes only (not 1s — frequent polling adds GPU scheduler pressure that interferes with ddagrab).
+### `TopBar.tsx`
+A slim bar: replay-buffer toggle, Save clip (with the bound shortcut shown), Record / Pause / Stop with the elapsed clock, and the settings button.
 
-**Hotkey listeners:** Registered exactly once on mount via `useEffect([], [])`. Handler refs are updated synchronously in the render body on every render so the listeners always call the current handler with current state — no stale closures, no re-registration race.
+### `LibraryView.tsx` and `library/`
+Owns the clip list (refetched on `replay-saved`, `recording-finished` and `library-changed`; unchanged rows keep their object identity), selection, previews and clip actions. `Sidebar` filters by view (All, Replays, Recordings, Favorites), source app and folder; `ClipGrid` / `ClipCard` group by day and show hover previews; `ClipMenu` offers rename, favorite, reveal in Explorer, copy file and delete (library only, or to the Recycle Bin, confirmed in `ConfirmDelete`); `DetailPanel` has the player, rename, tags, and the trim/export panel (MP4 stream copy, WebM, GIF; the result is a new library clip titled "<title> (trim)"). A clip without a typed title is shown as "{app or Desktop} · {local time}" (`displayTitle` in `library.ts`).
 
-```tsx
-// Refs updated synchronously during render (not in useEffect)
-handleRecordRef.current       = handleRecord;
-handlePauseResumeRef.current  = handlePauseResume;
-handleReplayToggleRef.current = handleReplayToggle;
-handleSaveReplayRef.current   = handleSaveReplay;
+### `settings/`
+`SettingsSheet` is a right-hand side panel. Edits stay in a draft until **Save**; audio devices are the exception and save immediately. It remounts when settings finish loading so an early open cannot save defaults. Sections: Capture, Replay, Audio, Hotkeys (keybind capture through `HotkeyRecorder`), Storage and Diagnostics (the debug panel).
 
-// Listeners registered once, always call current ref
-useEffect(() => {
-  const promises = [
-    listen("hotkey-start-recording", () => handleRecordRef.current()),
-    // ...
-  ];
-  return () => { promises.forEach(p => p.then(f => f())); };
-}, []);
-```
-
-### `SettingsView.tsx`
-Keybind capture: click field → green highlight → press keys → `onKeyDown` converts `e.code` (layout-independent physical key) to `"CommandOrControl+Shift+R"` format → saves to state. `e.code` not `e.key` ensures the format matches what Rust's `parse_hotkey()` expects.
+### `Toasts.tsx`
+`useToast()` shows info / success / error toasts (bottom-right, at most four visible; errors stay longer).
 
 ---
 
@@ -227,7 +244,7 @@ id_to_event lookup: 34078756 → "hotkey-start-recording"
     ↓
 app.get_webview_window("main").emit("hotkey-start-recording", ())
     ↓
-RecorderView.tsx: listen() callback fires → handleRecord()
+Rust runs the action → `hotkey-fired` event → App toasts, useCapture re-syncs
     ↓
 Recording starts
 ```
@@ -486,5 +503,5 @@ cargo build --release --bin cliplite-recorder
 | MP4 for replay buffer temp file | Unreadable while writing (moov at end) | MKV — seekable while open for write |
 | `ffprobe` on locked replay MKV | Fails — file is exclusively locked by FFmpeg | Track duration with `Instant::now()` from replay start |
 | Blocking `read_line()` in async Tauri command | Tokio thread pool deadlock | Do blocking reads synchronously at end of async fn |
-| `detectHwEncoder()` in RecorderView | Spawns FFmpeg on every tab switch (5-15s block) | Call once in `App.tsx` on mount; pass result as prop |
+| `detectHwEncoder()` in a view component | Spawns FFmpeg each time it mounts (5-15s block) | Call once in `App.tsx` on mount; pass result as prop |
 | 1s background poll during recording | GPU scheduler pressure interferes with ddagrab | Poll every 5s minimum (crash detection only) |

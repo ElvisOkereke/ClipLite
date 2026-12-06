@@ -11,7 +11,7 @@ ClipLite records your screen and keeps a rolling replay buffer, so you can save 
 
 The project is being rebuilt in public. The roadmap turns it into an **AI highlight engine that runs entirely on your PC**: it finds the moments for you, makes your clip library searchable by what was said and shown, and cuts Shorts automatically. Every step is measured by a hardware-in-the-loop test rig.
 
-> **Status (Nov 2026):** Phase 1 · WS0 (foundation, observability and test kit) is complete and under review in [PR #2](https://github.com/ElvisOkereke/ClipLite/pull/2). WS1 (hotkeys) is built on a branch and awaiting hardware verification; capture-in-fullscreen is next. See the [roadmap](docs/ROADMAP.md).
+> **Status (Dec 2026):** Phase 1 · WS0 (foundation, observability and test kit) is complete and under review in [PR #2](https://github.com/ElvisOkereke/ClipLite/pull/2). WS1 (hotkeys) and the library-first UI redesign are built on branches and awaiting hardware and manual verification; capture-in-fullscreen is next. See the [roadmap](docs/ROADMAP.md).
 
 ---
 
@@ -20,7 +20,9 @@ The project is being rebuilt in public. The roadmap turns it into an **AI highli
 - **Instant replay:** a background buffer of 1–5 minutes, saved with a global hotkey.
 - **Recording:** start, stop, pause and resume, with system audio loopback and a microphone mixed natively through WASAPI.
 - **Hardware encoding:** automatic NVENC / AMF / QSV detection with a libx264 fallback, and screen capture through DXGI Desktop Duplication.
-- **Clip library:** search, thumbnails, tags, and lossless (stream-copy) trimming.
+- **Library-first window:** a clip library with a sidebar (all, replays, recordings, favorites, source app, folder), search, sort, and clips grouped by day, with a slim top bar for capture status and settings in a side panel.
+- **Clip actions:** rename (renames the file too), favorites, delete to the Recycle Bin or from the library only, reveal in Explorer, copy the file to the clipboard, and the source app recorded per clip.
+- **Previews and trimming:** hover previews, thumbnails, tags, and a trim/export panel (lossless MP4 stream copy, WebM, GIF).
 - **Global hotkeys and tray mode:** configurable keybinds; the app runs from the system tray.
 
 **Known issues** (measured, and scheduled in the roadmap):
@@ -92,7 +94,7 @@ All numbers are from the [baseline report](docs/benchmarks/raw/baseline/README.m
 ### Build and release hygiene
 
 - **Characterization tests** pinned behaviour before the big refactor: 26 FFmpeg command snapshots, golden IPC wire-format tests and hotkey parsing.
-- **78 automated tests**, all passing; CI on Windows builds with zero warnings allowed.
+- **341 automated tests** (261 Rust, 80 frontend), all passing; CI on Windows builds with zero warnings allowed.
 - **Pinned FFmpeg:** a checksum-verified build is downloaded rather than committed. The newest builds need NVIDIA driver 610 or later, which is documented in the fetch script.
 - **Installer:** the release build packages the app, the recorder and FFmpeg.
 
@@ -163,10 +165,12 @@ Use this section to describe the project accurately. Everything under **Built an
 - **Root-caused and fixed a 21 s save stall**, now under 1 s (about 28× faster), caused by an undrained FFmpeg stderr pipe. Evidence: `docs/benchmarks/raw/baseline/README.md`, `docs/benchmarks/raw/phase1-ws0-checks/`.
 - **Diagnosed the "hotkeys/capture fail in fullscreen" reports** as two separate causes, each with evidence: UIPI blocking the keyboard hook for elevated games (1/60 vs 60/60), and `DXGI_ERROR_ACCESS_LOST` ending capture in exclusive fullscreen. These are diagnosed, not yet fixed in a verified way.
 - **Benchmarked performance cost:** −2.5 % average fps / −8.7 % 1%-low fps, about 650 MB, about 1 % CPU core, flat memory over 2 h.
-- **Build and release:** CI on Windows with zero warnings, 78 tests, pinned and checksum-verified FFmpeg (including a driver-compatibility analysis), and an installer that bundles the recorder.
+- **Build and release:** CI on Windows with zero warnings, 341 tests (261 Rust, 80 frontend), pinned and checksum-verified FFmpeg (including a driver-compatibility analysis), and an installer that bundles the recorder.
 
 **Built, hardware verification pending**
 - **WS1 hotkeys rewrite** (branch `phase1/ws1`): hooks plus `RegisterHotKey` on one Rust input thread (registrations are exclusive, so they're held only while an elevated app or ClipLite itself is focused), Rust-side action dispatch, capture of any chord (mouse, modifier-only) through the hook, conflict warnings, and an elevated-foreground banner. Unit-tested, but the 20/20 hardware matrix, the elevated matrix and a real-game check have not been run, so do not claim the hotkey problem is fixed. Evidence and open items: `docs/adr/0003-hotkeys.md`.
+
+- **Library-first UI redesign** (branch `phase2/ui-redesign`): a top bar for capture, a library with sidebar filters, day-grouped clip grid and hover previews, a detail panel with the player, rename, tags and trim/export, per-clip source app, favorites, Recycle Bin delete, reveal in Explorer, copy file, and a settings side panel. Unit-tested (library helpers, file naming and collision rules, schema migration, settings diffing), and design-reviewed against the spec in `docs/superpowers/specs/2026-12-06-library-first-ui-design.md`. The owner's manual check of the UI has not been run, so do not describe it as verified in use.
 
 **Planned (do not describe as built)**
 - AI or ML features of any kind (transcription, search, highlight detection), the model registry, eval sets, and quantization.
