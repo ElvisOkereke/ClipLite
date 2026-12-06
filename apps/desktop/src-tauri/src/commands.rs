@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{
-    audio, capture_config, ffmpeg,
+    audio, capture_config, clip_files, ffmpeg,
     library::{self, ClipMeta},
     recorder::{EngineClient, RecorderInner, RecorderState, RecordingStatus},
     settings::{Settings, SettingsState, SETTINGS_VERSION},
@@ -341,22 +341,29 @@ fn apply_ring_limits(app: &AppHandle, settings: &Settings) {
     });
 }
 
-fn add_clip_in_background(path: &str) {
+/// Add a finished clip (`kind` = `"recording"` or `"replay"`) to the library
+/// and make its thumbnail, off the calling thread.
+fn add_clip_in_background(path: &str, kind: &'static str) {
     if path.is_empty() || !std::path::Path::new(path).exists() {
         return;
     }
     let p = path.to_string();
     std::thread::spawn(move || {
         if let Ok(meta) = probe_file(&p) {
-            if let Ok(clip) = library::add_clip_to_db(&p, &meta) {
-                if let Ok(ffmpeg) = ffmpeg::find_ffmpeg() {
-                    if let Ok(thumb) = generate_thumb(&ffmpeg, &p, clip.id) {
-                        let _ = library::update_thumbnail(clip.id, &thumb);
-                    }
-                }
+            if let Ok(clip) = library::add_clip_to_db(&p, &meta, kind, None, None) {
+                attach_thumbnail(&p, clip.id);
             }
         }
     });
+}
+
+/// Generate the thumbnail of a clip row and store its path; returns it.
+fn attach_thumbnail(filepath: &str, clip_id: i64) -> Option<String> {
+    let ffmpeg = ffmpeg::find_ffmpeg().ok()?;
+    let thumb = generate_thumb(&ffmpeg, filepath, clip_id).ok()?;
+    let conn = library::open().ok()?;
+    library::update_thumbnail(&conn, clip_id, &thumb).ok()?;
+    Some(thumb)
 }
 
 /// The recording ended (stopped, finalized by the engine, or failed).
@@ -364,12 +371,12 @@ fn recording_finished(app: &AppHandle, path: Option<&str>) {
     app.state::<RecorderState>().0.lock().unwrap().recording_path = None;
     tray::set_recording_state(app, false);
     if let Some(p) = path {
-        add_clip_in_background(p);
+        add_clip_in_background(p, "recording");
     }
 }
 
 fn replay_saved(app: &AppHandle, path: &str) {
-    add_clip_in_background(path);
+    add_clip_in_background(path, "replay");
     let filename = std::path::Path::new(path)
         .file_name().unwrap_or_default()
         .to_string_lossy().to_string();
@@ -706,33 +713,102 @@ pub fn get_clips(search: String) -> Result<Vec<library::Clip>, String> {
     library::get_all_clips(&search).map_err(|e| e.to_string())
 }
 
+fn db() -> Result<rusqlite::Connection, String> {
+    library::open().map_err(|e| e.to_string())
+}
+
+/// Remove a clip. `mode` = `"library"` drops the row and keeps the file;
+/// `"recycle"` sends the file to the Recycle Bin first (a file that is
+/// already gone just drops the row). The cached thumbnail is deleted in
+/// both cases. Nothing changes if the file cannot be recycled.
 #[tauri::command]
-pub fn delete_clip(clip_id: i64, delete_file: bool) -> Result<(), String> {
-    let (filepath, thumbnail) = library::delete_clip_from_db(clip_id).map_err(|e| e.to_string())?;
-    if delete_file {
-        for p in [&filepath, &thumbnail] {
-            if !p.is_empty() && std::path::Path::new(p).exists() {
-                let _ = std::fs::remove_file(p);
-            }
-        }
+pub fn remove_clip(clip_id: i64, mode: String) -> Result<(), String> {
+    let conn = db()?;
+    let clip = library::get_clip(&conn, clip_id).map_err(|e| e.to_string())?;
+    match mode.as_str() {
+        "library" => {}
+        "recycle" => clip_files::recycle(std::path::Path::new(&clip.filepath))?,
+        other => return Err(format!("unknown remove mode: {other:?}")),
+    }
+    library::delete_row(&conn, clip_id).map_err(|e| e.to_string())?;
+    if !clip.thumbnail.is_empty() {
+        let _ = std::fs::remove_file(&clip.thumbnail);
     }
     Ok(())
 }
 
+/// Rename a clip's file to its sanitized `title` (extension kept, ` (2)`…
+/// on collision) and store the typed title. Returns the updated row.
+#[tauri::command]
+pub fn rename_clip(clip_id: i64, title: String) -> Result<library::Clip, String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err("Enter a name.".into());
+    }
+    let conn = db()?;
+    let clip = library::get_clip(&conn, clip_id).map_err(|e| e.to_string())?;
+    let from = PathBuf::from(&clip.filepath);
+    let dir = from.parent().ok_or("The clip has no folder.")?.to_path_buf();
+    let ext = from.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = clip_files::sanitize_title(title);
+    // The clip's own file does not count as taken (a case-only change is a rename).
+    let is_self = |p: &std::path::Path| p.as_os_str().eq_ignore_ascii_case(from.as_os_str());
+    let to = clip_files::unique_path(&dir, &stem, &ext, |p| !is_self(p) && p.exists());
+
+    if to == from {
+        library::update_name(&conn, clip_id, &clip.filename, &clip.filepath, Some(title))
+            .map_err(|e| e.to_string())?;
+    } else {
+        if clip.missing {
+            return Err("The file is missing, so it can't be renamed.".into());
+        }
+        clip_files::rename_file(&from, &to)?;
+        let filename = to.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let filepath = to.to_string_lossy().into_owned();
+        if let Err(e) = library::update_name(&conn, clip_id, &filename, &filepath, Some(title)) {
+            // Keep the file and the library in step.
+            let _ = std::fs::rename(&to, &from);
+            return Err(e.to_string());
+        }
+    }
+    library::get_clip(&conn, clip_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_favorite(clip_id: i64, favorite: bool) -> Result<(), String> {
+    library::set_favorite(&db()?, clip_id, favorite).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn reveal_in_explorer(path: String) -> Result<(), String> {
+    clip_files::reveal_in_explorer(&path)
+}
+
+#[tauri::command]
+pub fn copy_files_to_clipboard(paths: Vec<String>) -> Result<(), String> {
+    clip_files::copy_files_to_clipboard(&paths)
+}
+
+/// Bytes used by clips per folder, with that drive's free space.
+#[tauri::command]
+pub fn storage_summary() -> Result<Vec<library::FolderUsage>, String> {
+    library::storage_summary(&db()?, clip_files::free_space).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn update_clip_tags(clip_id: i64, tags: String) -> Result<(), String> {
-    library::update_tags_in_db(clip_id, &tags).map_err(|e| e.to_string())
+    library::update_tags(&db()?, clip_id, &tags).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn add_clip(filepath: String) -> Result<library::Clip, String> {
     let meta = probe_file(&filepath).map_err(|e| e.to_string())?;
-    let mut clip = library::add_clip_to_db(&filepath, &meta).map_err(|e| e.to_string())?;
-    if let Ok(ffmpeg) = ffmpeg::find_ffmpeg() {
-        if let Ok(thumb) = generate_thumb(&ffmpeg, &filepath, clip.id) {
-            let _ = library::update_thumbnail(clip.id, &thumb);
-            clip.thumbnail = thumb;
-        }
+    let filename = std::path::Path::new(&filepath)
+        .file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let mut clip = library::add_clip_to_db(&filepath, &meta, library::infer_kind(&filename), None, None)
+        .map_err(|e| e.to_string())?;
+    if let Some(thumb) = attach_thumbnail(&filepath, clip.id) {
+        clip.thumbnail = thumb;
     }
     Ok(clip)
 }
@@ -893,17 +969,53 @@ pub(crate) fn run_export(
     }
 }
 
-/// Trim `[start_time, end_time]` of a clip and export it as MP4 (lossless
-/// stream copy), WebM or GIF.
+/// Where a trim of `source` goes: `<stem> (trim).<format>` next to it, with
+/// ` (2)`… if taken.
+pub(crate) fn export_output_path(
+    source: &std::path::Path, format: &str, exists: impl Fn(&std::path::Path) -> bool,
+) -> PathBuf {
+    let dir = source.parent().unwrap_or(std::path::Path::new("."));
+    let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+    clip_files::unique_path(dir, &format!("{stem} (trim)"), format, exists)
+}
+
+/// Trim `[start_time, end_time]` of a library clip into a new file next to
+/// it, as MP4 (lossless stream copy), WebM or GIF. The original is never
+/// changed. The new file is added to the library (kind `export`, the
+/// source's app, title `"<source title or stem> (trim)"`) and returned.
 #[tauri::command]
 pub async fn export_clip(
-    input_path: String, output_path: String, start_time: f64, end_time: f64, format: String,
-) -> Result<(), String> {
+    source_clip_id: i64, start_time: f64, end_time: f64, format: String,
+) -> Result<library::Clip, String> {
     export_args(&format)?;
+    let source = library::get_clip(&db()?, source_clip_id).map_err(|e| e.to_string())?;
+    if source.missing {
+        return Err("The clip's file is missing.".into());
+    }
     let ffmpeg = ffmpeg::find_ffmpeg().map_err(|e| e.to_string())?;
-    tauri::async_runtime::spawn_blocking(move ||
-        run_export(&ffmpeg, &input_path, &output_path, start_time, end_time, &format))
-        .await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        let src = PathBuf::from(&source.filepath);
+        let output = export_output_path(&src, &format, |p| p.exists());
+        let out = output.to_string_lossy().into_owned();
+        run_export(&ffmpeg, &source.filepath, &out, start_time, end_time, &format)?;
+
+        let meta = probe_file(&out).unwrap_or_else(|_| ClipMeta {
+            duration_s: (end_time - start_time).max(0.0),
+            width: source.width, height: source.height, fps: source.fps,
+            filesize_b: std::fs::metadata(&output).map(|m| m.len() as i64).unwrap_or(0),
+            format: format.clone(),
+        });
+        let base = source.title.clone()
+            .unwrap_or_else(|| src.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+        let title = format!("{base} (trim)");
+        let mut clip = library::add_clip_to_db(&out, &meta, "export", source.app.as_deref(), Some(&title))
+            .map_err(|e| e.to_string())?;
+        if let Some(thumb) = attach_thumbnail(&out, clip.id) {
+            clip.thumbnail = thumb;
+        }
+        Ok(clip)
+    })
+    .await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1039,6 +1151,15 @@ mod export_tests {
         for bad in ["", "MP4", "mkv", "mov", "gif ", "avi"] {
             assert!(export_args(bad).is_err(), "{bad:?} should be rejected");
         }
+    }
+
+    #[test]
+    fn export_output_path_sits_next_to_source() {
+        use std::path::Path;
+        let src = Path::new(r"C:\clips\replay_1.mp4");
+        assert_eq!(export_output_path(src, "gif", |_| false), Path::new(r"C:\clips\replay_1 (trim).gif"));
+        let taken = Path::new(r"C:\clips\replay_1 (trim).mp4");
+        assert_eq!(export_output_path(src, "mp4", |p| p == taken), Path::new(r"C:\clips\replay_1 (trim) (2).mp4"));
     }
 
     #[test]

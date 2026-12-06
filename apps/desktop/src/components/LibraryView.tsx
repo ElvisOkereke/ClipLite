@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback } from "react";
-import { getClips, deleteClip, openPath } from "../api";
+import { getClips, removeClip, openPath } from "../api";
 import { TrimDialog } from "./TrimDialog";
 import type { Clip } from "../types";
 import { convertFileSrc } from "@tauri-apps/api/core";
@@ -36,9 +36,9 @@ export function LibraryView({ onStatus }: Props) {
 
   const handleDelete = async () => {
     if (!selected) return;
-    if (!confirm(`Delete "${selected.filename}" and its file?`)) return;
+    if (!confirm(`Move "${selected.filename}" to the Recycle Bin?`)) return;
     try {
-      await deleteClip(selected.id, true);
+      await removeClip(selected.id, "recycle");
       setSelected(null);
       load(search);
       onStatus("Deleted.");

@@ -2,7 +2,6 @@ import { useState } from "react";
 import { exportClip } from "../api";
 import type { Clip, ExportFormat } from "../types";
 import { EXPORT_FORMATS } from "../types";
-import { save } from "@tauri-apps/plugin-dialog";
 import { convertFileSrc } from "@tauri-apps/api/core";
 
 interface Props {
@@ -35,21 +34,11 @@ export function TrimDialog({ clip, onClose, onStatus }: Props) {
   };
 
   const handleExport = async () => {
-    const ext = EXPORT_FORMATS.find(f => f.value === format)!.ext;
-    const base = clip.filepath.replace(/\.[^.]+$/, "");
-    const defaultPath = `${base}_trimmed.${ext}`;
-
-    const outPath = await save({
-      defaultPath,
-      filters: [{ name: format.toUpperCase(), extensions: [ext] }],
-    });
-
-    if (!outPath) return;
-
+    // Rust picks the output: "<stem> (trim).<ext>" next to the clip.
     setExporting(true);
     try {
-      await exportClip(clip.filepath, outPath, inTime, outTime, format);
-      onStatus(`Saved: ${outPath.split(/[/\\]/).pop()}`);
+      const out = await exportClip(clip.id, inTime, outTime, format);
+      onStatus(`Saved: ${out.filename}`);
       onClose();
     } catch (e: any) {
       onStatus(`Export failed: ${e}`);
