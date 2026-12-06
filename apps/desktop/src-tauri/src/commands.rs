@@ -749,6 +749,9 @@ pub fn save_settings(app: AppHandle, mut settings: Settings, state: State<'_, Se
     settings.settings_version = SETTINGS_VERSION;
     settings.save().map_err(|e| e.to_string())?;
     let old = std::mem::replace(&mut *state.0.lock().unwrap(), settings.clone());
+    if old.asset_dirs() != settings.asset_dirs() {
+        crate::allow_asset_dirs(&app, &settings);
+    }
     if capture_config::ring_limits(&old) != capture_config::ring_limits(&settings) {
         apply_ring_limits(&app, &settings);
     }

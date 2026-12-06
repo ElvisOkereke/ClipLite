@@ -154,17 +154,27 @@ impl Settings {
     }
 
     pub fn resolve_output_dir(&self) -> PathBuf {
-        let expanded = if self.output_dir.starts_with('~') {
-            if let Some(home) = dirs::home_dir() {
-                home.join(self.output_dir.trim_start_matches("~/").trim_start_matches('~'))
-            } else {
-                PathBuf::from(&self.output_dir)
-            }
-        } else {
-            PathBuf::from(&self.output_dir)
-        };
+        let expanded = expand_home(&self.output_dir);
         std::fs::create_dir_all(&expanded).ok();
         expanded
+    }
+
+    /// Folders the webview may load files from through the asset protocol
+    /// (`convertFileSrc`): thumbnails, recordings, replay clips. Empty
+    /// settings are skipped (an empty path would mean the working directory).
+    pub fn asset_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = vec![app_dir().join("thumbnails")];
+        let replay = if self.replay_output_dir.is_empty() { &self.output_dir } else { &self.replay_output_dir };
+        for d in [&self.output_dir, replay] {
+            if d.trim().is_empty() {
+                continue;
+            }
+            let p = expand_home(d);
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+        dirs
     }
 
     pub fn build_output_path(&self, extension: &str) -> PathBuf {
@@ -191,6 +201,14 @@ impl Settings {
             .replace("{datetime}", &now.format("%Y%m%d_%H%M%S").to_string())
             .replace("{date}",     &now.format("%Y%m%d").to_string())
             .replace("{time}",     &now.format("%H%M%S").to_string())
+    }
+}
+
+/// `~`, `~/x` or `~\x` -> the home directory; anything else unchanged.
+fn expand_home(dir: &str) -> PathBuf {
+    match (dir.strip_prefix('~'), dirs::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest.trim_start_matches(['/', '\\'])),
+        _ => PathBuf::from(dir),
     }
 }
 
@@ -266,6 +284,33 @@ mod tests {
         let off: Settings =
             serde_json::from_value(serde_json::json!({ "settings_version": 2, "replay_clear_after_save": false })).unwrap();
         assert!(!off.replay_clear_after_save, "a saved choice is kept");
+    }
+
+    /// `asset_dirs()[0]` is `app_dir()/thumbnails`; other tests may set
+    /// CLIPLITE_HOME concurrently, so only its last component is checked.
+    fn outputs(s: &Settings) -> Vec<PathBuf> {
+        let d = s.asset_dirs();
+        assert!(d[0].ends_with("thumbnails"), "{d:?}");
+        d[1..].to_vec()
+    }
+
+    #[test]
+    fn asset_dirs_cover_thumbnails_and_both_output_folders() {
+        let s = Settings { output_dir: r"D:\Vids".into(), replay_output_dir: r"E:\Replays".into(), ..Settings::default() };
+        assert_eq!(outputs(&s), vec![PathBuf::from(r"D:\Vids"), PathBuf::from(r"E:\Replays")]);
+    }
+
+    #[test]
+    fn asset_dirs_expand_home_and_skip_duplicates_and_empties() {
+        let home = dirs::home_dir().unwrap();
+        let same = Settings { output_dir: "~/Clips".into(), replay_output_dir: String::new(), ..Settings::default() };
+        assert_eq!(outputs(&same), vec![home.join("Clips")]);
+        let back = Settings { output_dir: r"~\Clips".into(), replay_output_dir: String::new(), ..Settings::default() };
+        assert_eq!(outputs(&back), vec![home.join("Clips")]);
+        let twice = Settings { output_dir: r"D:\V".into(), replay_output_dir: r"D:\V".into(), ..Settings::default() };
+        assert_eq!(outputs(&twice), vec![PathBuf::from(r"D:\V")]);
+        let none = Settings { output_dir: String::new(), replay_output_dir: String::new(), ..Settings::default() };
+        assert!(outputs(&none).is_empty(), "never allow the working directory");
     }
 
     #[test]

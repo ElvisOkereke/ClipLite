@@ -78,6 +78,7 @@ pub fn run() {
 
             let settings = settings::Settings::load();
             *app.state::<settings::SettingsState>().0.lock().unwrap() = settings.clone();
+            allow_asset_dirs(app.handle(), &settings);
 
             tray::setup_tray(app)?;
 
@@ -129,6 +130,19 @@ pub fn run() {
                 }
             }
         });
+}
+
+/// Let the webview load thumbnails and clips (`convertFileSrc`) from the
+/// folders `settings` names, on top of the static scope in tauri.conf.json
+/// (which cannot know a configured output folder or `CLIPLITE_HOME`).
+/// Folders allowed earlier stay allowed until the app restarts.
+pub fn allow_asset_dirs(app: &tauri::AppHandle, settings: &settings::Settings) {
+    let scope = app.asset_protocol_scope();
+    for dir in settings.asset_dirs() {
+        if let Err(e) = scope.allow_directory(&dir, true) {
+            log::warn!("asset protocol: cannot allow {}: {e}", dir.display());
+        }
+    }
 }
 
 /// Replace the hotkey listener with one for `hotkeys`. The old listener is
