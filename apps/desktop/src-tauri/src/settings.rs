@@ -161,7 +161,9 @@ impl Settings {
 
     /// Folders the webview may load files from through the asset protocol
     /// (`convertFileSrc`): thumbnails, recordings, replay clips. Empty
-    /// settings are skipped (an empty path would mean the working directory).
+    /// settings are skipped (an empty path would mean the working directory),
+    /// and so are drive roots and the bare home folder: an output folder set
+    /// to `C:\` must not expose the whole drive.
     pub fn asset_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = vec![app_dir().join("thumbnails")];
         let replay = if self.replay_output_dir.is_empty() { &self.output_dir } else { &self.replay_output_dir };
@@ -170,7 +172,8 @@ impl Settings {
                 continue;
             }
             let p = expand_home(d);
-            if !dirs.contains(&p) {
+            let too_broad = p.parent().is_none() || dirs::home_dir().is_some_and(|h| same_dir(&p, &h));
+            if !too_broad && !dirs.contains(&p) {
                 dirs.push(p);
             }
         }
@@ -202,6 +205,12 @@ impl Settings {
             .replace("{date}",     &now.format("%Y%m%d").to_string())
             .replace("{time}",     &now.format("%H%M%S").to_string())
     }
+}
+
+/// Equal ignoring trailing separators and ASCII case (Windows paths).
+fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let norm = |p: &std::path::Path| p.to_string_lossy().trim_end_matches(['/', '\\']).replace('/', "\\").to_ascii_lowercase();
+    norm(a) == norm(b)
 }
 
 /// `~`, `~/x` or `~\x` -> the home directory; anything else unchanged.
@@ -298,6 +307,21 @@ mod tests {
     fn asset_dirs_cover_thumbnails_and_both_output_folders() {
         let s = Settings { output_dir: r"D:\Vids".into(), replay_output_dir: r"E:\Replays".into(), ..Settings::default() };
         assert_eq!(outputs(&s), vec![PathBuf::from(r"D:\Vids"), PathBuf::from(r"E:\Replays")]);
+    }
+
+    #[test]
+    fn asset_dirs_refuse_drive_roots_and_the_home_dir() {
+        for dir in [r"C:\", "Y:/", "C:", r"\\server\share\","~", "~/"] {
+            let s = Settings { output_dir: dir.into(), replay_output_dir: String::new(), ..Settings::default() };
+            assert!(outputs(&s).is_empty(), "{dir} must not be exposed: {:?}", outputs(&s));
+        }
+        let home = dirs::home_dir().unwrap();
+        let s = Settings {
+            output_dir: home.to_string_lossy().into_owned(),
+            replay_output_dir: r"D:\Replays".into(),
+            ..Settings::default()
+        };
+        assert_eq!(outputs(&s), vec![PathBuf::from(r"D:\Replays")], "a safe folder next to a refused one stays");
     }
 
     #[test]

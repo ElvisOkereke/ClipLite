@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use cliplite_core::ipc::{Command, Envelope, Event};
@@ -451,6 +451,35 @@ impl RecordingStatus {
 
 // ── RecorderState ────────────────────────────────────────────────────────────
 
+/// Decides which engine restarts the UI hears about. While the PC is locked
+/// (secure desktop) capture fails over and over; every restart is logged, but
+/// only the first of a streak is surfaced. A streak ends after `QUIET`
+/// without a restart (mirrors the engine's 30 s healthy-run backoff reset).
+#[derive(Debug, Default)]
+pub struct RestartStreak {
+    last: Option<Instant>,
+}
+
+impl RestartStreak {
+    pub const QUIET: Duration = Duration::from_secs(30);
+
+    /// Record a restart at `now`; true if the UI should show it.
+    pub fn on_restart(&mut self, now: Instant) -> bool {
+        let first = self.last.map_or(true, |t| now.saturating_duration_since(t) >= Self::QUIET);
+        self.last = Some(now);
+        first
+    }
+}
+
+/// Shown when a save finds nothing buffered, typically right after a save
+/// that cleared the buffer.
+pub const NOTHING_NEW: &str = "Nothing new since the last clip";
+
+/// The recorder's save error, worded for the UI.
+pub fn friendly_save_error(message: String) -> String {
+    if message == "replay buffer is empty" { NOTHING_NEW.to_string() } else { message }
+}
+
 /// UI-side engine state. The lock is only held briefly, never across a request.
 #[derive(Default)]
 pub struct RecorderInner {
@@ -462,6 +491,8 @@ pub struct RecorderInner {
     pub recording_path: Option<String>,
     /// Last status from the engine, served when a status request times out.
     pub last_status:    RecordingStatus,
+    /// Which engine restarts the UI is told about.
+    pub restarts:       RestartStreak,
 }
 
 #[derive(Default)]

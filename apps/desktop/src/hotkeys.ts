@@ -1,6 +1,8 @@
 /** Pure helpers for the shortcut UI. Chord parsing lives in Rust; the UI only
  *  formats strings Rust already produced. */
 
+import { NOTHING_NEW } from "./replay";
+
 /** Actions the Rust dispatcher supports (hotkey_actions::Action), in UI order. */
 export const HOTKEY_ACTIONS: { key: string; label: string }[] = [
   { key: "start",         label: "Start recording" },
@@ -59,7 +61,8 @@ export interface HotkeyFiredEvent {
 
 /** Toast text for a `hotkey-fired` event. */
 export function firedMessage(e: HotkeyFiredEvent): { text: string; error: boolean } {
-  if (e.error) return { text: e.error, error: true };
+  // A save with nothing buffered (right after a clearing save) is not a failure.
+  if (e.error) return { text: e.error, error: e.error !== NOTHING_NEW };
   const ok: Record<string, string> = {
     start: "Recording started",
     stop: "Recording stopped",

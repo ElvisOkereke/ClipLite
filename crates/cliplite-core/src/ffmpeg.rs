@@ -176,6 +176,13 @@ pub fn build_engine_command(
     if has_audio {
         cmd.extend(["-map".into(), "0:a".into()]);
     }
+    // gfxcapture (WGC) only emits a frame when the screen changes and has no
+    // `dup_frames`; a constant output rate duplicates frames so the encoder
+    // sees steady timing. ddagrab duplicates frames itself (`dup_frames`
+    // defaults to true) and the test pattern is paced by `-re`.
+    if source == CaptureSource::Gfxcapture {
+        cmd.extend(["-fps_mode".into(), "cfr".into(), "-r".into(), fps.to_string()]);
+    }
 
     add_video_encoder_args(&mut cmd, encoder, enc.quality_crf, region.width);
     cmd.extend(["-g".into(), fps.to_string(), "-keyint_min".into(), fps.to_string()]);
