@@ -91,7 +91,9 @@ fn dispatch(engine: &mut Option<Engine>, cmd: Command, cid: &str, emit_fn: &Emit
                     e.set_limits(limits(max_secs, max_mb));
                     reply(e.status())
                 }
-                Command::SaveReplay { secs, output_path } => e.save(secs, PathBuf::from(output_path), cid.to_string()),
+                Command::SaveReplay { secs, output_path, clear } => {
+                    e.save(secs, PathBuf::from(output_path), clear, cid.to_string())
+                }
                 Command::StartRecording { output_path } => match e.start_recording(PathBuf::from(&output_path)) {
                     Ok(()) => reply(Event::RecordingStarted { path: output_path }),
                     Err(err) => reply(error(format!("{err:#}"))),

@@ -131,7 +131,10 @@ impl Engine {
 
     /// Async: emits `ReplaySaved` or `Error` with `cid`. The clip is the ring's
     /// newest `secs` (rounded up to whole chunks) at the moment of the call.
-    pub fn save(&self, secs: u32, out: PathBuf, cid: String) {
+    /// With `clear`, a successful save then drops every chunk up to the newest
+    /// one saved (chunks captured during the remux stay); a failed save
+    /// drops nothing.
+    pub fn save(&self, secs: u32, out: PathBuf, clear: bool, cid: String) {
         let sh = &self.shared;
         if secs == 0 {
             return (sh.emit)(Event::Error { message: "save duration must be at least 1 second".into() }, &cid);
@@ -143,8 +146,11 @@ impl Engine {
         self.worker(move || {
             let event = match save_snapshot(&s, &snap, &out, &cid) {
                 Ok(()) => {
+                    if clear {
+                        s.ring.lock().unwrap().drop_through(snap.last_seq);
+                    }
                     tracing::info!(stage = Stage::ReplaySaved.as_str(), cid = %cid, path = %out.display(),
-                                   duration_s = snap.secs, "replay saved");
+                                   duration_s = snap.secs, cleared = clear, "replay saved");
                     Event::ReplaySaved { path: out.to_string_lossy().into_owned(), duration_s: Some(snap.secs) }
                 }
                 Err(e) => Event::Error { message: format!("save failed: {e:#}") },

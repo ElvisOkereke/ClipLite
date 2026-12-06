@@ -5,13 +5,13 @@ use cliplite_core::ipc;
 
 #[test]
 fn envelope_line_carries_cid_and_still_parses() {
-    let line = ipc_envelope_line(&ipc::Command::SaveReplay { secs: 30, output_path: "o.mp4".into() }, "cid123");
+    let line = ipc_envelope_line(&ipc::Command::SaveReplay { secs: 30, output_path: "o.mp4".into(), clear: true }, "cid123");
     assert!(!line.contains('\n'));
     let v: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(v["cmd"], "save_replay");
     assert_eq!(v["cid"], "cid123");
     let env: ipc::Envelope<ipc::Command> = serde_json::from_str(&line).unwrap();
-    assert!(matches!(env.body, ipc::Command::SaveReplay { secs: 30, .. }));
+    assert!(matches!(env.body, ipc::Command::SaveReplay { secs: 30, clear: true, .. }));
 }
 
 #[test]

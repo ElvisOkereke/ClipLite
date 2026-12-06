@@ -136,7 +136,11 @@ impl Rec {
     }
 
     fn save(&mut self, secs: u32, out: &Path) -> String {
-        self.send(Command::SaveReplay { secs, output_path: out.to_string_lossy().into_owned() })
+        self.send(Command::SaveReplay { secs, output_path: out.to_string_lossy().into_owned(), clear: false })
+    }
+
+    fn save_clearing(&mut self, secs: u32, out: &Path) -> String {
+        self.send(Command::SaveReplay { secs, output_path: out.to_string_lossy().into_owned(), clear: true })
     }
 
     fn status(&mut self) -> Value {
@@ -380,6 +384,43 @@ fn stalled_video_restarts_capture() {
     expect_event(&v, "recording_stopped");
     let d = valid_av(&rec);
     assert!(d >= 5.0, "recording spanning the stall restart: duration {d}");
+}
+
+#[test]
+fn clearing_save_starts_the_next_clip_fresh() {
+    let mut r = engine("clear after save");
+    sleep(secs(6));
+    // A failed save clears nothing.
+    let file = r.out("afile.txt");
+    std::fs::write(&file, b"not a directory").unwrap();
+    let cid = r.save_clearing(30, &file.join("sub").join("bad.mp4"));
+    expect_event(&r.reply(&cid, secs(10)), "error");
+    let kept = r.status()["buffered_secs"].as_f64().unwrap();
+    assert!(kept >= 4.0, "failed save cleared the buffer: {kept}");
+
+    let first = r.out("first.mp4");
+    let cid = r.save_clearing(30, &first);
+    expect_event(&r.reply(&cid, secs(10)), "replay_saved");
+    let d1 = valid_av(&first);
+    assert!(d1 >= 5.0, "first clip has everything buffered: {d1}");
+    let left = r.status()["buffered_secs"].as_f64().unwrap();
+    assert!(left <= 2.0, "buffer not cleared after the save: {left}");
+
+    sleep(secs(3));
+    let second = r.out("second.mp4");
+    let cid = r.save_clearing(30, &second);
+    expect_event(&r.reply(&cid, secs(10)), "replay_saved");
+    let d2 = valid_av(&second);
+    assert!((2.0..=5.1).contains(&d2), "second clip holds only footage after the first save: {d2}");
+
+    // Without `clear` the window keeps rolling: the next clip overlaps.
+    sleep(secs(2));
+    let (a, b) = (r.out("a.mp4"), r.out("b.mp4"));
+    let cid = r.save(30, &a);
+    expect_event(&r.reply(&cid, secs(10)), "replay_saved");
+    let cid = r.save(30, &b);
+    expect_event(&r.reply(&cid, secs(10)), "replay_saved");
+    assert!(valid_av(&b) >= valid_av(&a) - 0.1, "a non-clearing save must not shrink the buffer");
 }
 
 #[test]

@@ -23,12 +23,21 @@ fn legacy_commands_no_longer_parse() {
 #[test]
 fn save_replay_parses() {
     match parse(r#"{"cmd":"save_replay","output_path":"C:\\a b\\c.mp4","secs":60}"#) {
-        Command::SaveReplay { secs, output_path } => {
+        Command::SaveReplay { secs, output_path, clear } => {
             assert_eq!(secs, 60);
             assert_eq!(output_path, r"C:\a b\c.mp4");
+            assert!(!clear, "a sender without `clear` keeps the old behaviour");
         }
         other => panic!("unexpected {other:?}"),
     }
+}
+
+#[test]
+fn save_replay_clear_round_trips() {
+    let cmd = Command::SaveReplay { secs: 30, output_path: "o.mp4".into(), clear: true };
+    let json = serde_json::to_value(&cmd).unwrap();
+    assert_eq!(json, serde_json::json!({"cmd":"save_replay","secs":30,"output_path":"o.mp4","clear":true}));
+    assert!(matches!(parse(&json.to_string()), Command::SaveReplay { clear: true, .. }));
 }
 
 #[test]

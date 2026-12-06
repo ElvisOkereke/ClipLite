@@ -23,6 +23,8 @@ pub struct RingStats {
 pub struct Snapshot {
     pub segments: Vec<(Arc<[u8]>, Vec<Chunk>)>,
     pub secs: f64,
+    /// Sequence number of the newest chunk included (see `drop_through`).
+    pub last_seq: u64,
 }
 
 pub struct ReplayRing {
@@ -31,6 +33,9 @@ pub struct ReplayRing {
     psi: HashMap<u32, Arc<[u8]>>,
     secs: f64,
     bytes: u64,
+    /// Chunks ever pushed; chunk `i` of `chunks` has sequence number
+    /// `pushed - chunks.len() + i`.
+    pushed: u64,
 }
 
 impl ReplayRing {
@@ -41,6 +46,7 @@ impl ReplayRing {
             psi: HashMap::new(),
             secs: 0.0,
             bytes: 0,
+            pushed: 0,
         }
     }
 
@@ -60,6 +66,7 @@ impl ReplayRing {
         self.secs += chunk.duration_s();
         self.bytes += chunk.data.len() as u64;
         self.chunks.push_back(chunk);
+        self.pushed += 1;
         self.evict();
     }
 
@@ -85,7 +92,21 @@ impl ReplayRing {
                 _ => segments.push((self.psi.get(&c.epoch)?.clone(), vec![c.clone()])),
             }
         }
-        Some(Snapshot { segments, secs: total })
+        Some(Snapshot { segments, secs: total, last_seq: self.pushed - 1 })
+    }
+
+    /// Drop every chunk up to and including sequence number `seq` (a
+    /// snapshot's `last_seq`), so the next snapshot starts after it. Chunks
+    /// pushed since that snapshot are kept. May empty the ring.
+    pub fn drop_through(&mut self, seq: u64) {
+        let front_seq = self.pushed - self.chunks.len() as u64;
+        let n = seq.saturating_add(1).saturating_sub(front_seq).min(self.chunks.len() as u64);
+        for _ in 0..n {
+            self.pop_front();
+        }
+        if self.chunks.is_empty() {
+            self.secs = 0.0;
+        }
     }
 
     pub fn stats(&self) -> RingStats {
@@ -100,15 +121,21 @@ impl ReplayRing {
         while self.chunks.len() > 1
             && (self.secs > self.limits.max_secs || self.bytes > self.limits.max_bytes)
         {
-            let old = self.chunks.pop_front().expect("len > 1");
-            self.secs -= old.duration_s();
-            self.bytes -= old.data.len() as u64;
-            if !self.chunks.iter().any(|c| c.epoch == old.epoch) {
-                self.psi.remove(&old.epoch);
-            }
+            self.pop_front();
         }
         if self.chunks.is_empty() {
             self.secs = 0.0;
+        }
+    }
+
+    /// Remove the oldest chunk, pruning its epoch's PSI if no chunk of that
+    /// epoch remains.
+    fn pop_front(&mut self) {
+        let Some(old) = self.chunks.pop_front() else { return };
+        self.secs -= old.duration_s();
+        self.bytes -= old.data.len() as u64;
+        if !self.chunks.iter().any(|c| c.epoch == old.epoch) {
+            self.psi.remove(&old.epoch);
         }
     }
 }
@@ -257,6 +284,60 @@ mod tests {
         assert!((s.secs - 30.0).abs() < 1e-6, "{}", s.secs);
         assert_eq!(s.chunks, 30);
         assert_eq!(s.bytes, 3000);
+    }
+
+    #[test]
+    fn drop_through_removes_the_snapshot_and_keeps_later_chunks() {
+        let mut r = ReplayRing::new(L);
+        r.set_psi(0, psi(1));
+        for i in 0..10 {
+            r.push(ch(0, i as f64, 1.0, 100));
+        }
+        let snap = r.snapshot(4.0).unwrap();
+        // Chunks that arrive while the snapshot is being saved stay.
+        for i in 10..13 {
+            r.push(ch(0, i as f64, 1.0, 100));
+        }
+        r.drop_through(snap.last_seq);
+        let s = r.stats();
+        assert_eq!((s.chunks, s.bytes), (3, 300));
+        assert!((s.secs - 3.0).abs() < 1e-6, "{}", s.secs);
+        let next = r.snapshot(100.0).unwrap();
+        assert_eq!(next.segments[0].1[0].start_pts_90k, 10 * 90_000, "the next save starts after the previous one");
+    }
+
+    #[test]
+    fn drop_through_can_empty_the_ring() {
+        let mut r = ReplayRing::new(L);
+        r.set_psi(0, psi(1));
+        for i in 0..5 {
+            r.push(ch(0, i as f64, 1.0, 100));
+        }
+        let snap = r.snapshot(100.0).unwrap();
+        r.drop_through(snap.last_seq);
+        assert_eq!(r.stats(), RingStats { secs: 0.0, bytes: 0, chunks: 0 });
+        assert!(r.snapshot(1.0).is_none());
+        // Capture continues into the same epoch (pump re-sends its PSI).
+        r.set_psi(0, psi(1));
+        r.push(ch(0, 5.0, 1.0, 100));
+        assert!((r.snapshot(1.0).unwrap().secs - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn drop_through_after_eviction_and_twice_is_safe() {
+        let mut r = ReplayRing::new(RingLimits { max_secs: 3.0, max_bytes: u64::MAX });
+        r.set_psi(0, psi(1));
+        for i in 0..3 {
+            r.push(ch(0, i as f64, 1.0, 100));
+        }
+        let snap = r.snapshot(100.0).unwrap();
+        for i in 3..8 {
+            r.push(ch(0, i as f64, 1.0, 100)); // evicts everything the snapshot had
+        }
+        r.drop_through(snap.last_seq);
+        assert_eq!(r.stats().chunks, 3, "nothing newer than the snapshot is dropped");
+        r.drop_through(snap.last_seq);
+        assert_eq!(r.stats().chunks, 3);
     }
 
     #[test]

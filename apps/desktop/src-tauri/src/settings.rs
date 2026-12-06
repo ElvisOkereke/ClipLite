@@ -32,6 +32,10 @@ pub struct Settings {
     pub replay_filename_template: String,   // e.g. "replay_{datetime}"
     pub selected_monitor: u32,              // last-used monitor index (0 = primary)
     pub max_replay_buffer_size_mb: u32,     // replay ring memory cap in MB (always bounded: 0 = DEFAULT_REPLAY_CAP_MB)
+    /// After a replay save, drop the saved footage from the buffer so the next
+    /// clip starts fresh (true), or keep the window rolling (false). Missing
+    /// in older files -> the container `#[serde(default)]` gives true.
+    pub replay_clear_after_save: bool,
 }
 
 /// Current settings schema. v2 = in-memory replay engine (WS2).
@@ -79,6 +83,7 @@ impl Default for Settings {
             replay_filename_template: "replay_{datetime}".to_string(),
             selected_monitor: 0,
             max_replay_buffer_size_mb: DEFAULT_REPLAY_CAP_MB,
+            replay_clear_after_save: true,
         }
     }
 }
@@ -248,6 +253,19 @@ mod tests {
         assert!(!s.migrate());
         assert_eq!(serde_json::to_value(&s).unwrap(), once);
         assert!(!Settings::default().clone().migrate(), "fresh defaults are already v2");
+    }
+
+    #[test]
+    fn clear_after_save_defaults_on_for_new_and_existing_files() {
+        assert!(Settings::default().replay_clear_after_save);
+        // A v2 file written before the setting existed gets the default too,
+        // without a schema bump.
+        let mut s: Settings = serde_json::from_value(serde_json::json!({ "settings_version": 2 })).unwrap();
+        assert!(s.replay_clear_after_save);
+        assert!(!s.migrate());
+        let off: Settings =
+            serde_json::from_value(serde_json::json!({ "settings_version": 2, "replay_clear_after_save": false })).unwrap();
+        assert!(!off.replay_clear_after_save, "a saved choice is kept");
     }
 
     #[test]

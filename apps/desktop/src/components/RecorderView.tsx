@@ -197,6 +197,15 @@ export function RecorderView({ settings, hwEncoder, onStatus, onSettingsChange }
     const p = listen("hotkey-fired", () => { syncRef.current(); });
     return () => { p.then(f => f()); };
   }, []);
+  // A save may clear the buffer (Settings: "Start fresh"). Show the new fill
+  // level right away, from button and hotkey saves alike; only the buffer
+  // gauge is touched, so a click still in flight is not disturbed.
+  useEffect(() => {
+    const p = listen("replay-saved", async () => {
+      try { setBufferedSecs((await getRecordingStatus()).buffered_secs ?? 0); } catch { /* next poll */ }
+    });
+    return () => { p.then(f => f()); };
+  }, []);
 
   // Capture restarted underneath us (engine crash/respawn) — say so, unobtrusively.
   useEffect(() => {

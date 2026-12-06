@@ -620,9 +620,11 @@ pub(crate) async fn save_replay_core(app: &AppHandle, secs: u32, cid: &str) -> R
         return Err(BUFFER_INACTIVE.into());
     }
     let client = live_client(app).ok_or(BUFFER_INACTIVE)?;
-    let output = settings_of(app).build_replay_output_path(".mp4").to_string_lossy().into_owned();
+    let settings = settings_of(app);
+    let output = settings.build_replay_output_path(".mp4").to_string_lossy().into_owned();
+    let clear = settings.replay_clear_after_save;
     let timeout = Duration::from_secs(u64::from(secs)) + SAVE_EXTRA;
-    match request_ok(&client, Command::SaveReplay { secs, output_path: output }, cid, timeout).await? {
+    match request_ok(&client, Command::SaveReplay { secs, output_path: output, clear }, cid, timeout).await? {
         Event::ReplaySaved { path, .. } => {
             replay_saved(app, &path);
             Ok(path)
