@@ -121,6 +121,7 @@ pub fn spawn_poller(app: tauri::AppHandle) {
                 Elevation::Unknown => log::warn!("could not read ClipLite's own token; elevation notices disabled"),
             }
             let mut notice = ElevationNotice::new();
+            let last_app = app.state::<crate::source_app::LastApp>();
             // Last foreground window: its process is probed only when it changes.
             let mut last: Option<((isize, u32), win::FgProcess)> = None;
             loop {
@@ -134,6 +135,9 @@ pub fn spawn_poller(app: tauri::AppHandle) {
                         let p = win::probe_process(pid);
                         if !p.own && p.elevation == Elevation::Unknown {
                             log::debug!("foreground elevation unknown ({}); no notice", p.exe);
+                        }
+                        if !p.own && !p.path.is_empty() {
+                            *last_app.0.lock().unwrap() = Some(crate::source_app::app_info(&p.path));
                         }
                         last = Some((key, p.clone()));
                         Some(p)
@@ -161,6 +165,19 @@ pub fn spawn_poller(app: tauri::AppHandle) {
 #[cfg(not(windows))]
 pub fn spawn_poller(_app: tauri::AppHandle) {}
 
+/// The foreground window's process now: `(is_clip_lite, full exe path if readable)`.
+#[cfg(windows)]
+pub fn foreground_exe() -> Option<(bool, Option<String>)> {
+    let (_, pid) = win::foreground_window()?;
+    let p = win::probe_process(pid);
+    Some((p.own, Some(p.path).filter(|s| !s.is_empty())))
+}
+
+#[cfg(not(windows))]
+pub fn foreground_exe() -> Option<(bool, Option<String>)> {
+    None
+}
+
 #[cfg(windows)]
 mod win {
     use super::{classify, Elevation, ErrKind};
@@ -182,6 +199,8 @@ mod win {
         pub own: bool,
         pub elevation: Elevation,
         pub exe: String,
+        /// Full image path; empty when unreadable.
+        pub path: String,
     }
 
     /// Reads `TokenIsElevated`; a failure is an error, never "not elevated".
@@ -234,7 +253,7 @@ mod win {
     /// Elevation and exe name of `pid`. ClipLite itself is not probed.
     pub fn probe_process(pid: u32) -> FgProcess {
         if pid == std::process::id() {
-            return FgProcess { own: true, elevation: Elevation::Unknown, exe: String::new() };
+            return FgProcess { own: true, elevation: Elevation::Unknown, exe: String::new(), path: String::new() };
         }
         unsafe {
             let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
@@ -242,18 +261,21 @@ mod win {
                     own: false,
                     elevation: classify(false, Err(ErrKind::Other)),
                     exe: format!("pid {pid}"),
+                    path: String::new(),
                 };
             };
             let mut exe = String::new();
+            let mut full = String::new();
             let mut buf = [0u16; 520];
             let mut len = buf.len() as u32;
             if QueryFullProcessImageNameW(proc, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok() {
                 let path = String::from_utf16_lossy(&buf[..len as usize]);
                 exe = path.rsplit(['\\', '/']).next().unwrap_or("").to_string();
+                full = path;
             }
             let elevation = classify(true, probe(proc));
             let _ = CloseHandle(proc);
-            FgProcess { own: false, elevation, exe }
+            FgProcess { own: false, elevation, exe, path: full }
         }
     }
 }

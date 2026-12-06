@@ -156,6 +156,7 @@ fn reset_after_exit(app: &AppHandle, rec: &mut RecorderInner) {
     rec.client = None;
     rec.buffer_on = false;
     rec.recording_path = None;
+    rec.recording_app = None;
     rec.last_status = RecordingStatus::default();
     tray::set_recording_state(app, false);
     tray::set_replay_state(app, None);
@@ -208,7 +209,8 @@ fn on_unsolicited(app: &AppHandle, ev: Event) {
             recording_finished(app, Some(&path));
         }
         // A save that outlived its request's timeout.
-        Event::ReplaySaved { path, .. } => replay_saved(app, &path),
+        // No request captured an app: the foreground app now is the best guess.
+        Event::ReplaySaved { path, .. } => replay_saved(app, &path, crate::source_app::current(app)),
         Event::Error { message } => log::warn!("[recorder] unsolicited error: {message}"),
         other => log::debug!("[recorder] unsolicited event ignored: {other:?}"),
     }
@@ -343,14 +345,14 @@ fn apply_ring_limits(app: &AppHandle, settings: &Settings) {
 
 /// Add a finished clip (`kind` = `"recording"` or `"replay"`) to the library
 /// and make its thumbnail, off the calling thread.
-fn add_clip_in_background(path: &str, kind: &'static str) {
+fn add_clip_in_background(path: &str, kind: &'static str, app: Option<String>) {
     if path.is_empty() || !std::path::Path::new(path).exists() {
         return;
     }
     let p = path.to_string();
     std::thread::spawn(move || {
         if let Ok(meta) = probe_file(&p) {
-            if let Ok(clip) = library::add_clip_to_db(&p, &meta, kind, None, None) {
+            if let Ok(clip) = library::add_clip_to_db(&p, &meta, kind, app.as_deref(), None) {
                 attach_thumbnail(&p, clip.id);
             }
         }
@@ -368,15 +370,21 @@ fn attach_thumbnail(filepath: &str, clip_id: i64) -> Option<String> {
 
 /// The recording ended (stopped, finalized by the engine, or failed).
 fn recording_finished(app: &AppHandle, path: Option<&str>) {
-    app.state::<RecorderState>().0.lock().unwrap().recording_path = None;
+    let source = {
+        let state = app.state::<RecorderState>();
+        let mut rec = state.0.lock().unwrap();
+        rec.recording_path = None;
+        rec.recording_app.take()
+    };
     tray::set_recording_state(app, false);
     if let Some(p) = path {
-        add_clip_in_background(p, "recording");
+        add_clip_in_background(p, "recording", source);
     }
 }
 
-fn replay_saved(app: &AppHandle, path: &str) {
-    add_clip_in_background(path, "replay");
+/// `source`: the app captured when the save was requested.
+fn replay_saved(app: &AppHandle, path: &str, source: Option<String>) {
+    add_clip_in_background(path, "replay", source);
     let filename = std::path::Path::new(path)
         .file_name().unwrap_or_default()
         .to_string_lossy().to_string();
@@ -427,14 +435,20 @@ pub async fn start_recording(
 /// Start a recording (engine configured from Settings). Shared by the
 /// `start_recording` command and the hotkey dispatcher.
 pub(crate) async fn start_recording_core(app: &AppHandle, cid: &str) -> Result<String, String> {
-    let output = settings_of(app).build_output_path(".mp4").to_string_lossy().into_owned();
+    let source = crate::source_app::current(app);
+    let output = settings_of(app).build_output_path(".mp4", source.as_deref()).to_string_lossy().into_owned();
 
     let client = ensure_client(app)?;
     ensure_engine(app, &client, cid, false).await?;
     let res = request_ok(&client, Command::StartRecording { output_path: output }, cid, CONTROL_TIMEOUT).await;
     match res {
         Ok(Event::RecordingStarted { path }) => {
-            app.state::<RecorderState>().0.lock().unwrap().recording_path = Some(path.clone());
+            {
+                let state = app.state::<RecorderState>();
+                let mut rec = state.0.lock().unwrap();
+                rec.recording_path = Some(path.clone());
+                rec.recording_app = source;
+            }
             tray::set_recording_state(app, true);
             Ok(path)
         }
@@ -629,13 +643,14 @@ pub(crate) async fn save_replay_core(app: &AppHandle, secs: u32, cid: &str) -> R
     }
     let client = live_client(app).ok_or(BUFFER_INACTIVE)?;
     let settings = settings_of(app);
-    let output = settings.build_replay_output_path(".mp4").to_string_lossy().into_owned();
+    let source = crate::source_app::current(app);
+    let output = settings.build_replay_output_path(".mp4", source.as_deref()).to_string_lossy().into_owned();
     let clear = settings.replay_clear_after_save;
     let timeout = Duration::from_secs(u64::from(secs)) + SAVE_EXTRA;
     let reply = request_ok(&client, Command::SaveReplay { secs, output_path: output, clear }, cid, timeout).await;
     match reply.map_err(crate::recorder::friendly_save_error)? {
         Event::ReplaySaved { path, .. } => {
-            replay_saved(app, &path);
+            replay_saved(app, &path, source);
             Ok(path)
         }
         other => Err(format!("unexpected reply to save_replay: {other:?}")),

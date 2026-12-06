@@ -9,6 +9,7 @@ mod tray;
 mod hotkey_listener;
 mod hotkey_actions;
 mod elevation;
+mod source_app;
 mod test_mode;
 
 use std::sync::Mutex;
@@ -41,6 +42,7 @@ pub fn run() {
         .manage(settings::SettingsState::default())
         .manage(EncoderCache::default())
         .manage(HotkeyListenerHandle::default())
+        .manage(source_app::LastApp::default())
         .invoke_handler(tauri::generate_handler![
             commands::find_ffmpeg,
             commands::detect_hw_encoder,

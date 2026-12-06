@@ -180,15 +180,15 @@ impl Settings {
         dirs
     }
 
-    pub fn build_output_path(&self, extension: &str) -> PathBuf {
+    pub fn build_output_path(&self, extension: &str, app: Option<&str>) -> PathBuf {
         let now  = chrono::Local::now();
-        let name = self.apply_template(&self.filename_template, &now);
+        let name = self.apply_template(&self.filename_template, &now, app);
         self.resolve_output_dir().join(format!("{}{}", name, extension))
     }
 
-    pub fn build_replay_output_path(&self, extension: &str) -> PathBuf {
+    pub fn build_replay_output_path(&self, extension: &str, app: Option<&str>) -> PathBuf {
         let now = chrono::Local::now();
-        let name = self.apply_template(&self.replay_filename_template, &now);
+        let name = self.apply_template(&self.replay_filename_template, &now, app);
         let dir = if self.replay_output_dir.is_empty() {
             self.resolve_output_dir()
         } else {
@@ -199,8 +199,10 @@ impl Settings {
         dir.join(format!("{}{}", name, extension))
     }
 
-    fn apply_template(&self, template: &str, now: &chrono::DateTime<chrono::Local>) -> String {
+    fn apply_template(&self, template: &str, now: &chrono::DateTime<chrono::Local>, app: Option<&str>) -> String {
+        let app = crate::clip_files::sanitize_title(app.unwrap_or("Desktop"));
         template
+            .replace("{app}",      &app)
             .replace("{datetime}", &now.format("%Y%m%d_%H%M%S").to_string())
             .replace("{date}",     &now.format("%Y%m%d").to_string())
             .replace("{time}",     &now.format("%H%M%S").to_string())
@@ -370,5 +372,14 @@ mod tests {
         assert_eq!(s.hotkeys["replay_save"], "CommandOrControl+Backquote");
         assert_eq!(s.hotkeys["start"], "");
         assert_eq!(s.hotkeys["annotate"], "CommandOrControl+Shift+A");
+    }
+
+    #[test]
+    fn template_app_token() {
+        let s = Settings { filename_template: "{app}_{datetime}".into(), ..Settings::default() };
+        let name = |app| s.build_output_path(".mp4", app).file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name(Some("Valorant")).starts_with("Valorant_"));
+        assert!(name(None).starts_with("Desktop_"));
+        assert!(name(Some("A/B: C")).starts_with("AB C_"));
     }
 }
