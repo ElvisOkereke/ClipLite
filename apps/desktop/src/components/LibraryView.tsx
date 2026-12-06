@@ -317,7 +317,11 @@ export function LibraryView({ hotkeys, bufferSecs }: Props) {
       const plain = !e.ctrlKey && !e.altKey && !e.metaKey;
       const ctrl = e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey;
       const k = e.key.toLowerCase();
-      if (plain && e.key === "Escape") { if (selectedIdRef.current !== null && !document.fullscreenElement) latest.current.closePanel(); }
+      if (plain && e.key === "Escape") {
+        // In fullscreen, leave Esc to the browser so it exits fullscreen.
+        if (document.fullscreenElement || selectedIdRef.current === null) return;
+        latest.current.closePanel();
+      }
       else if (plain && e.key === " " && card) setSelectedId(clip.id);
       else if (plain && e.key === "Delete") a.askDelete(clip);
       else if (clip.missing) return; // only "Remove from library" applies
