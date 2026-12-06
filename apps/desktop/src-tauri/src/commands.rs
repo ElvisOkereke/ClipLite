@@ -991,6 +991,23 @@ pub(crate) fn export_target(conn: &rusqlite::Connection, source: &std::path::Pat
     })
 }
 
+/// The title a clip shows in the library: the typed title, else
+/// `"{app or Desktop} · {HH:MM}"` with `created_at` (stored UTC) in `tz`.
+/// Mirrors the frontend's `displayTitle`.
+pub(crate) fn export_title_base<Tz: chrono::TimeZone>(
+    title: Option<&str>, app: Option<&str>, created_at: &str, tz: &Tz,
+) -> String
+where Tz::Offset: std::fmt::Display {
+    if let Some(t) = title {
+        return t.to_string();
+    }
+    let app = app.unwrap_or("Desktop");
+    match chrono::NaiveDateTime::parse_from_str(created_at.trim(), "%Y-%m-%d %H:%M:%S") {
+        Ok(utc) => format!("{app} · {}", tz.from_utc_datetime(&utc).format("%H:%M")),
+        Err(_) => app.to_string(),
+    }
+}
+
 /// Trim `[start_time, end_time]` of a library clip into a new file next to
 /// it, as MP4 (lossless stream copy), WebM or GIF. The original is never
 /// changed. The new file is added to the library (kind `export`, the
@@ -1017,8 +1034,9 @@ pub async fn export_clip(
             filesize_b: std::fs::metadata(&output).map(|m| m.len() as i64).unwrap_or(0),
             format: format.clone(),
         });
-        let base = source.title.clone()
-            .unwrap_or_else(|| src.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+        let base = export_title_base(
+            source.title.as_deref(), source.app.as_deref(), &source.created_at, &chrono::Local,
+        );
         let title = format!("{base} (trim)");
         let mut clip = library::add_clip_to_db(&out, &meta, "export", source.app.as_deref(), Some(&title))
             .map_err(|e| e.to_string())?;
@@ -1172,6 +1190,16 @@ mod export_tests {
         assert_eq!(export_output_path(src, "gif", |_| false), Path::new(r"C:\clips\replay_1 (trim).gif"));
         let taken = Path::new(r"C:\clips\replay_1 (trim).mp4");
         assert_eq!(export_output_path(src, "mp4", |p| p == taken), Path::new(r"C:\clips\replay_1 (trim) (2).mp4"));
+    }
+
+    #[test]
+    fn export_title_base_matches_displayed_title() {
+        let tz = chrono::FixedOffset::east_opt(2 * 3600).unwrap();
+        let at = "2026-12-06 10:05:30";
+        assert_eq!(export_title_base(Some("My clip"), Some("Valorant"), at, &tz), "My clip");
+        assert_eq!(export_title_base(None, Some("Valorant"), at, &tz), "Valorant · 12:05");
+        assert_eq!(export_title_base(None, None, at, &tz), "Desktop · 12:05");
+        assert_eq!(export_title_base(None, None, "garbage", &tz), "Desktop");
     }
 
     #[test]

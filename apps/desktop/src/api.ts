@@ -9,7 +9,6 @@ import type {
 import type { HotkeyDescription, HotkeyStatus } from "./hotkeys";
 
 // FFmpeg
-export const findFFmpeg = () => invoke<string>("find_ffmpeg");
 export const detectHwEncoder = () => invoke<string>("detect_hw_encoder");
 
 // Recording
@@ -50,7 +49,6 @@ export const copyFilesToClipboard = (paths: string[]) =>
 export const storageSummary = () => invoke<FolderUsage[]>("storage_summary");
 export const updateClipTags = (clip_id: number, tags: string) =>
   invoke<void>("update_clip_tags", { clipId: clip_id, tags });
-export const addClip = (filepath: string) => invoke<Clip>("add_clip", { filepath });
 
 // Settings
 export const getSettings = () => invoke<Settings>("get_settings");

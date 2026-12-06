@@ -183,7 +183,7 @@ impl Settings {
     pub fn build_output_path(&self, extension: &str, app: Option<&str>) -> PathBuf {
         let now  = chrono::Local::now();
         let name = self.apply_template(&self.filename_template, &now, app);
-        self.resolve_output_dir().join(format!("{}{}", name, extension))
+        free_path(&self.resolve_output_dir(), &name, extension)
     }
 
     pub fn build_replay_output_path(&self, extension: &str, app: Option<&str>) -> PathBuf {
@@ -196,7 +196,7 @@ impl Settings {
             std::fs::create_dir_all(&d).ok();
             d
         };
-        dir.join(format!("{}{}", name, extension))
+        free_path(&dir, &name, extension)
     }
 
     fn apply_template(&self, template: &str, now: &chrono::DateTime<chrono::Local>, app: Option<&str>) -> String {
@@ -211,6 +211,12 @@ impl Settings {
 }
 
 /// Equal ignoring trailing separators and ASCII case (Windows paths).
+/// `dir/name.ext` that does not exist yet (FFmpeg runs with `-y`, so an
+/// existing file would be overwritten); `extension` carries its leading dot.
+fn free_path(dir: &std::path::Path, name: &str, extension: &str) -> PathBuf {
+    crate::clip_files::unique_path(dir, name, extension.trim_start_matches('.'), |p| p.exists())
+}
+
 fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
     let norm = |p: &std::path::Path| p.to_string_lossy().trim_end_matches(['/', '\\']).replace('/', "\\").to_ascii_lowercase();
     norm(a) == norm(b)
@@ -373,6 +379,25 @@ mod tests {
         assert_eq!(s.hotkeys["replay_save"], "CommandOrControl+Backquote");
         assert_eq!(s.hotkeys["start"], "");
         assert_eq!(s.hotkeys["annotate"], "CommandOrControl+Shift+A");
+    }
+
+    #[test]
+    fn output_path_never_overwrites_an_existing_file() {
+        let dir = std::env::temp_dir().join(format!("cliplite_unique_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Valorant.mp4"), b"x").unwrap();
+        let s = Settings {
+            filename_template: "{app}".into(),
+            replay_filename_template: "{app}".into(),
+            output_dir: dir.to_string_lossy().into_owned(),
+            replay_output_dir: dir.to_string_lossy().into_owned(),
+            ..Settings::default()
+        };
+        let name = |p: PathBuf| p.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(name(s.build_output_path(".mp4", Some("Valorant"))), "Valorant (2).mp4");
+        assert_eq!(name(s.build_replay_output_path(".mp4", Some("Valorant"))), "Valorant (2).mp4");
+        assert_eq!(name(s.build_output_path(".mp4", Some("Other"))), "Other.mp4");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

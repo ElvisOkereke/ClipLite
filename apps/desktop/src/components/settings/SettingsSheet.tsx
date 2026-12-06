@@ -36,7 +36,7 @@ export function SettingsSheet({ open, onRequestClose, ...panel }: Props) {
             <Dialog.Title className="sheet-title">Settings</Dialog.Title>
             <Dialog.Close className="icon-btn" aria-label="Close settings">×</Dialog.Close>
           </div>
-          <SettingsPanel {...panel} />
+          <SettingsPanel key={panel.ready ? "ready" : "loading"} {...panel} />
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>

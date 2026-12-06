@@ -19,11 +19,15 @@ describe("captureChanged", () => {
   it("replay_clear_after_save does not", () => {
     expect(captureChanged(SAMPLE, { ...SAMPLE, replay_clear_after_save: false })).toBe(false);
   });
-  it("monitor, quality, encoder and device names count", () => {
+  it("monitor, quality, mic name and device ids count", () => {
     for (const patch of [
-      { selected_monitor: 1 }, { default_quality_crf: 23 }, { hw_encoder: "libx264" },
-      { mic_device: "Mic" }, { sys_audio_device: "Spk" }, { sys_audio_device_id: "s1" },
+      { selected_monitor: 1 }, { default_quality_crf: 23 },
+      { mic_device: "Mic" }, { sys_audio_device_id: "s1" },
     ]) expect(captureChanged(SAMPLE, { ...SAMPLE, ...patch })).toBe(true);
+  });
+  it("hw_encoder and sys_audio_device name do not (encoder is startup-detected; the name is unused, the id matters)", () => {
+    for (const patch of [{ hw_encoder: "libx264" }, { sys_audio_device: "Spk" }])
+      expect(captureChanged(SAMPLE, { ...SAMPLE, ...patch })).toBe(false);
   });
   it("replay length and cap do not (save_settings applies them live; a restart would drop the buffer)", () => {
     for (const patch of [{ replay_buffer_duration_secs: 300 }, { max_replay_buffer_size_mb: 900 }, { capture_cursor: false }])

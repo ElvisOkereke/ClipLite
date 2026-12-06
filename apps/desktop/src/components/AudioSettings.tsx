@@ -85,8 +85,7 @@ export function AudioSettings({ audio, disabled }: { audio: AudioDevices; disabl
 
   return (
     <div className="card">
-      <div className="card-title card-title-row">
-        Audio
+      <div className="card-title card-title-row" style={{ justifyContent: "flex-end" }}>
         <button className="btn btn-sm" title="Re-scan audio devices" aria-label="Re-scan audio devices"
           onClick={audio.rescan} disabled={disabled}>↻</button>
       </div>

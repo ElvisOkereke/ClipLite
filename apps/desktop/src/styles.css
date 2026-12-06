@@ -152,8 +152,8 @@ code { font-size: 11px; color: var(--fg); background: var(--raised); padding: 0 
 .btn.stop::before { content: ""; width: 9px; height: 9px; border-radius: 2px; background: var(--fg); }
 
 .btn-secondary { /* the default .btn look */ }
-.btn-danger, .btn.danger { color: var(--rec); border-color: rgba(239, 68, 68, 0.4); background: var(--rec-soft); }
-.btn-danger:hover:not(:disabled), .btn.danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.22); border-color: var(--rec); }
+.btn.danger { color: var(--rec); border-color: rgba(239, 68, 68, 0.4); background: var(--rec-soft); }
+.btn.danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.22); border-color: var(--rec); }
 .btn-sm { padding: 4px 9px; font-size: 12px; border-radius: var(--radius-sm); }
 
 .icon-btn {
@@ -212,7 +212,6 @@ input::placeholder { color: #5d6470; }
 }
 .card-title-row { display: flex; justify-content: space-between; align-items: center; }
 
-.form-group { margin-bottom: 10px; }
 .form-label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
 .form-row { display: flex; gap: 10px; align-items: center; margin-bottom: 10px; }
 .form-row .form-label { margin: 0; white-space: nowrap; min-width: 120px; }
