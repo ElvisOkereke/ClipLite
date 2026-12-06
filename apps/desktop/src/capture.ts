@@ -28,6 +28,8 @@ export interface Capture {
   elapsedSecs: number;
   /** A record/stop click is in flight. */
   busy: boolean;
+  /** The in-flight click is a stop (the recording state already reads false). */
+  stopping: boolean;
   /** A buffer toggle or save click is in flight. */
   bufferBusy: boolean;
   /** Engine restarts reported by the backend. */
@@ -49,6 +51,7 @@ export function useCapture({ settings, hwEncoder, audio }: CaptureOptions): Capt
   const [isPaused,     setIsPaused]     = useState(false);
   const [elapsedSecs,  setElapsedSecs]  = useState(0);
   const [busy,         setBusy]         = useState(false);
+  const [stopping,     setStopping]     = useState(false);
   const [replayActive, setReplayActive] = useState(false);
   const [replayBusy,   setReplayBusy]   = useState(false);
   const [bufferedSecs, setBufferedSecs] = useState(0);
@@ -176,7 +179,7 @@ export function useCapture({ settings, hwEncoder, audio }: CaptureOptions): Capt
 
   const stopInner = async () => {
     if (busy || !isRecording) return;
-    setBusy(true);
+    setBusy(true); setStopping(true);
     setIsRecording(false); setIsPaused(false); setElapsedSecs(0);
     try {
       const path = await apiStopRecording();
@@ -185,7 +188,7 @@ export function useCapture({ settings, hwEncoder, audio }: CaptureOptions): Capt
         : { title: "Recording stopped", kind: "info" });
     } catch (e) {
       toast({ title: "Stop failed", detail: String(e), kind: "error" });
-    } finally { setBusy(false); }
+    } finally { setBusy(false); setStopping(false); }
   };
 
   const pauseResumeInner = async () => {
@@ -253,6 +256,7 @@ export function useCapture({ settings, hwEncoder, audio }: CaptureOptions): Capt
     paused: isPaused,
     elapsedSecs,
     busy,
+    stopping,
     bufferBusy: replayBusy,
     restarts,
     toggleBuffer: tracked(toggleInner),

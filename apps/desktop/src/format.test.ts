@@ -23,6 +23,10 @@ describe("formatBytes", () => {
     expect(formatBytes(2_040_109_465)).toBe("1.9 GB");
     expect(formatBytes(512 * 1024)).toBe("512 KB");
   });
+  it("rounds before choosing the unit and the decimals", () => {
+    expect(formatBytes(1023.6 * 1024)).toBe("1.0 MB");
+    expect(formatBytes(9.96 * 1024 * 1024)).toBe("10 MB");
+  });
   it("small values", () => {
     expect(formatBytes(0)).toBe("0 B");
     expect(formatBytes(900)).toBe("900 B");
@@ -36,10 +40,15 @@ describe("parseSqliteUtc", () => {
 });
 
 describe("formatLocalTime", () => {
-  it("shows the local wall-clock time as HH:MM", () => {
-    const d = parseSqliteUtc("2026-12-06 17:24:18");
-    const hh = String(d.getHours()).padStart(2, "0");
-    const mm = String(d.getMinutes()).padStart(2, "0");
-    expect(formatLocalTime("2026-12-06 17:24:18", new Date(2026, 11, 6, 20))).toBe(`${hh}:${mm}`);
+  // vitest.config.ts runs the tests in Asia/Kolkata (UTC+05:30, no DST).
+  const now = new Date("2026-12-07T12:00:00Z");
+  it("runs in the fixed test zone", () => {
+    expect(new Date("2026-12-06T00:00:00Z").getTimezoneOffset()).toBe(-330);
+  });
+  it("converts the stored UTC time to local HH:MM", () => {
+    expect(formatLocalTime("2026-12-06 17:24:18", now)).toBe("22:54");
+  });
+  it("crosses midnight into the next local day", () => {
+    expect(formatLocalTime("2026-12-06 20:00:00", now)).toBe("01:30");
   });
 });

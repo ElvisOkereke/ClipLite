@@ -90,16 +90,25 @@ export function TopBar({ capture: c, hotkeys, onOpenSettings }: Props) {
 
       <div className="spacer" />
 
-      <Tip label={c.bufferOn ? `Save the last ${formatClock(target)} as a clip` : "Start the replay buffer first"}>
-        {/* span keeps the tooltip working while the button is disabled */}
-        <span className="tip-wrap">
-          <button type="button" className="btn primary" onClick={() => void c.saveClip()}
-            disabled={!c.bufferOn || c.bufferBusy}>
-            Save clip
-            {saveKeys && <kbd className="kc">{splitDisplay(saveKeys).join("+")}</kbd>}
-          </button>
-        </span>
-      </Tip>
+      {(() => {
+        const save = (
+          // span keeps the tooltip working while the button is disabled
+          <span className="tip-wrap">
+            <button type="button" className="btn primary" onClick={() => void c.saveClip()}
+              disabled={!c.bufferOn || c.bufferBusy}>
+              Save clip
+              {saveKeys && <kbd className="kc">{splitDisplay(saveKeys).join("+")}</kbd>}
+            </button>
+          </span>
+        );
+        // No tooltip while the length is Off (there is no "last 0:00" to save).
+        if (target === 0) return save;
+        return (
+          <Tip label={c.bufferOn ? `Save the last ${formatClock(target)} as a clip` : "Start the replay buffer first"}>
+            {save}
+          </Tip>
+        );
+      })()}
 
       {c.recording ? (
         <div className={`rec-group${c.paused ? " paused" : ""}`} role="group" aria-label="Recording">
@@ -115,7 +124,7 @@ export function TopBar({ capture: c, hotkeys, onOpenSettings }: Props) {
         </div>
       ) : (
         <button type="button" className="btn rec" onClick={() => void c.startRecording()} disabled={c.busy}>
-          Record
+          {c.busy ? (c.stopping ? "Saving…" : "Starting…") : "Record"}
         </button>
       )}
 

@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from "react";
 import * as RToast from "@radix-ui/react-toast";
+import { enqueueToast } from "../toastQueue";
 
 export type ToastKind = "info" | "success" | "error";
 
@@ -25,7 +26,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 
   const toast = useCallback((t: ToastInput) => {
     const id = nextId.current++;
-    setItems(prev => [...prev.filter(i => i.open).slice(-(MAX_VISIBLE - 1)), { ...t, id, open: true }]);
+    setItems(prev => enqueueToast(prev, { ...t, id, open: true }, MAX_VISIBLE));
   }, []);
 
   const close = (id: number) =>

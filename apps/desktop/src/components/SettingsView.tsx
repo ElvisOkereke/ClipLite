@@ -15,11 +15,18 @@ interface Props {
   hwEncoder?: string;
   /** The monitor can't change mid-recording. */
   recording?: boolean;
+  /** Reports whether the form holds edits that weren't saved. */
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
-export function SettingsView({ settings, onSave, ready = true, hwEncoder, recording = false }: Props) {
+export function SettingsView({ settings, onSave, ready = true, hwEncoder, recording = false, onDirtyChange }: Props) {
   const [appliedTick, setAppliedTick] = useState(0);
   const [s, setS] = useState<Settings>({ ...settings });
+  // What the form last matched on disk: its opening copy, then each saved draft.
+  const [baseline, setBaseline] = useState<Settings>(s);
+  const dirty = JSON.stringify(s) !== JSON.stringify(baseline);
+  useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   useEffect(() => { getMonitors().then(setMonitors).catch(() => {}); }, []);
 
@@ -208,7 +215,11 @@ export function SettingsView({ settings, onSave, ready = true, hwEncoder, record
       </div>
 
       <button className="btn btn-primary" style={{ width: "100%" }} disabled={!ready}
-        onClick={async () => { await onSave(s); setAppliedTick(t => t + 1); }}>
+        onClick={async () => {
+          const draft = s;
+          try { await onSave(draft); setBaseline(draft); } catch { /* reported by the caller; keep the edits */ }
+          setAppliedTick(t => t + 1);
+        }}>
         Save Settings
       </button>
     </div>

@@ -2,7 +2,7 @@
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    App, Emitter, Manager, Runtime,
+    App, Manager, Runtime,
 };
 
 pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
@@ -23,9 +23,7 @@ pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
                     let _ = win.set_focus();
                 }
             }
-            "start" => {
-                let _ = app.emit("tray-start-recording", ());
-            }
+            "start" => crate::hotkey_actions::tray_start(app),
             "quit" => {
                 app.exit(0);
             }

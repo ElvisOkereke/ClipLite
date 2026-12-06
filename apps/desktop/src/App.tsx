@@ -57,6 +57,14 @@ function Shell() {
   const [settings,       setSettings]       = useState<Settings>(DEFAULT_SETTINGS);
   const [hwEncoder,      setHwEncoder]      = useState("h264_nvenc");
   const [settingsLoaded, setSettingsLoaded] = useState(false);
+  // Unsaved edits in the settings form; closing the sheet asks before dropping them.
+  const dirtyRef = useRef(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const setDirty = useCallback((d: boolean) => { dirtyRef.current = d; }, []);
+  const goTo = useCallback((v: View) => {
+    if (v === "library" && dirtyRef.current) setConfirmDiscard(true);
+    else setView(v);
+  }, []);
 
   useEffect(() => {
     getSettings().then(s => { setSettings(s); setSettingsLoaded(true); }).catch(console.error);
@@ -64,11 +72,9 @@ function Shell() {
 
     // Tray, hotkey, and replay events
     const unlisteners = [
-      // The recorder page is gone; capture controls live in the top bar.
-      listen("tray-start-recording", () => setView("library")),
+      // Tray "Start Recording" runs in Rust (same path as the Start hotkey).
       listen<string>("navigate", (e) => {
-        if (e.payload === "settings") setView("settings");
-        else if (e.payload === "library") setView("library");
+        if (e.payload === "settings" || e.payload === "library") goTo(e.payload);
       }),
       listen<HotkeyFiredEvent>("hotkey-fired", (e) => {
         // Replay saves already get the "replay-saved" toast; show only failures then.
@@ -89,7 +95,7 @@ function Shell() {
     ];
 
     return () => { unlisteners.forEach(u => u.then(f => f())); };
-  }, [toast]);
+  }, [toast, goTo]);
 
   // Persist a partial settings change immediately. Saves (and the engine
   // re-apply that must follow a capture-setting save) run in order.
@@ -98,12 +104,14 @@ function Shell() {
   const saveChain = useRef<Promise<unknown>>(Promise.resolve());
   const handleSettingsChange = useCallback(async (partial: Partial<Settings>) => {
     const next = { ...settingsRef.current, ...partial };
+    // Optimistic: the UI (and a queued full save) sees the change right away.
     settingsRef.current = next;
     setSettings(next);
     const capture = CAPTURE_KEYS.some(k => k in partial);
     saveChain.current = saveChain.current.then(async () => {
       try {
-        await saveSettings(next);
+        // Latest state at run time, so a queued full save isn't overwritten.
+        await saveSettings(settingsRef.current);
         if (capture) await applyCaptureSettings();
       } catch (e) {
         console.error(e);
@@ -112,28 +120,35 @@ function Shell() {
     });
   }, [toast]);
 
-  const handleSaveSettings = useCallback(async (draft: Settings) => {
-    const old = settingsRef.current;
-    // The audio card owns the devices and saves them immediately; the form
-    // must not write back the copy it took when it opened.
-    const s: Settings = {
-      ...draft,
-      mic_device: old.mic_device, mic_device_id: old.mic_device_id, sys_audio_device_id: old.sys_audio_device_id,
-    };
-    settingsRef.current = s;
-    await saveSettings(s);
-    setSettings(s);
-    if (CAPTURE_KEYS.some(k => old[k] !== s[k])) {
-      await applyCaptureSettings().catch(e =>
-        toast({ title: "Could not apply capture settings", detail: String(e), kind: "error" }));
-    }
-    // Restart the hotkey listener only when the bindings changed (a restart
-    // drops held-key state and briefly removes the hooks), and only here, not
-    // on every incremental save.
-    if (hotkeysChanged(old.hotkeys, s.hotkeys)) {
-      await applyHotkeys().catch(console.error);
-    }
-    toast({ title: "Settings saved", kind: "success" });
+  // Runs in the same chain as the incremental saves, so saves stay in order.
+  // Resolves either way (a failure is toasted); the form stays as typed.
+  const handleSaveSettings = useCallback((draft: Settings): Promise<void> => {
+    const run = saveChain.current.then(async () => {
+      const old = settingsRef.current;
+      // The audio card owns the devices and saves them immediately; the form
+      // must not write back the copy it took when it opened.
+      const s: Settings = {
+        ...draft,
+        mic_device: old.mic_device, mic_device_id: old.mic_device_id, sys_audio_device_id: old.sys_audio_device_id,
+      };
+      await saveSettings(s);
+      settingsRef.current = s;
+      setSettings(s);
+      if (CAPTURE_KEYS.some(k => old[k] !== s[k])) {
+        await applyCaptureSettings().catch(e =>
+          toast({ title: "Could not apply capture settings", detail: String(e), kind: "error" }));
+      }
+      // Restart the hotkey listener only when the bindings changed (a restart
+      // drops held-key state and briefly removes the hooks), and only here, not
+      // on every incremental save.
+      if (hotkeysChanged(old.hotkeys, s.hotkeys)) {
+        await applyHotkeys().catch(console.error);
+      }
+      toast({ title: "Settings saved", kind: "success" });
+    });
+    const done = run.catch(e => { toast({ title: "Could not save settings", detail: String(e), kind: "error" }); throw e; });
+    saveChain.current = done.catch(() => {});
+    return done;
   }, [toast]);
 
   const audio = useAudioDevices(settings, handleSettingsChange);
@@ -151,13 +166,13 @@ function Shell() {
 
   return (
     <div className="shell">
-      <TopBar capture={capture} hotkeys={settings.hotkeys} onOpenSettings={() => setView("settings")} />
+      <TopBar capture={capture} hotkeys={settings.hotkeys} onOpenSettings={() => goTo("settings")} />
 
       <main className="main">
         <LibraryView onStatus={onStatus} />
       </main>
 
-      <Dialog.Root open={view === "settings"} onOpenChange={o => setView(o ? "settings" : "library")}>
+      <Dialog.Root open={view === "settings"} onOpenChange={o => goTo(o ? "settings" : "library")}>
         <Dialog.Portal>
           <Dialog.Overlay className="sheet-overlay" />
           <Dialog.Content className="sheet" aria-describedby={undefined}>
@@ -173,7 +188,28 @@ function Shell() {
                 ready={settingsLoaded}
                 hwEncoder={hwEncoder}
                 recording={capture.recording}
+                onDirtyChange={setDirty}
               />
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      <Dialog.Root open={confirmDiscard} onOpenChange={setConfirmDiscard}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="sheet-overlay confirm-overlay" />
+          <Dialog.Content className="confirm" role="alertdialog">
+            <Dialog.Title className="confirm-title">Discard unsaved settings?</Dialog.Title>
+            <Dialog.Description className="confirm-text">
+              Your changes in Settings haven't been saved.
+            </Dialog.Description>
+            <div className="confirm-actions">
+              <Dialog.Close className="btn">Keep editing</Dialog.Close>
+              <button type="button" className="btn danger" onClick={() => {
+                dirtyRef.current = false;
+                setConfirmDiscard(false);
+                setView("library");
+              }}>Discard</button>
             </div>
           </Dialog.Content>
         </Dialog.Portal>

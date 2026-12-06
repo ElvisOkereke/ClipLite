@@ -17,9 +17,12 @@ const UNITS = ["B", "KB", "MB", "GB", "TB"];
 export function formatBytes(n: number): string {
   let v = Number.isFinite(n) && n > 0 ? n : 0;
   let u = 0;
-  while (v >= 1024 && u < UNITS.length - 1) { v /= 1024; u++; }
-  if (u === 0) return `${Math.round(v)} B`;
-  return `${v < 10 ? v.toFixed(1) : Math.round(v).toString()} ${UNITS[u]}`;
+  // Round to what will be shown first, so 1023.6 KB reads "1.0 MB" and 9.96 MB "10 MB".
+  const shown = (x: number, unit: number) => (unit === 0 || x >= 9.95 ? Math.round(x) : Math.round(x * 10) / 10);
+  while (shown(v, u) >= 1024 && u < UNITS.length - 1) { v /= 1024; u++; }
+  const r = shown(v, u);
+  if (u === 0) return `${r} B`;
+  return `${r < 10 ? r.toFixed(1) : String(r)} ${UNITS[u]}`;
 }
 
 /** SQLite `datetime('now')` text (`"2026-12-06 17:24:18"`) is UTC without a zone marker. */

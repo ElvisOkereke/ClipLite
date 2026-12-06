@@ -588,17 +588,14 @@ fn spawn_action_worker(app: AppHandle) -> tokio::sync::mpsc::UnboundedSender<Job
         async move {
             let Job { action, cid, display } = job;
             let name = action.as_str();
-            let payload = match hotkey_actions::run(&app, action, &cid).await {
-                Ok(()) => {
-                    tracing::info!(cid = %cid, action = name, "hotkey action done");
-                    serde_json::json!({ "action": name, "cid": cid, "display": display })
-                }
+            let result = hotkey_actions::run(&app, action, &cid).await;
+            match &result {
+                Ok(()) => tracing::info!(cid = %cid, action = name, "hotkey action done"),
                 Err(error) => {
-                    tracing::warn!(stage = Stage::Error.as_str(), cid = %cid, action = name, %error, "hotkey action failed");
-                    serde_json::json!({ "action": name, "cid": cid, "error": error })
+                    tracing::warn!(stage = Stage::Error.as_str(), cid = %cid, action = name, %error, "hotkey action failed")
                 }
-            };
-            app.emit("hotkey-fired", payload).ok();
+            }
+            app.emit("hotkey-fired", hotkey_actions::fired_payload(action, &cid, &display, &result)).ok();
         }
     }));
     tx
