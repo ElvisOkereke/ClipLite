@@ -35,6 +35,10 @@ const DEFAULT_SETTINGS: Settings = {
   selected_monitor: 0,
   max_replay_buffer_size_mb: 500,
   replay_clear_after_save: true,
+  overlay_enabled: true,
+  overlay_corner: "top-right",
+  overlay_rec_timer: true,
+  overlay_sound: false,
 };
 
 export default function App() {

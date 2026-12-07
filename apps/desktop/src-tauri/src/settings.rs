@@ -36,6 +36,15 @@ pub struct Settings {
     /// clip starts fresh (true), or keep the window rolling (false). Missing
     /// in older files -> the container `#[serde(default)]` gives true.
     pub replay_clear_after_save: bool,
+    /// In-game pop-ups (overlay window) on clip/recording/buffer events.
+    pub overlay_enabled: bool,
+    /// Corner of the captured monitor the pop-ups appear in.
+    pub overlay_corner: crate::overlay::Corner,
+    /// REC timer chip while recording.
+    pub overlay_rec_timer: bool,
+    /// Short tone on save/start/stop. Off by default: system audio would
+    /// record it into clips.
+    pub overlay_sound: bool,
 }
 
 /// Current settings schema. v2 = in-memory replay engine (WS2).
@@ -84,6 +93,10 @@ impl Default for Settings {
             selected_monitor: 0,
             max_replay_buffer_size_mb: DEFAULT_REPLAY_CAP_MB,
             replay_clear_after_save: true,
+            overlay_enabled: true,
+            overlay_corner: crate::overlay::Corner::TopRight,
+            overlay_rec_timer: true,
+            overlay_sound: false,
         }
     }
 }
@@ -289,6 +302,20 @@ mod tests {
         assert!(!s.migrate());
         assert_eq!(serde_json::to_value(&s).unwrap(), once);
         assert!(!Settings::default().clone().migrate(), "fresh defaults are already v2");
+    }
+
+    #[test]
+    fn settings_defaults_overlay() {
+        let d = Settings::default();
+        assert_eq!((d.overlay_enabled, d.overlay_corner, d.overlay_rec_timer, d.overlay_sound),
+                   (true, crate::overlay::Corner::TopRight, true, false));
+        // A file written before the overlay existed loads the same defaults.
+        let mut s: Settings = serde_json::from_value(serde_json::json!({ "settings_version": 2 })).unwrap();
+        assert_eq!((s.overlay_enabled, s.overlay_corner, s.overlay_rec_timer, s.overlay_sound),
+                   (true, crate::overlay::Corner::TopRight, true, false));
+        assert!(!s.migrate(), "no schema bump");
+        let v = serde_json::to_value(&d).unwrap();
+        assert_eq!(v["overlay_corner"], "top-right");
     }
 
     #[test]
