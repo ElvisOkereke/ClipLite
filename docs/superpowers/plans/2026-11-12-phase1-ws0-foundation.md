@@ -23,7 +23,7 @@
 
 ## Review Focus
 
-1. **Paths with spaces.** The owner's home is `C:\Users\Ah Eeee`, and the repo lives under `Y:\CODING PROJECTS`. Every path passed to FFmpeg, ffprobe, `CreateProcessW` or scripts must survive spaces. Test: Task 1's app-dir test and Task 7's runner tests use a `CLIPLITE_HOME` containing a space.
+1. **Paths with spaces.** The owner's home folder name contains a space (`C:\Users\First Last`), and the repo lives under `Y:\CODING PROJECTS`. Every path passed to FFmpeg, ffprobe, `CreateProcessW` or scripts must survive spaces. Test: Task 1's app-dir test and Task 7's runner tests use a `CLIPLITE_HOME` containing a space.
 2. **Recorder stdout pollution.** A stray `println!`/log on stdout corrupts IPC. Test: Task 4 integration test spawns the recorder binary, sends `{"cmd":"status"}`, and asserts every stdout line parses as an `Event`.
 3. **Fake game stuck in exclusive fullscreen** after a crash, panic or Ctrl+C leaves the owner's display unusable. Test: Task 7 spawns the fake game inside a kill-on-close Job Object, drops the job, and asserts the process exits within 2 s.
 4. **Black or frozen clips counted as passes.** `ddagrab` may not see some exclusive-fullscreen surfaces. Test: Task 7's clip validator flags an all-black clip (ffmpeg `color=black` source) as `black: true` and `testsrc2` as `black: false`.

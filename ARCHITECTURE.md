@@ -375,7 +375,7 @@ NVIDIA HDMI audio:        33 frames, catastrophic stalls, 3.98fps ❌
 Always request `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY`. WASAPI converts from the device's native format to your requested float32. Never trust `wBitsPerSample` from `GetMixFormat()` — `32` can mean float32 OR 24-bit PCM packed in 32-bit containers.
 
 ### Named Pipe Temp Path
-`std::env::temp_dir()` may return an 8.3 short path (e.g. `C:\Users\AHEEEE~1\...`). FFmpeg cannot read 8.3 paths. Always use `std::env::var("USERPROFILE")` for temp file paths.
+`std::env::temp_dir()` may return an 8.3 short path (e.g. `C:\Users\FIRSTL~1\...`). FFmpeg cannot read 8.3 paths. Always use `std::env::var("USERPROFILE")` for temp file paths.
 
 ### EncoderCache
 Hardware encoder detection runs once at startup in a background thread. Cached in `EncoderCache(Mutex<String>)`. `start_recording` reads from cache — never blocks on FFmpeg test encode at record time.
