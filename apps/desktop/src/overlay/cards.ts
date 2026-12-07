@@ -21,6 +21,25 @@ export function addCard(cards: Card[], notice: OverlayNotice, now: number): Card
   return [...cards, { key: `c${counter++}`, notice, expiresAt: now + CARD_MS }].slice(-MAX_CARDS);
 }
 
+export type CardsState = { cards: Card[]; pending: Record<string, string> };
+const MAX_PENDING = 10;
+
+/** `addCard` plus memory of a thumbnail that beat its clip's notice here: it
+ *  is applied when the matching `clipSaved` arrives. */
+export function applyNotice(st: CardsState, notice: OverlayNotice, now: number): CardsState {
+  if (notice.kind === "thumbnailReady") {
+    const hit = st.cards.some(c => c.notice.kind === "clipSaved" && c.notice.id === notice.id);
+    if (hit) return { ...st, cards: addCard(st.cards, notice, now) };
+    const entries = Object.entries({ ...st.pending, [notice.id]: notice.thumbnail }).slice(-MAX_PENDING);
+    return { ...st, pending: Object.fromEntries(entries) };
+  }
+  if (notice.kind === "clipSaved" && notice.id in st.pending) {
+    const { [notice.id]: thumbnail, ...pending } = st.pending;
+    return { cards: addCard(st.cards, { ...notice, thumbnail }, now), pending };
+  }
+  return { ...st, cards: addCard(st.cards, notice, now) };
+}
+
 export const expire = (cards: Card[], now: number): Card[] => cards.filter(c => c.expiresAt > now);
 
 export function cardText(n: OverlayNotice): CardText {

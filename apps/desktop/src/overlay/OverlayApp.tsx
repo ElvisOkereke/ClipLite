@@ -8,22 +8,16 @@
 import { useEffect, useState } from "react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { formatClock } from "../format";
 import { isNewerRec } from "./ordering";
-import { addCard, expire, cardText, type Card } from "./cards";
-import type { OverlayCorner, OverlayNotice, RecState, Settings, Stamped } from "../types";
+import { applyNotice, expire, cardText, type CardsState } from "./cards";
+import { foldRec, recChipText, type Rec } from "./recChip";
+import type { OverlayCorner, OverlayNotice, RecState, Stamped } from "../types";
 import "./overlay.css";
 
 const warn = (what: string) => (e: unknown) => console.warn(`overlay: ${what} failed`, e);
 
-/** RecState plus, while paused, the elapsed seconds frozen when it arrived. */
-type Rec = RecState & { frozenSecs: number | null };
-
-const elapsedSecs = (r: RecState, now: number) =>
-  Math.max(0, (now - (r.startedAtMs ?? now) - r.pausedTotalMs) / 1000);
-
 export function OverlayApp() {
-  const [cards, setCards] = useState<Card[]>([]);
+  const [{ cards }, setCardState] = useState<CardsState>({ cards: [], pending: {} });
   const [rec, setRec] = useState<Rec | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [corner, setCorner] = useState<OverlayCorner>("top-right");
@@ -32,17 +26,13 @@ export function OverlayApp() {
 
   useEffect(() => {
     let lastRecSeq = 0;
-    // Corner decides which edge the stack hugs; re-read on events so a settings change applies.
-    const refreshCorner = () =>
-      invoke<Settings>("get_settings").then(s => setCorner(s.overlay_corner)).catch(warn("get_settings"));
-    refreshCorner();
+    let lastConfigSeq = 0;
     const unlisten = Promise.all([
       listen<Stamped<OverlayNotice>>("overlay-notice", ({ payload }) => {
         const { seq, ...notice } = payload;
         setLastSeq(prev => Math.max(prev, seq));
-        refreshCorner();
         const t = Date.now();
-        setCards(cs => addCard(expire(cs, t), notice as OverlayNotice, t));
+        setCardState(st => applyNotice({ ...st, cards: expire(st.cards, t) }, notice as OverlayNotice, t));
       }),
       listen<Stamped<RecState>>("overlay-rec", ({ payload }) => {
         const { seq, ...state } = payload;
@@ -51,7 +41,13 @@ export function OverlayApp() {
         lastRecSeq = seq;
         const t = Date.now();
         setNow(t);
-        setRec({ ...state, frozenSecs: state.paused ? elapsedSecs(state, t) : null });
+        setRec(foldRec(state, t));
+      }),
+      listen<Stamped<{ corner: OverlayCorner }>>("overlay-config", ({ payload }) => {
+        setLastSeq(prev => Math.max(prev, payload.seq));
+        if (!isNewerRec(payload.seq, lastConfigSeq)) return;
+        lastConfigSeq = payload.seq;
+        setCorner(payload.corner);
       }),
     ]);
     // Listeners first, then tell Rust to flush what it queued.
@@ -63,7 +59,7 @@ export function OverlayApp() {
   useEffect(() => {
     if (cards.length === 0) return;
     const next = Math.min(...cards.map(c => c.expiresAt));
-    const t = setTimeout(() => setCards(cs => expire(cs, Date.now())), Math.max(0, next - Date.now()));
+    const t = setTimeout(() => setCardState(st => ({ ...st, cards: expire(st.cards, Date.now()) })), Math.max(0, next - Date.now()));
     return () => clearTimeout(t);
   }, [cards]);
 
@@ -87,7 +83,7 @@ export function OverlayApp() {
       {rec && chip && (
         <div className={`rec-chip${rec.paused ? " paused" : ""}`}>
           <i />
-          <span>{rec.paused ? "PAUSED" : `REC ${formatClock(rec.frozenSecs ?? elapsedSecs(rec, now))}`}</span>
+          <span>{recChipText(rec, now)}</span>
         </div>
       )}
       {cards.map(c => {
@@ -95,7 +91,9 @@ export function OverlayApp() {
         const thumb = c.notice.kind === "clipSaved" ? c.notice.thumbnail : null;
         return (
           <div key={c.key} className={`toast ${text.tone}`}>
-            {thumb && <img className="tt" src={convertFileSrc(thumb)} alt="" />}
+            {c.notice.kind === "clipSaved" && (thumb
+              ? <img className="tt" src={convertFileSrc(thumb)} alt="" />
+              : <span className="tt" />)}
             <div className="txt">
               <b>{text.title}</b>
               {text.detail && <small>{text.detail}</small>}

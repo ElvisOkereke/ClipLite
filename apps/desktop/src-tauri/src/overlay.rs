@@ -120,6 +120,12 @@ pub struct RecState {
     pub paused_total_ms: u64,
 }
 
+/// Layout config for the page (`overlay-config`): which corner it sits in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct OverlayConfig {
+    pub corner: Corner,
+}
+
 /// Current unix time in ms, for `RecClock`.
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -409,6 +415,7 @@ pub fn apply_settings(app: &AppHandle) {
         if i.shown || chip_visible(&s, &i) {
             show(app, &mut i, &s);
         }
+        queue(&mut i, &mut out, "overlay-config", OverlayConfig { corner: s.overlay_corner });
         let rec = rec_for_ui(&s, i.rec);
         queue(&mut i, &mut out, "overlay-rec", rec);
     }
@@ -431,6 +438,7 @@ pub fn overlay_ready(app: AppHandle) {
         if queued.iter().any(Notice::adds_card) || chip_visible(&s, &i) {
             show(&app, &mut i, &s);
         }
+        queue(&mut i, &mut out, "overlay-config", OverlayConfig { corner: s.overlay_corner });
         for n in queued {
             queue(&mut i, &mut out, "overlay-notice", n);
         }

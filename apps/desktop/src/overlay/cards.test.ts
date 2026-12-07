@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { addCard, expire, cardText, CARD_MS } from "./cards";
+import { addCard, applyNotice, expire, cardText, CARD_MS } from "./cards";
 import type { OverlayNotice } from "../types";
 
 const clip = (id: string, over: Partial<Extract<OverlayNotice, { kind: "clipSaved" }>> = {}): OverlayNotice =>
@@ -32,6 +32,22 @@ describe("cards reducer", () => {
   it("thumbnail_without_card_is_ignored", () => {
     const cs = addCard([], clip("a"), 0);
     expect(addCard(cs, { kind: "thumbnailReady", id: "zzz", thumbnail: "x" }, 1)).toEqual(cs);
+  });
+});
+
+describe("pending thumbnails", () => {
+  it("thumbnail arriving before its clip is applied when the clip arrives", () => {
+    let st = applyNotice({ cards: [], pending: {} }, { kind: "thumbnailReady", id: "a", thumbnail: "C:/t.jpg" }, 0);
+    expect(st.cards).toEqual([]);
+    st = applyNotice(st, clip("a"), 10);
+    expect(st.cards[0].notice).toMatchObject({ kind: "clipSaved", thumbnail: "C:/t.jpg" });
+    expect(st.pending).toEqual({});
+  });
+  it("matching card gets the thumbnail directly", () => {
+    let st = applyNotice({ cards: [], pending: {} }, clip("a"), 0);
+    st = applyNotice(st, { kind: "thumbnailReady", id: "a", thumbnail: "x" }, 5);
+    expect(st.cards[0].notice).toMatchObject({ thumbnail: "x" });
+    expect(st.pending).toEqual({});
   });
 });
 

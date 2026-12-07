@@ -15,7 +15,7 @@ body { font-family: var(--f-body); color: #f2f3f6; }
 
 .toast, .rec-chip {
   position: relative; display: flex; align-items: center; box-sizing: border-box; overflow: hidden;
-  background: rgba(14, 15, 20, .86); backdrop-filter: blur(8px);
+  background: rgba(14, 15, 20, .92);
   border: 1px solid rgba(255, 255, 255, .12); border-radius: 10px; color: #f2f3f6;
   animation: slide-in .18s ease-out;
 }
@@ -34,6 +34,8 @@ body { font-family: var(--f-body); color: #f2f3f6; }
 .rec-chip.paused i { background: #b9bdc8; }
 
 @keyframes slide-in { from { opacity: 0; transform: translateX(16px); } to { opacity: 1; transform: none; } }
+@keyframes slide-in-left { from { opacity: 0; transform: translateX(-16px); } to { opacity: 1; transform: none; } }
+.stack.left .toast, .stack.left .rec-chip { animation-name: slide-in-left; }
 @keyframes drain { from { transform: scaleX(1); } to { transform: scaleX(0); } }
 @media (prefers-reduced-motion: reduce) {
   .toast, .rec-chip { animation: none; }

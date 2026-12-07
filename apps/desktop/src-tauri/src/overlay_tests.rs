@@ -86,6 +86,12 @@ fn ack_from_the_future_is_ignored() {
 }
 
 #[test]
+fn config_payload_is_seq_stamped_corner() {
+    let v = serde_json::to_value(Stamped { seq: 3, body: OverlayConfig { corner: Corner::TopRight } }).unwrap();
+    assert_eq!(v, serde_json::json!({ "seq": 3, "corner": "top-right" }));
+}
+
+#[test]
 fn stamped_payload_carries_seq_and_body() {
     let v = serde_json::to_value(Stamped { seq: 7, body: Notice::BufferOn { secs: 30 } }).unwrap();
     assert_eq!(v, serde_json::json!({ "seq": 7, "kind": "bufferOn", "secs": 30 }));
