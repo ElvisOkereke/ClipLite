@@ -6,6 +6,7 @@ import { CaptureSection } from "./CaptureSection";
 import { AudioSection } from "./AudioSection";
 import { ReplaySection } from "./ReplaySection";
 import { HotkeysSection } from "./HotkeysSection";
+import { OverlaySection } from "./OverlaySection";
 import { StorageSection } from "./StorageSection";
 import { DiagnosticsSection } from "./DiagnosticsSection";
 
@@ -73,6 +74,7 @@ function SettingsPanel({ settings, onSave, ready, hwEncoder, recording, audio, o
         <AudioSection audio={audio} recording={recording} />
         <ReplaySection s={draft} update={update} />
         <HotkeysSection hotkeys={draft.hotkeys} onChange={updateHotkey} refreshKey={appliedTick} />
+        <OverlaySection s={draft} update={update} />
         <StorageSection s={draft} update={update} />
         <DiagnosticsSection />
       </div>

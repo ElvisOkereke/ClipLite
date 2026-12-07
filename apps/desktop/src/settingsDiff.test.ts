@@ -4,6 +4,12 @@ import { SAMPLE } from "./settingsFixture";
 
 
 describe("captureChanged", () => {
+  it("is false for each overlay field", () => {
+    expect(captureChanged(SAMPLE, { ...SAMPLE, overlay_enabled: !SAMPLE.overlay_enabled })).toBe(false);
+    expect(captureChanged(SAMPLE, { ...SAMPLE, overlay_corner: "bottom-left" })).toBe(false);
+    expect(captureChanged(SAMPLE, { ...SAMPLE, overlay_rec_timer: !SAMPLE.overlay_rec_timer })).toBe(false);
+    expect(captureChanged(SAMPLE, { ...SAMPLE, overlay_sound: !SAMPLE.overlay_sound })).toBe(false);
+  });
   it("is false for an identical copy", () => {
     expect(captureChanged(SAMPLE, { ...SAMPLE })).toBe(false);
   });
