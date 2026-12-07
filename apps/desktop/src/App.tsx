@@ -6,6 +6,7 @@ import { SettingsView } from "./components/SettingsView";
 
 import { getSettings, saveSettings, applyHotkeys, detectHwEncoder, applyCaptureSettings } from "./api";
 import type { Settings, View } from "./types";
+import { firedMessage, elevatedNoticeText, hotkeysChanged, type HotkeyFiredEvent } from "./hotkeys";
 
 const DEFAULT_SETTINGS: Settings = {
   output_dir: "",
@@ -18,14 +19,7 @@ const DEFAULT_SETTINGS: Settings = {
   sys_audio_device_id: null,
   capture_cursor: true,
   show_keystroke_hud: true,
-  hotkeys: {
-    start:         "CommandOrControl+Shift+R",
-    stop:          "CommandOrControl+Shift+S",
-    pause:         "CommandOrControl+Shift+P",
-    library:       "CommandOrControl+Shift+L",
-    replay_toggle: "CommandOrControl+Shift+B",
-    replay_save:   "CommandOrControl+Shift+F",
-  },
+  hotkeys: {}, // loaded from Rust (Settings::default is the single source)
   hw_encoder: "auto",
   minimize_to_tray: true,
   filename_template: "recording_{datetime}",
@@ -89,15 +83,32 @@ export default function App() {
   const [status,        setStatus]       = useState("");
   const [hwEncoder,     setHwEncoder]    = useState("h264_nvenc");
   const [replayToast,   setReplayToast]  = useState<string | null>(null); // filename of saved replay
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [hotkeyToast,   setHotkeyToast]  = useState<{ text: string; error: boolean } | null>(null);
+  const [elevatedExe,   setElevatedExe]  = useState<string | null>(null); // dismissible banner
 
   useEffect(() => {
-    getSettings().then(setSettings).catch(console.error);
+    if (!hotkeyToast) return;
+    const id = window.setTimeout(() => setHotkeyToast(null), hotkeyToast.error ? 5000 : 2000);
+    return () => clearTimeout(id);
+  }, [hotkeyToast]);
+
+  useEffect(() => {
+    getSettings().then(s => { setSettings(s); setSettingsLoaded(true); }).catch(console.error);
     detectHwEncoder().then(setHwEncoder).catch(() => {});
 
     // Listen for tray, hotkey, and replay events
     const unlisteners = [
       listen("tray-start-recording", () => setView("recorder")),
-      listen("hotkey-open-library",  () => setView("library")),
+      listen<string>("navigate", (e) => {
+        if (e.payload === "library" || e.payload === "recorder" || e.payload === "settings") setView(e.payload);
+      }),
+      listen<HotkeyFiredEvent>("hotkey-fired", (e) => {
+        // Replay saves already get the "replay-saved" toast; show only failures then.
+        if (e.payload.action === "replay_save" && !e.payload.error) return;
+        setHotkeyToast(firedMessage(e.payload));
+      }),
+      listen<{ exe: string }>("elevated-foreground", (e) => setElevatedExe(e.payload.exe ?? "")),
       listen<string>("replay-saved", (e) => {
         // Show the toast with just the filename
         const filename = e.payload.split(/[/\\]/).pop() ?? e.payload;
@@ -136,9 +147,12 @@ export default function App() {
     if (CAPTURE_KEYS.some(k => old[k] !== s[k])) {
       await applyCaptureSettings().catch(e => setStatus(`Could not apply capture settings: ${e}`));
     }
-    // Re-register hotkeys with the new bindings — only here, not on every
-    // incremental save, so rapid RecorderView changes don't spam reregister.
-    await applyHotkeys().catch(console.error);
+    // Restart the hotkey listener only when the bindings changed (a restart
+    // drops held-key state and briefly removes the hooks), and only here, not
+    // on every incremental save.
+    if (hotkeysChanged(old.hotkeys, s.hotkeys)) {
+      await applyHotkeys().catch(console.error);
+    }
     setStatus("Settings saved.");
     setTimeout(() => setStatus(""), 2000);
   }, []);
@@ -157,6 +171,13 @@ export default function App() {
         ))}
       </nav>
 
+      {elevatedExe !== null && (
+        <div className="notice-banner" role="alert">
+          <span style={{ flex: 1 }}>{elevatedNoticeText(elevatedExe)}</span>
+          <button aria-label="Dismiss" title="Dismiss" onClick={() => setElevatedExe(null)}>×</button>
+        </div>
+      )}
+
       <div className="view">
         {/* Keep RecorderView mounted always so recording state isn't lost on tab switch */}
         <div style={{ display: view === "recorder" ? "block" : "none" }}>
@@ -168,7 +189,7 @@ export default function App() {
           />
         </div>
         {view === "library"  && <LibraryView onStatus={setStatus} />}
-        {view === "settings" && <SettingsView settings={settings} onSave={handleSaveSettings} />}
+        {view === "settings" && <SettingsView settings={settings} onSave={handleSaveSettings} ready={settingsLoaded} />}
       </div>
 
       <div className="status-bar" style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -195,6 +216,10 @@ export default function App() {
           </button>
         )}
       </div>
+
+      {hotkeyToast && (
+        <div className={`toast${hotkeyToast.error ? " error" : ""}`} role="status">{hotkeyToast.text}</div>
+      )}
 
       {/* Replay saved toast — appears for 3 seconds over everything */}
       {replayToast && (

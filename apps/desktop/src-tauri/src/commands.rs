@@ -230,7 +230,7 @@ async fn request_ok(client: &Arc<EngineClient>, cmd: Command, cid: &str, timeout
     }
 }
 
-fn settings_of(app: &AppHandle) -> Settings {
+pub(crate) fn settings_of(app: &AppHandle) -> Settings {
     app.state::<SettingsState>().0.lock().unwrap().clone()
 }
 
@@ -413,19 +413,25 @@ pub async fn start_recording(
     let cid = received("start_recording", cid);
     let _ = (&region, &enc_cfg);
     adopt_ui_selection(&app, &audio_cfg);
-    let output = settings_of(&app).build_output_path(".mp4").to_string_lossy().into_owned();
+    start_recording_core(&app, &cid).await
+}
 
-    let client = ensure_client(&app)?;
-    ensure_engine(&app, &client, &cid, false).await?;
-    let res = request_ok(&client, Command::StartRecording { output_path: output }, &cid, CONTROL_TIMEOUT).await;
+/// Start a recording (engine configured from Settings). Shared by the
+/// `start_recording` command and the hotkey dispatcher.
+pub(crate) async fn start_recording_core(app: &AppHandle, cid: &str) -> Result<String, String> {
+    let output = settings_of(app).build_output_path(".mp4").to_string_lossy().into_owned();
+
+    let client = ensure_client(app)?;
+    ensure_engine(app, &client, cid, false).await?;
+    let res = request_ok(&client, Command::StartRecording { output_path: output }, cid, CONTROL_TIMEOUT).await;
     match res {
         Ok(Event::RecordingStarted { path }) => {
             app.state::<RecorderState>().0.lock().unwrap().recording_path = Some(path.clone());
-            tray::set_recording_state(&app, true);
+            tray::set_recording_state(app, true);
             Ok(path)
         }
         other => {
-            stop_engine_if_idle(&app, &client, &cid).await;
+            stop_engine_if_idle(app, &client, cid).await;
             Err(match other {
                 Err(e) => e,
                 Ok(ev) => format!("unexpected reply to start_recording: {ev:?}"),
@@ -437,43 +443,63 @@ pub async fn start_recording(
 #[tauri::command]
 pub async fn stop_recording(app: AppHandle, cid: Option<String>) -> Result<String, String> {
     let cid = received("stop_recording", cid);
-    let Some(client) = live_client(&app) else {
-        recording_finished(&app, None);
+    stop_recording_core(&app, &cid).await
+}
+
+/// Stop the recording. Shared by `stop_recording` and the hotkey dispatcher.
+pub(crate) async fn stop_recording_core(app: &AppHandle, cid: &str) -> Result<String, String> {
+    let Some(client) = live_client(app) else {
+        recording_finished(app, None);
         return Ok(String::new());
     };
-    let out = match request(&client, Command::StopRecording, &cid, STOP_RECORDING_TIMEOUT).await? {
+    let out = match request(&client, Command::StopRecording, cid, STOP_RECORDING_TIMEOUT).await? {
         Event::RecordingStopped { path } => {
-            recording_finished(&app, Some(&path));
+            recording_finished(app, Some(&path));
             Ok(path)
         }
         // e.g. "not recording", or a failed remux ("…; segments kept at <path>")
         Event::Error { message } => {
-            recording_finished(&app, None);
+            recording_finished(app, None);
             Err(message)
         }
         other => Err(format!("unexpected reply to stop_recording: {other:?}")),
     };
-    stop_engine_if_idle(&app, &client, &cid).await;
+    stop_engine_if_idle(app, &client, cid).await;
     out
 }
 
-async fn pause_or_resume(app: AppHandle, cmd: Command, cid: String) -> Result<(), String> {
-    let client = live_client(&app).ok_or("Not recording")?;
-    let ev = request_ok(&client, cmd, &cid, CONTROL_TIMEOUT).await?;
-    remember_status(&app, &ev);
+async fn pause_or_resume(app: &AppHandle, cmd: Command, cid: &str) -> Result<(), String> {
+    let client = live_client(app).ok_or("Not recording")?;
+    let ev = request_ok(&client, cmd, cid, CONTROL_TIMEOUT).await?;
+    remember_status(app, &ev);
     Ok(())
 }
 
 #[tauri::command]
 pub async fn pause_recording(app: AppHandle, cid: Option<String>) -> Result<(), String> {
     let cid = received("pause_recording", cid);
-    pause_or_resume(app, Command::Pause, cid).await
+    pause_or_resume(&app, Command::Pause, &cid).await
 }
 
 #[tauri::command]
 pub async fn resume_recording(app: AppHandle, cid: Option<String>) -> Result<(), String> {
     let cid = received("resume_recording", cid);
-    pause_or_resume(app, Command::Resume, cid).await
+    pause_or_resume(&app, Command::Resume, &cid).await
+}
+
+/// Pause a running recording, or resume a paused one, based on the engine's
+/// current status (hotkey `pause`).
+pub(crate) async fn toggle_pause(app: &AppHandle, cid: &str) -> Result<(), String> {
+    let client = live_client(app).ok_or("Not recording")?;
+    let ev = request_ok(&client, Command::Status, cid, STATUS_TIMEOUT).await?;
+    let paused = match &ev {
+        Event::Status { recording: true, paused, .. } => *paused,
+        Event::Status { .. } => return Err("Not recording".into()),
+        other => return Err(format!("unexpected reply to status: {other:?}")),
+    };
+    remember_status(app, &ev);
+    let cmd = if paused { Command::Resume } else { Command::Pause };
+    pause_or_resume(app, cmd, cid).await
 }
 
 /// Engine status; short timeout, falling back to the last known status.
@@ -547,18 +573,23 @@ pub async fn apply_capture_settings(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub async fn stop_replay(app: AppHandle, cid: Option<String>) -> Result<(), String> {
     let cid = received("stop_replay", cid);
+    stop_replay_core(&app, &cid).await
+}
+
+/// Stop the buffer. Shared by `stop_replay` and the hotkey dispatcher.
+pub(crate) async fn stop_replay_core(app: &AppHandle, cid: &str) -> Result<(), String> {
     let recording = {
         let state = app.state::<RecorderState>();
         let mut rec = state.0.lock().unwrap();
         rec.buffer_on = false;
         rec.recording_path.is_some()
     };
-    tray::set_replay_state(&app, None);
+    tray::set_replay_state(app, None);
     if recording {
         return Ok(());
     }
-    let Some(client) = live_client(&app) else { return Ok(()) };
-    match request_ok(&client, Command::StopEngine, &cid, CONTROL_TIMEOUT).await {
+    let Some(client) = live_client(app) else { return Ok(()) };
+    match request_ok(&client, Command::StopEngine, cid, CONTROL_TIMEOUT).await {
         Ok(_) => Ok(()),
         Err(e) if e == "engine not running" => Ok(()),
         Err(e) => Err(e),
@@ -568,16 +599,32 @@ pub async fn stop_replay(app: AppHandle, cid: Option<String>) -> Result<(), Stri
 #[tauri::command]
 pub async fn save_replay(app: AppHandle, secs: u32, cid: Option<String>) -> Result<String, String> {
     let cid = received("save_replay", cid);
+    save_replay_core(&app, secs, &cid).await
+}
+
+/// Turn the replay buffer off if it is on, else on (hotkey `replay_toggle`).
+pub(crate) async fn replay_toggle(app: &AppHandle, cid: &str) -> Result<(), String> {
+    let on = app.state::<RecorderState>().0.lock().unwrap().buffer_on;
+    if on {
+        stop_replay_core(app, cid).await
+    } else {
+        start_buffer(app, cid).await.map(drop)
+    }
+}
+
+/// Save the last `secs` of the buffer. Shared by `save_replay` and the hotkey
+/// dispatcher (which passes Settings' buffer length, as the UI does).
+pub(crate) async fn save_replay_core(app: &AppHandle, secs: u32, cid: &str) -> Result<String, String> {
     let buffer_on = app.state::<RecorderState>().0.lock().unwrap().buffer_on;
     if !buffer_on {
         return Err(BUFFER_INACTIVE.into());
     }
-    let client = live_client(&app).ok_or(BUFFER_INACTIVE)?;
-    let output = settings_of(&app).build_replay_output_path(".mp4").to_string_lossy().into_owned();
+    let client = live_client(app).ok_or(BUFFER_INACTIVE)?;
+    let output = settings_of(app).build_replay_output_path(".mp4").to_string_lossy().into_owned();
     let timeout = Duration::from_secs(u64::from(secs)) + SAVE_EXTRA;
-    match request_ok(&client, Command::SaveReplay { secs, output_path: output }, &cid, timeout).await? {
+    match request_ok(&client, Command::SaveReplay { secs, output_path: output }, cid, timeout).await? {
         Event::ReplaySaved { path, .. } => {
-            replay_saved(&app, &path);
+            replay_saved(app, &path);
             Ok(path)
         }
         other => Err(format!("unexpected reply to save_replay: {other:?}")),
@@ -706,6 +753,89 @@ pub fn save_settings(app: AppHandle, mut settings: Settings, state: State<'_, Se
     Ok(())
 }
 
+/// How the UI shows one saved binding.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct HotkeyDescription {
+    pub canonical: String,
+    pub display: String,
+    pub valid: bool,
+}
+
+/// Canonical + display form of each saved binding, so the UI never has to
+/// know the chord grammar. Unparsable or empty strings come back unchanged
+/// with `valid: false` and an empty display.
+pub fn describe_bindings(
+    map: &std::collections::HashMap<String, String>,
+) -> std::collections::HashMap<String, HotkeyDescription> {
+    map.iter()
+        .map(|(action, s)| {
+            let d = match cliplite_core::hotkey::Chord::parse(s) {
+                Ok(c) if !c.is_empty() => HotkeyDescription {
+                    canonical: c.to_canonical(),
+                    display: c.display(),
+                    valid: true,
+                },
+                _ => HotkeyDescription { canonical: s.clone(), display: String::new(), valid: false },
+            };
+            (action.clone(), d)
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub fn describe_hotkeys(
+    hotkeys: std::collections::HashMap<String, String>,
+) -> std::collections::HashMap<String, HotkeyDescription> {
+    describe_bindings(&hotkeys)
+}
+
+/// A chord recorded by the WebView (compatibility mode).
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct WebChordOut {
+    pub canonical: String,
+    pub display: String,
+}
+
+/// `KeyboardEvent.code` names (plus `Mouse3`/`Mouse4`/`Mouse5` for mouse
+/// buttons) -> the same canonical chord the hook would have recorded. Codes
+/// with no binding are dropped; an empty result is an error.
+pub fn chord_from_web_codes(codes: &[String]) -> Result<WebChordOut, String> {
+    use cliplite_core::hotkey::{Chord, Input, MouseButton};
+    let inputs = codes.iter().filter_map(|c| {
+        Input::from_web_code(c).or(match c.as_str() {
+            "Mouse3" => Some(Input::Mouse(MouseButton::Middle)),
+            "Mouse4" => Some(Input::Mouse(MouseButton::X1)),
+            "Mouse5" => Some(Input::Mouse(MouseButton::X2)),
+            _ => None,
+        })
+    });
+    let chord = Chord::from_inputs(inputs);
+    if chord.is_empty() {
+        return Err(format!("no bindable key in {codes:?}"));
+    }
+    Ok(WebChordOut { canonical: chord.to_canonical(), display: chord.display() })
+}
+
+/// Convert a chord the WebView recorded (compatibility mode: the hook sent no
+/// capture events) to canonical form. Every call means the fallback was used,
+/// so it is logged as a warning for the HIL kit to find.
+#[tauri::command]
+pub fn chord_from_web(codes: Vec<String>) -> Result<WebChordOut, String> {
+    let out = chord_from_web_codes(&codes);
+    match &out {
+        Ok(c) => log::warn!("[hotkeys] capture fallback: recorded in WebView compatibility mode {codes:?} -> {}",
+                            c.canonical),
+        Err(e) => log::warn!("[hotkeys] capture fallback: {e}"),
+    }
+    out
+}
+
+/// The factory bindings (`Settings::default`), for the UI's Reset button.
+#[tauri::command]
+pub fn default_hotkeys() -> std::collections::HashMap<String, String> {
+    crate::settings::Settings::default().hotkeys
+}
+
 /// Re-register global hotkeys from the current settings.
 /// Called explicitly after the user confirms changes in SettingsView —
 /// NOT on every incremental save (which fires for every slider/dropdown change).
@@ -831,28 +961,53 @@ pub fn get_debug_state(
 ) -> serde_json::Value {
     let hotkeys = settings.0.lock().unwrap().hotkeys.clone();
     let is_recording = recorder.0.lock().unwrap().recording_path.is_some();
-    let listener_alive = hotkey_handle.0.lock().unwrap().is_some();
-    
+    let hotkey_status = hotkey_handle.0.lock().unwrap().as_ref().map(|l| l.status());
+    let listener_alive = hotkey_status.is_some();
+
     serde_json::json!({
         "hotkeys": hotkeys,
         "listener_alive": listener_alive,
+        "hotkey_status": hotkey_status,
         "is_recording": is_recording,
         "timestamp": chrono::Utc::now().to_rfc3339(),
     })
 }
 
-/// Simulate a hotkey event directly (useful for testing).
-/// Bypasses the OS hotkey system entirely, goes straight to the event emitter.
+/// Run a hotkey action as if its chord was pressed (debug panel / tests).
+/// Goes through the listener's dispatcher, so the action runs in Rust and
+/// `hotkey-fired` is emitted exactly as for a real press. Accepts action
+/// names (`start`, `replay_save`, ...) and the legacy event suffixes
+/// (`start-recording`, ...).
 #[tauri::command]
-pub fn simulate_hotkey(app: AppHandle, action: String) -> Result<(), String> {
-    let event = format!("hotkey-{action}");
-    log::info!("[debug] Simulating hotkey event: {event}");
-    // Target the main window directly — same path as the real hotkey listener.
-    if let Some(win) = app.get_webview_window("main") {
-        win.emit(&event, ()).map_err(|e| e.to_string())
-    } else {
-        app.emit(&event, ()).map_err(|e| e.to_string())
+pub fn simulate_hotkey(
+    action: String,
+    hotkey_handle: State<'_, crate::HotkeyListenerHandle>,
+) -> Result<(), String> {
+    let action = crate::hotkey_actions::Action::from_any(&action)?;
+    log::info!("[debug] simulating hotkey action {}", action.as_str());
+    with_listener(&hotkey_handle, |l| l.simulate(action))
+}
+
+fn with_listener(
+    handle: &crate::HotkeyListenerHandle,
+    f: impl FnOnce(&crate::hotkey_listener::HotkeyListener) -> Result<(), String>,
+) -> Result<(), String> {
+    match handle.0.lock().unwrap().as_ref() {
+        Some(l) => f(l),
+        None => Err("hotkey listener is not running".into()),
     }
+}
+
+/// Start recording a chord for the settings UI. The matcher is paused until
+/// the capture ends; progress arrives as `hotkey-capture` events.
+#[tauri::command]
+pub fn begin_hotkey_capture(hotkey_handle: State<'_, crate::HotkeyListenerHandle>) -> Result<(), String> {
+    with_listener(&hotkey_handle, |l| l.begin_capture())
+}
+
+#[tauri::command]
+pub fn cancel_hotkey_capture(hotkey_handle: State<'_, crate::HotkeyListenerHandle>) -> Result<(), String> {
+    with_listener(&hotkey_handle, |l| l.cancel_capture())
 }
 
 
@@ -921,5 +1076,52 @@ mod export_tests {
             assert!((d - 2.0).abs() < 0.6, "{fmt}: duration {d}");
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod describe_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn describes_legacy_and_new_strings() {
+        let mut m = HashMap::new();
+        m.insert("start".to_string(), "CommandOrControl+Shift+R".to_string());
+        m.insert("stop".to_string(), "".to_string());
+        m.insert("pause".to_string(), "Bogus+Nope".to_string());
+        let d = describe_bindings(&m);
+        assert_eq!(d["start"], HotkeyDescription {
+            canonical: "Ctrl+Shift+R".into(), display: "Ctrl + Shift + R".into(), valid: true,
+        });
+        assert!(!d["stop"].valid && d["stop"].display.is_empty());
+        assert!(!d["pause"].valid);
+    }
+
+    fn codes(c: &[&str]) -> Vec<String> {
+        c.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn chord_from_web_codes_builds_canonical_chord() {
+        assert_eq!(chord_from_web_codes(&codes(&["ControlRight", "AltLeft", "F12"])), Ok(WebChordOut {
+            canonical: "Ctrl+Alt+F12".into(), display: "Ctrl + Alt + F12".into(),
+        }));
+        assert_eq!(chord_from_web_codes(&codes(&["ControlLeft", "Backquote"])).unwrap().canonical, "Ctrl+Backquote");
+        assert_eq!(chord_from_web_codes(&codes(&["ShiftLeft", "Mouse4"])).unwrap().canonical, "Shift+Mouse4");
+        assert_eq!(chord_from_web_codes(&codes(&["MetaLeft", "Digit1"])).unwrap().canonical, "Win+1");
+        // Unmappable codes are dropped; nothing usable is an error.
+        assert_eq!(chord_from_web_codes(&codes(&["Unidentified", "KeyK"])).unwrap().canonical, "K");
+        assert!(chord_from_web_codes(&codes(&["Unidentified"])).is_err());
+        assert!(chord_from_web_codes(&[]).is_err());
+    }
+
+    #[test]
+    fn default_hotkeys_all_parse_and_cover_every_action() {
+        let d = crate::settings::Settings::default().hotkeys;
+        for a in ["start", "stop", "pause", "replay_toggle", "replay_save", "library"] {
+            assert!(d.contains_key(a), "{a}");
+        }
+        assert!(describe_bindings(&d).values().all(|x| x.valid));
     }
 }

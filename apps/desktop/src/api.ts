@@ -6,33 +6,29 @@ import type {
   AudioConfig, AudioDevice, Clip, EncConfig, ExportFormat,
   MonitorInfo, RecordingStatus, Region, Settings,
 } from "./types";
+import type { HotkeyDescription, HotkeyStatus } from "./hotkeys";
 
 // FFmpeg
 export const findFFmpeg = () => invoke<string>("find_ffmpeg");
 export const detectHwEncoder = () => invoke<string>("detect_hw_encoder");
-
-// Correlation id from a hotkey press (see cliplite_core::telemetry). Handlers
-// are also wired to onClick, which passes a MouseEvent — only forward strings.
-const corr = (cid?: unknown) => (typeof cid === "string" ? cid : undefined);
 
 // Recording
 export const startRecording = (
   region: Region,
   audio_cfg: AudioConfig,
   enc_cfg: EncConfig,
-  cid?: unknown,
-) => invoke<string>("start_recording", { region, audioCfg: audio_cfg, encCfg: enc_cfg, cid: corr(cid) });
+) => invoke<string>("start_recording", { region, audioCfg: audio_cfg, encCfg: enc_cfg });
 
-export const stopRecording = (cid?: unknown) => invoke<string>("stop_recording", { cid: corr(cid) });
-export const pauseRecording = (cid?: unknown) => invoke<void>("pause_recording", { cid: corr(cid) });
-export const resumeRecording = (cid?: unknown) => invoke<void>("resume_recording", { cid: corr(cid) });
+export const stopRecording = () => invoke<string>("stop_recording");
+export const pauseRecording = () => invoke<void>("pause_recording");
+export const resumeRecording = () => invoke<void>("resume_recording");
 export const getRecordingStatus = () => invoke<RecordingStatus>("get_recording_status");
 
 // Replay buffer
-export const startReplay = (region: Region, audio_cfg: AudioConfig, enc_cfg: EncConfig, cid?: unknown) =>
-  invoke<string>("start_replay", { region, audioCfg: audio_cfg, encCfg: enc_cfg, cid: corr(cid) });
-export const stopReplay  = (cid?: unknown) => invoke<void>("stop_replay", { cid: corr(cid) });
-export const saveReplay  = (secs: number, cid?: unknown) => invoke<string>("save_replay", { secs, cid: corr(cid) });
+export const startReplay = (region: Region, audio_cfg: AudioConfig, enc_cfg: EncConfig) =>
+  invoke<string>("start_replay", { region, audioCfg: audio_cfg, encCfg: enc_cfg });
+export const stopReplay  = () => invoke<void>("stop_replay");
+export const saveReplay  = (secs: number) => invoke<string>("save_replay", { secs });
 
 // Audio
 export const listAudioDevices = () => invoke<AudioDevice[]>("list_audio_devices");
@@ -64,3 +60,15 @@ export const exportClip = (
 
 // Re-apply monitor/audio/fps/quality to the running replay buffer (no-op while recording)
 export const applyCaptureSettings = () => invoke<void>("apply_capture_settings");
+
+// Hotkeys (Rust owns capture, matching and actions)
+export const beginHotkeyCapture = () => invoke<void>("begin_hotkey_capture");
+export const cancelHotkeyCapture = () => invoke<void>("cancel_hotkey_capture");
+export const describeHotkeys = (hotkeys: Record<string, string>) =>
+  invoke<Record<string, HotkeyDescription>>("describe_hotkeys", { hotkeys });
+export const defaultHotkeys = () => invoke<Record<string, string>>("default_hotkeys");
+export const getHotkeyStatus = () =>
+  invoke<{ hotkey_status: HotkeyStatus | null }>("get_debug_state").then(s => s.hotkey_status);
+/** Canonical chord from WebView `KeyboardEvent.code`s (capture compatibility mode; logged in Rust). */
+export const chordFromWeb = (codes: string[]) =>
+  invoke<{ canonical: string; display: string }>("chord_from_web", { codes });

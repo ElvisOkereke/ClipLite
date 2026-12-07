@@ -143,25 +143,60 @@ export function RecorderView({ settings, hwEncoder, onStatus, onSettingsChange }
     return () => clearInterval(id);
   }, [isRecording, isPaused]);
 
-  // ── Status poll — detects crashes and keeps replay state in sync ─────────
+  // ── Status sync ───────────────────────────────────────────────────────────
+  // Hotkey actions run in Rust, so the backend is the source of truth: pull
+  // its status every 3 s and immediately after a `hotkey-fired` event.
+  const busyRef = useRef(busy); busyRef.current = busy;
+  const replayBusyRef = useRef(replayBusy); replayBusyRef.current = replayBusy;
+  const isRecordingRef = useRef(isRecording); isRecordingRef.current = isRecording;
+  const isPausedRef = useRef(isPaused); isPausedRef.current = isPaused;
+  const replayActiveRef = useRef(replayActive); replayActiveRef.current = replayActive;
+  // epochRef is bumped by every local action; a poll that started before one
+  // is stale and must not overwrite the state that action set.
+  const epochRef = useRef(0);
+  const syncRef = useRef<() => Promise<void>>(async () => {});
+  syncRef.current = async () => {
+    if (busy || replayBusy) return; // a click-driven action is mid-flight and will set the state itself
+    const epoch = epochRef.current;
+    try {
+      const s = await getRecordingStatus();
+      if (epoch !== epochRef.current || busyRef.current || replayBusyRef.current) return;
+      const wasRecording = isRecordingRef.current;
+      const wasPaused = isPausedRef.current;
+      if (s.is_recording !== wasRecording) {
+        setIsRecording(s.is_recording);
+        if (s.is_recording) {
+          startedAtRef.current = Date.now() - (s.elapsed_seconds ?? 0) * 1000;
+          pausedDurRef.current = 0;
+          onStatus("Recording started.");
+        } else {
+          setElapsedSecs(0);
+          onStatus("Recording stopped.");
+        }
+      }
+      const paused = s.is_recording && s.is_paused;
+      if (paused !== wasPaused) {
+        if (paused) pauseStartRef.current = Date.now();
+        else if (wasRecording) pausedDurRef.current += Date.now() - pauseStartRef.current;
+        setIsPaused(paused);
+        if (s.is_recording && wasRecording) onStatus(paused ? "Paused." : "Resumed.");
+      }
+      if (s.replay_active !== replayActiveRef.current) {
+        setReplayActive(s.replay_active);
+        onStatus(s.replay_active ? "Replay buffer active." : "Replay buffer stopped.");
+      }
+      setBufferedSecs(s.buffered_secs ?? 0);
+      setRestarts(s.restarts ?? 0);
+    } catch { /* ignore */ }
+  };
   useEffect(() => {
-    const poll = window.setInterval(async () => {
-      try {
-        const s = await getRecordingStatus();
-        // Detect recording crash
-        if (isRecording && !s.is_recording) {
-          setIsRecording(false); setIsPaused(false); setElapsedSecs(0);
-        }
-        // Keep replay state in sync with the backend (catches external kills too)
-        if (s.replay_active !== replayActive) {
-          setReplayActive(s.replay_active);
-        }
-        setBufferedSecs(s.buffered_secs ?? 0);
-        setRestarts(s.restarts ?? 0);
-      } catch { /* ignore */ }
-    }, 3000);
+    const poll = window.setInterval(() => syncRef.current(), 3000);
     return () => clearInterval(poll);
-  }, [isRecording, replayActive]);
+  }, []);
+  useEffect(() => {
+    const p = listen("hotkey-fired", () => { syncRef.current(); });
+    return () => { p.then(f => f()); };
+  }, []);
 
   // Capture restarted underneath us (engine crash/respawn) — say so, unobtrusively.
   useEffect(() => {
@@ -169,16 +204,6 @@ export function RecorderView({ settings, hwEncoder, onStatus, onSettingsChange }
     return () => { p.then(f => f()); };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  // ── Global hotkey refs ────────────────────────────────────────────────────
-  // Handlers are defined later in the file, so initialize refs with no-ops.
-  // They are updated on every render via the useEffect blocks below, so
-  // the listener callbacks always invoke the current handler with current state.
-  const handleStartRecordRef  = useRef<(cid?: string) => void>(() => {});
-  const handleStopRecordRef   = useRef<(cid?: string) => void>(() => {});
-  const handlePauseResumeRef  = useRef<(cid?: string) => void>(() => {});
-  const handleReplayToggleRef = useRef<(cid?: string) => void>(() => {});
-  const handleSaveReplayRef   = useRef<(cid?: string) => void>(() => {});
 
   const elapsedStr = useCallback((secs: number) => {
     const h = Math.floor(secs / 3600);
@@ -211,17 +236,23 @@ export function RecorderView({ settings, hwEncoder, onStatus, onSettingsChange }
     return { x: m.x??0, y: m.y??0, width: m.width??1920, height: m.height??1080, monitor: selectedMonitor };
   };
 
+  // Every local action bumps the epoch before and after, so an in-flight
+  // status poll can never overwrite what the action just set.
+  const tracked = (f: () => Promise<void>) => async () => {
+    epochRef.current++;
+    try { await f(); } finally { epochRef.current++; }
+  };
   // handleRecord is the UI button toggle (start if stopped, stop if recording)
   const handleRecord = async () => {
     if (isRecording) { await handleStopRecord(); } else { await handleStartRecord(); }
   };
 
-  const handleStartRecord = async (cid?: string) => {
+  const handleStartRecordInner = async () => {
     if (busy || isRecording) return;
     setBusy(true);
     onStatus("Starting…");
     try {
-      const path = await startRecording(buildRegion(), buildAudioCfg(), buildEncCfg(), cid);
+      const path = await startRecording(buildRegion(), buildAudioCfg(), buildEncCfg());
       startedAtRef.current = Date.now(); pausedDurRef.current = 0;
       setIsRecording(true); setIsPaused(false);
       onStatus(`Recording → ${path.split(/[/\\]/).pop()}`);
@@ -230,28 +261,28 @@ export function RecorderView({ settings, hwEncoder, onStatus, onSettingsChange }
     } finally { setBusy(false); }
   };
 
-  const handleStopRecord = async (cid?: string) => {
+  const handleStopRecordInner = async () => {
     if (busy || !isRecording) return;
     setBusy(true);
     setIsRecording(false); setIsPaused(false); setElapsedSecs(0);
     onStatus("Stopping…");
     try {
-      const path = await stopRecording(cid);
+      const path = await stopRecording();
       onStatus(path ? `Saved: ${path.split(/[/\\]/).pop()}` : "Stopped.");
     } catch (e: any) {
       onStatus(`Stop error: ${e}`);
     } finally { setBusy(false); }
   };
 
-  const handlePauseResume = async (cid?: string) => {
+  const handlePauseResumeInner = async () => {
     if (!isRecording || busy) return;
     try {
       if (isPaused) {
-        await resumeRecording(cid);
+        await resumeRecording();
         pausedDurRef.current += Date.now() - pauseStartRef.current;
         setIsPaused(false); onStatus("Resumed.");
       } else {
-        await pauseRecording(cid);
+        await pauseRecording();
         pauseStartRef.current = Date.now();
         setIsPaused(true); onStatus("Paused.");
       }
@@ -259,16 +290,16 @@ export function RecorderView({ settings, hwEncoder, onStatus, onSettingsChange }
   };
 
   // ── Replay buffer handlers ────────────────────────────────────────────────
-  const handleReplayToggle = async (cid?: string) => {
+  const handleReplayToggleInner = async () => {
     if (replayBusy || REPLAY_OPTIONS[replayIdx].secs === 0) return;
     setReplayBusy(true);
     try {
       if (replayActive) {
-        await stopReplay(cid);
+        await stopReplay();
         setReplayActive(false);
         onStatus("Replay buffer stopped.");
       } else {
-        await startReplay(buildRegion(), buildAudioCfg(), buildEncCfg(), cid);
+        await startReplay(buildRegion(), buildAudioCfg(), buildEncCfg());
         setReplayActive(true);
         onStatus(`Replay buffer active (${REPLAY_OPTIONS[replayIdx].label}).`);
       }
@@ -277,14 +308,14 @@ export function RecorderView({ settings, hwEncoder, onStatus, onSettingsChange }
     } finally { setReplayBusy(false); }
   };
 
-  const handleSaveReplay = async (cid?: string) => {
+  const handleSaveReplayInner = async () => {
     if (!replayActive || replayBusy) return;
     setReplayBusy(true);
     const secs = REPLAY_OPTIONS[replayIdx].secs;
     if (secs === 0) { onStatus("Set a replay duration first."); setReplayBusy(false); return; }
     onStatus("Saving replay…");
     try {
-      const path = await saveReplay(secs, cid);
+      const path = await saveReplay(secs);
       onStatus(path ? `Replay saved: ${path.split(/[/\\]/).pop()}` : "Replay saved.");
       // Buffer is auto-restarted on the backend — keep replayActive=true optimistically.
       // A status poll will correct it within 3s if restart actually failed.
@@ -296,44 +327,11 @@ export function RecorderView({ settings, hwEncoder, onStatus, onSettingsChange }
     } finally { setReplayBusy(false); }
   };
 
-  // ── Keep hotkey refs pointing at latest handlers (runs after every render) ─
-  // This is a synchronous assignment, not a useEffect, so refs are always
-  // current before any event handler could fire.
-  handleStartRecordRef.current  = handleStartRecord;
-  handleStopRecordRef.current   = handleStopRecord;
-  handlePauseResumeRef.current  = handlePauseResume;
-  handleReplayToggleRef.current = handleReplayToggle;
-  handleSaveReplayRef.current   = handleSaveReplay;
-
-  // ── Register hotkey listeners exactly once on mount ───────────────────────
-  useEffect(() => {
-    console.log("[hotkeys] Registering listeners...");
-    const events = [
-      "hotkey-start-recording",
-      "hotkey-stop-recording",
-      "hotkey-pause-recording",
-      "hotkey-replay-toggle",
-      "hotkey-replay-save",
-    ] as const;
-
-    // Payload carries the correlation id minted by the Rust hotkey hook.
-    const handlers: Record<string, (cid?: string) => void> = {
-      "hotkey-start-recording": (cid) => handleStartRecordRef.current(cid),
-      "hotkey-stop-recording":  (cid) => handleStopRecordRef.current(cid),
-      "hotkey-pause-recording": (cid) => handlePauseResumeRef.current(cid),
-      "hotkey-replay-toggle":   (cid) => handleReplayToggleRef.current(cid),
-      "hotkey-replay-save":     (cid) => handleSaveReplayRef.current(cid),
-    };
-
-    const promises = events.map(name =>
-      listen<{ cid?: string } | null>(name, (e) => handlers[name](e.payload?.cid))
-        .then(unlisten => { console.log(`[hotkeys] ✓ registered ${name}`); return unlisten; })
-        .catch(err => { console.error(`[hotkeys] ✗ FAILED to register ${name}:`, err); return () => {}; })
-    );
-
-    return () => { promises.forEach(p => p.then(f => f())); };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  const handleStartRecord = tracked(handleStartRecordInner);
+  const handleStopRecord = tracked(handleStopRecordInner);
+  const handlePauseResume = tracked(handlePauseResumeInner);
+  const handleReplayToggle = tracked(handleReplayToggleInner);
+  const handleSaveReplay = tracked(handleSaveReplayInner);
 
   // ── Render ────────────────────────────────────────────────────────────────
   return (
