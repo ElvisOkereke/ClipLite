@@ -9,6 +9,29 @@ fn status(engine_running: bool, recording: bool) -> Event {
 }
 
 #[test]
+fn only_the_first_restart_of_a_streak_is_surfaced() {
+    let t0 = std::time::Instant::now();
+    let s = |n: u64| t0 + Duration::from_secs(n);
+    let mut streak = RestartStreak::default();
+    assert!(streak.on_restart(s(0)), "first restart ever");
+    // Locked PC: restarts every 1-5 s are logged but not surfaced.
+    for t in [1, 3, 7, 12, 17, 22, 27] {
+        assert!(!streak.on_restart(s(t)), "t={t}");
+    }
+    // 30 s without a restart = healthy again; the next one is surfaced.
+    assert!(streak.on_restart(s(57)));
+    assert!(!streak.on_restart(s(86)), "29 s is not quiet enough");
+    assert!(streak.on_restart(s(116)));
+}
+
+#[test]
+fn empty_buffer_save_error_is_friendly() {
+    assert_eq!(friendly_save_error("replay buffer is empty".into()), "Nothing new since the last clip");
+    assert_eq!(NOTHING_NEW, "Nothing new since the last clip");
+    assert_eq!(friendly_save_error("save failed: disk full".into()), "save failed: disk full");
+}
+
+#[test]
 fn status_maps_engine_status() {
     let s = RecordingStatus::from_event(&status(true, true), true, Some("r.mp4".into())).unwrap();
     assert!(s.is_recording && s.is_paused && s.replay_active);

@@ -53,10 +53,17 @@ pub fn drain_lines(bytes: &[u8]) -> Vec<String> {
 
 /// Read FFmpeg's stderr until EOF: keep a tail and log non-progress lines.
 /// The thread ends when the process exits.
-pub fn spawn_stderr_drain(
+pub fn spawn_stderr_drain(stderr: std::process::ChildStderr, tail: StderrTail, purpose: &'static str) -> JoinHandle<()> {
+    spawn_stderr_drain_with(stderr, tail, purpose, |_| {})
+}
+
+/// `spawn_stderr_drain` that also hands every line (progress included) to
+/// `on_line` as it arrives.
+pub fn spawn_stderr_drain_with(
     mut stderr: std::process::ChildStderr,
     tail: StderrTail,
     purpose: &'static str,
+    on_line: impl Fn(&str) + Send + 'static,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
@@ -74,12 +81,14 @@ pub fn spawn_stderr_drain(
                     if !is_progress(&line) {
                         tracing::info!(target: "ffmpeg", purpose, "{line}");
                     }
+                    on_line(&line);
                     tail.push(line);
                 }
             }
         }
         for line in drain_lines(&pending) {
             tracing::info!(target: "ffmpeg", purpose, "{line}");
+            on_line(&line);
             tail.push(line);
         }
         tracing::info!(target: "ffmpeg", purpose, "ffmpeg stderr closed (process ended)");

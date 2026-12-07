@@ -198,8 +198,9 @@ fn ensure_client(app: &AppHandle) -> Result<Arc<EngineClient>, String> {
 fn on_unsolicited(app: &AppHandle, ev: Event) {
     match ev {
         Event::EngineRestarted { reason, restarts } => {
-            tracing::warn!(%reason, restarts, "capture engine restarted");
-            app.emit("engine-restarted", serde_json::json!({ "reason": reason, "restarts": restarts })).ok();
+            let notify = app.state::<RecorderState>().0.lock().unwrap().restarts.on_restart(std::time::Instant::now());
+            tracing::warn!(%reason, restarts, notify, "capture engine restarted");
+            app.emit("engine-restarted", serde_json::json!({ "reason": reason, "restarts": restarts, "notify": notify })).ok();
         }
         // StopEngine finalized a live recording.
         Event::RecordingStopped { path } => {
@@ -620,9 +621,12 @@ pub(crate) async fn save_replay_core(app: &AppHandle, secs: u32, cid: &str) -> R
         return Err(BUFFER_INACTIVE.into());
     }
     let client = live_client(app).ok_or(BUFFER_INACTIVE)?;
-    let output = settings_of(app).build_replay_output_path(".mp4").to_string_lossy().into_owned();
+    let settings = settings_of(app);
+    let output = settings.build_replay_output_path(".mp4").to_string_lossy().into_owned();
+    let clear = settings.replay_clear_after_save;
     let timeout = Duration::from_secs(u64::from(secs)) + SAVE_EXTRA;
-    match request_ok(&client, Command::SaveReplay { secs, output_path: output }, cid, timeout).await? {
+    let reply = request_ok(&client, Command::SaveReplay { secs, output_path: output, clear }, cid, timeout).await;
+    match reply.map_err(crate::recorder::friendly_save_error)? {
         Event::ReplaySaved { path, .. } => {
             replay_saved(app, &path);
             Ok(path)
@@ -747,6 +751,9 @@ pub fn save_settings(app: AppHandle, mut settings: Settings, state: State<'_, Se
     settings.settings_version = SETTINGS_VERSION;
     settings.save().map_err(|e| e.to_string())?;
     let old = std::mem::replace(&mut *state.0.lock().unwrap(), settings.clone());
+    if old.asset_dirs() != settings.asset_dirs() {
+        crate::allow_asset_dirs(&app, &settings);
+    }
     if capture_config::ring_limits(&old) != capture_config::ring_limits(&settings) {
         apply_ring_limits(&app, &settings);
     }

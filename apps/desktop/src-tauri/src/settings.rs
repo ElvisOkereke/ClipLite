@@ -32,6 +32,10 @@ pub struct Settings {
     pub replay_filename_template: String,   // e.g. "replay_{datetime}"
     pub selected_monitor: u32,              // last-used monitor index (0 = primary)
     pub max_replay_buffer_size_mb: u32,     // replay ring memory cap in MB (always bounded: 0 = DEFAULT_REPLAY_CAP_MB)
+    /// After a replay save, drop the saved footage from the buffer so the next
+    /// clip starts fresh (true), or keep the window rolling (false). Missing
+    /// in older files -> the container `#[serde(default)]` gives true.
+    pub replay_clear_after_save: bool,
 }
 
 /// Current settings schema. v2 = in-memory replay engine (WS2).
@@ -79,6 +83,7 @@ impl Default for Settings {
             replay_filename_template: "replay_{datetime}".to_string(),
             selected_monitor: 0,
             max_replay_buffer_size_mb: DEFAULT_REPLAY_CAP_MB,
+            replay_clear_after_save: true,
         }
     }
 }
@@ -149,17 +154,30 @@ impl Settings {
     }
 
     pub fn resolve_output_dir(&self) -> PathBuf {
-        let expanded = if self.output_dir.starts_with('~') {
-            if let Some(home) = dirs::home_dir() {
-                home.join(self.output_dir.trim_start_matches("~/").trim_start_matches('~'))
-            } else {
-                PathBuf::from(&self.output_dir)
-            }
-        } else {
-            PathBuf::from(&self.output_dir)
-        };
+        let expanded = expand_home(&self.output_dir);
         std::fs::create_dir_all(&expanded).ok();
         expanded
+    }
+
+    /// Folders the webview may load files from through the asset protocol
+    /// (`convertFileSrc`): thumbnails, recordings, replay clips. Empty
+    /// settings are skipped (an empty path would mean the working directory),
+    /// and so are drive roots and the bare home folder: an output folder set
+    /// to `C:\` must not expose the whole drive.
+    pub fn asset_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = vec![app_dir().join("thumbnails")];
+        let replay = if self.replay_output_dir.is_empty() { &self.output_dir } else { &self.replay_output_dir };
+        for d in [&self.output_dir, replay] {
+            if d.trim().is_empty() {
+                continue;
+            }
+            let p = expand_home(d);
+            let too_broad = p.parent().is_none() || dirs::home_dir().is_some_and(|h| same_dir(&p, &h));
+            if !too_broad && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+        dirs
     }
 
     pub fn build_output_path(&self, extension: &str) -> PathBuf {
@@ -186,6 +204,20 @@ impl Settings {
             .replace("{datetime}", &now.format("%Y%m%d_%H%M%S").to_string())
             .replace("{date}",     &now.format("%Y%m%d").to_string())
             .replace("{time}",     &now.format("%H%M%S").to_string())
+    }
+}
+
+/// Equal ignoring trailing separators and ASCII case (Windows paths).
+fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let norm = |p: &std::path::Path| p.to_string_lossy().trim_end_matches(['/', '\\']).replace('/', "\\").to_ascii_lowercase();
+    norm(a) == norm(b)
+}
+
+/// `~`, `~/x` or `~\x` -> the home directory; anything else unchanged.
+fn expand_home(dir: &str) -> PathBuf {
+    match (dir.strip_prefix('~'), dirs::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest.trim_start_matches(['/', '\\'])),
+        _ => PathBuf::from(dir),
     }
 }
 
@@ -248,6 +280,61 @@ mod tests {
         assert!(!s.migrate());
         assert_eq!(serde_json::to_value(&s).unwrap(), once);
         assert!(!Settings::default().clone().migrate(), "fresh defaults are already v2");
+    }
+
+    #[test]
+    fn clear_after_save_defaults_on_for_new_and_existing_files() {
+        assert!(Settings::default().replay_clear_after_save);
+        // A v2 file written before the setting existed gets the default too,
+        // without a schema bump.
+        let mut s: Settings = serde_json::from_value(serde_json::json!({ "settings_version": 2 })).unwrap();
+        assert!(s.replay_clear_after_save);
+        assert!(!s.migrate());
+        let off: Settings =
+            serde_json::from_value(serde_json::json!({ "settings_version": 2, "replay_clear_after_save": false })).unwrap();
+        assert!(!off.replay_clear_after_save, "a saved choice is kept");
+    }
+
+    /// `asset_dirs()[0]` is `app_dir()/thumbnails`; other tests may set
+    /// CLIPLITE_HOME concurrently, so only its last component is checked.
+    fn outputs(s: &Settings) -> Vec<PathBuf> {
+        let d = s.asset_dirs();
+        assert!(d[0].ends_with("thumbnails"), "{d:?}");
+        d[1..].to_vec()
+    }
+
+    #[test]
+    fn asset_dirs_cover_thumbnails_and_both_output_folders() {
+        let s = Settings { output_dir: r"D:\Vids".into(), replay_output_dir: r"E:\Replays".into(), ..Settings::default() };
+        assert_eq!(outputs(&s), vec![PathBuf::from(r"D:\Vids"), PathBuf::from(r"E:\Replays")]);
+    }
+
+    #[test]
+    fn asset_dirs_refuse_drive_roots_and_the_home_dir() {
+        for dir in [r"C:\", "Y:/", "C:", r"\\server\share\","~", "~/"] {
+            let s = Settings { output_dir: dir.into(), replay_output_dir: String::new(), ..Settings::default() };
+            assert!(outputs(&s).is_empty(), "{dir} must not be exposed: {:?}", outputs(&s));
+        }
+        let home = dirs::home_dir().unwrap();
+        let s = Settings {
+            output_dir: home.to_string_lossy().into_owned(),
+            replay_output_dir: r"D:\Replays".into(),
+            ..Settings::default()
+        };
+        assert_eq!(outputs(&s), vec![PathBuf::from(r"D:\Replays")], "a safe folder next to a refused one stays");
+    }
+
+    #[test]
+    fn asset_dirs_expand_home_and_skip_duplicates_and_empties() {
+        let home = dirs::home_dir().unwrap();
+        let same = Settings { output_dir: "~/Clips".into(), replay_output_dir: String::new(), ..Settings::default() };
+        assert_eq!(outputs(&same), vec![home.join("Clips")]);
+        let back = Settings { output_dir: r"~\Clips".into(), replay_output_dir: String::new(), ..Settings::default() };
+        assert_eq!(outputs(&back), vec![home.join("Clips")]);
+        let twice = Settings { output_dir: r"D:\V".into(), replay_output_dir: r"D:\V".into(), ..Settings::default() };
+        assert_eq!(outputs(&twice), vec![PathBuf::from(r"D:\V")]);
+        let none = Settings { output_dir: String::new(), replay_output_dir: String::new(), ..Settings::default() };
+        assert!(outputs(&none).is_empty(), "never allow the working directory");
     }
 
     #[test]

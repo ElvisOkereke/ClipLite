@@ -10,7 +10,9 @@ pub enum Command {
     StartEngine    { args: EngineArgs, max_secs: u32, max_mb: u32 },
     StopEngine,
     SetLimits      { max_secs: u32, max_mb: u32 },
-    SaveReplay     { secs: u32, output_path: String },
+    /// `clear`: after a successful save, drop every buffered chunk up to the
+    /// newest one saved, so the next save starts after this one.
+    SaveReplay     { secs: u32, output_path: String, #[serde(default)] clear: bool },
     StartRecording { output_path: String },
     StopRecording,
     Pause,

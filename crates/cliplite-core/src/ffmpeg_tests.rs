@@ -75,6 +75,27 @@ fn test_pattern_inputs_run_at_real_time() {
     assert!(!real.iter().any(|a| a == "-re"), "{real:?}");
 }
 
+/// gfxcapture (WGC) has no `dup_frames`: it emits a frame only when the screen
+/// changes. Force a constant output rate so keyframes (and ring chunks) keep a
+/// steady 1 s spacing. ddagrab already duplicates frames (`dup_frames`
+/// defaults to true) and the test pattern is paced by `-re`: left unchanged.
+#[test]
+fn gfxcapture_output_is_constant_frame_rate() {
+    let cfr = |cmd: &[String]| -> Option<usize> {
+        cmd.windows(4).position(|w| w[0] == "-fps_mode" && w[1] == "cfr" && w[2] == "-r" && w[3] == "30")
+    };
+    for audio in [false, true] {
+        let cmd = engine(CaptureSource::Gfxcapture, audio, 1920, 1080, "h264_nvenc");
+        let at = cfr(&cmd).unwrap_or_else(|| panic!("no -fps_mode cfr -r 30: {cmd:?}"));
+        let enc = cmd.iter().position(|a| a == "-c:v").unwrap();
+        assert!(at < enc, "rate options go before the encoder: {cmd:?}");
+        for other in [CaptureSource::Ddagrab, CaptureSource::TestPattern] {
+            let cmd = engine(other, audio, 1920, 1080, "h264_nvenc");
+            assert!(!cmd.iter().any(|a| a == "-fps_mode"), "{other:?}: {cmd:?}");
+        }
+    }
+}
+
 #[test]
 fn concat_remux_cmd() {
     snap!("concat_remux_cmd", build_concat_remux_command(

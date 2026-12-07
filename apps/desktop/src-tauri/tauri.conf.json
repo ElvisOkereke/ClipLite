@@ -10,6 +10,12 @@
   },
   "app": {
     "withGlobalTauri": false,
+    "security": {
+      "assetProtocol": {
+        "enable": true,
+        "scope": ["$HOME/.cliplite/thumbnails/**"]
+      }
+    },
     "windows": [
       {
         "title": "ClipLite",

@@ -3,9 +3,11 @@
 //! recording, a `RecordingSink`. Saves and recordings never interrupt capture.
 //!
 //! Threads: the supervisor reads FFmpeg's stdout inline (EOF = FFmpeg died)
-//! and restarts it with backoff; a stderr drain per FFmpeg; one worker per
-//! save / stop-recording (remux). Locks (`ring`, `rec`, `child`, `phase`,
-//! `workers`) are never held together, and never across a remux.
+//! and restarts it with backoff; a stderr drain and a stall watchdog per
+//! FFmpeg (the watchdog kills an FFmpeg that is alive but no longer produces
+//! video, so the supervisor restarts it); one worker per save /
+//! stop-recording (remux). Locks (`ring`, `rec`, `child`, `phase`, `workers`)
+//! are never held together, and never across a remux.
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus, Stdio};
@@ -22,8 +24,9 @@ use cliplite_core::ring::{ReplayRing, RingLimits, Snapshot};
 use cliplite_core::telemetry::{new_cid, Stage};
 use cliplite_core::ts::TsChunker;
 
-use crate::recorder::{spawn_ffmpeg, spawn_stderr_drain, StderrTail};
+use crate::recorder::{spawn_ffmpeg, spawn_stderr_drain, spawn_stderr_drain_with, StderrTail};
 use crate::recording::RecordingSink;
+use crate::stall::{is_capture_lost, StallDetector};
 
 /// Writes one event to the IPC channel, tagged with a cid.
 pub type Emit = Arc<dyn Fn(Event, &str) + Send + Sync>;
@@ -36,6 +39,10 @@ const BACKOFF_MAX: Duration = Duration::from_secs(5);
 /// A pipeline that ran this long resets the backoff.
 const HEALTHY_RUN: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(20);
+const WATCHDOG_POLL: Duration = Duration::from_millis(100);
+/// Test hook: with the test pattern, end the first pipeline's video after this
+/// many seconds while its audio keeps FFmpeg alive (a lost ddagrab, headless).
+const TEST_VIDEO_SECS_ENV: &str = "CLIPLITE_TEST_VIDEO_SECS";
 
 /// Engine scratch space, cleared at every engine start.
 pub fn temp_root() -> PathBuf {
@@ -124,7 +131,10 @@ impl Engine {
 
     /// Async: emits `ReplaySaved` or `Error` with `cid`. The clip is the ring's
     /// newest `secs` (rounded up to whole chunks) at the moment of the call.
-    pub fn save(&self, secs: u32, out: PathBuf, cid: String) {
+    /// With `clear`, a successful save then drops every chunk up to the newest
+    /// one saved (chunks captured during the remux stay); a failed save
+    /// drops nothing.
+    pub fn save(&self, secs: u32, out: PathBuf, clear: bool, cid: String) {
         let sh = &self.shared;
         if secs == 0 {
             return (sh.emit)(Event::Error { message: "save duration must be at least 1 second".into() }, &cid);
@@ -136,8 +146,11 @@ impl Engine {
         self.worker(move || {
             let event = match save_snapshot(&s, &snap, &out, &cid) {
                 Ok(()) => {
+                    if clear {
+                        s.ring.lock().unwrap().drop_through(snap.last_seq);
+                    }
                     tracing::info!(stage = Stage::ReplaySaved.as_str(), cid = %cid, path = %out.display(),
-                                   duration_s = snap.secs, "replay saved");
+                                   duration_s = snap.secs, cleared = clear, "replay saved");
                     Event::ReplaySaved { path: out.to_string_lossy().into_owned(), duration_s: Some(snap.secs) }
                 }
                 Err(e) => Event::Error { message: format!("save failed: {e:#}") },
@@ -274,19 +287,67 @@ struct Pipeline {
     audio: Option<Audio>,
     tail: StderrTail,
     drain: JoinHandle<()>,
+    watch: Arc<Watch>,
+    watchdog: JoinHandle<()>,
     started: Instant,
     pid: u32,
     /// The request (or restart) that spawned it, for the `ffmpeg.exited` log.
     cid: String,
 }
 
+/// Stall-watchdog state of one pipeline, shared by the pump (chunk times),
+/// the stderr drain (capture-lost lines) and the watchdog thread.
+struct Watch {
+    detector: Mutex<StallDetector>,
+    /// A capture-lost stderr line, waiting for the watchdog to act on it.
+    lost: Mutex<Option<String>>,
+    /// Why the watchdog killed FFmpeg (the restart reason).
+    fired: Mutex<Option<String>>,
+    /// The pipeline ended; the watchdog exits.
+    done: AtomicBool,
+}
+
+/// Kill the pipeline's FFmpeg (pid `pid`) once it has stalled or lost its
+/// capture; the supervisor then sees EOF and restarts it as for any exit.
+/// Never fires while the engine is stopping.
+fn spawn_watchdog(sh: Arc<Shared>, watch: Arc<Watch>, pid: u32) -> JoinHandle<()> {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(WATCHDOG_POLL);
+        if watch.done.load(SeqCst) || sh.stopping.load(SeqCst) {
+            return;
+        }
+        let lost = watch.lost.lock().unwrap().take();
+        let Some(reason) = lost.or_else(|| watch.detector.lock().unwrap().check(Instant::now())) else {
+            continue;
+        };
+        tracing::warn!(pid, %reason, "engine ffmpeg is alive but not capturing; killing it");
+        *watch.fired.lock().unwrap() = Some(reason);
+        if let Some(c) = sh.child.lock().unwrap().as_mut().filter(|c| c.id() == pid) {
+            let _ = c.kill();
+        }
+        return;
+    })
+}
+
+/// The `CLIPLITE_TEST_VIDEO_SECS` hook: give the test pattern a duration.
+fn limit_test_video(cmd: &mut [String], secs: u32) {
+    if let Some(input) = cmd.iter_mut().find(|a| a.starts_with("testsrc2=")) {
+        input.push_str(&format!(":d={secs}"));
+    }
+}
+
 /// Spawn audio capture (if any) and the engine FFmpeg for `epoch`.
-fn spawn_pipeline(sh: &Shared, epoch: u32, cid: &str) -> Result<Pipeline> {
+fn spawn_pipeline(sh: &Arc<Shared>, epoch: u32, cid: &str) -> Result<Pipeline> {
     let a = &sh.args;
     let pipe = a.audio_pipe.clone().unwrap_or_else(|| DEFAULT_AUDIO_PIPE.to_string());
     let (audio, format) = open_audio(a, &pipe);
-    let cmd = ffmpeg::build_engine_command(
+    let mut cmd = ffmpeg::build_engine_command(
         Path::new(&a.ffmpeg_path), a.source, &a.region, &a.enc_cfg, format.as_ref(), &pipe);
+    if a.source == CaptureSource::TestPattern && epoch == 0 {
+        if let Some(secs) = std::env::var(TEST_VIDEO_SECS_ENV).ok().and_then(|v| v.trim().parse().ok()) {
+            limit_test_video(&mut cmd, secs);
+        }
+    }
     let mut child = match spawn_ffmpeg(&cmd, Stdio::piped(), true) {
         Ok(c) => c,
         Err(e) => {
@@ -299,13 +360,29 @@ fn spawn_pipeline(sh: &Shared, epoch: u32, cid: &str) -> Result<Pipeline> {
                    audio = format.is_some(), args = %cmd.join(" "), "ffmpeg spawned");
     let stdout = child.stdout.take().expect("stdout piped");
     let tail = StderrTail::default();
-    let drain = spawn_stderr_drain(child.stderr.take().expect("stderr piped"), tail.clone(), "engine");
-    let mut slot = sh.child.lock().unwrap();
-    if sh.stopping.load(SeqCst) {
-        let _ = child.kill(); // stop() ran while we were spawning
+    let started = Instant::now();
+    let watch = Arc::new(Watch {
+        detector: Mutex::new(StallDetector::new(started)),
+        lost: Mutex::new(None),
+        fired: Mutex::new(None),
+        done: AtomicBool::new(false),
+    });
+    let w = watch.clone();
+    let on_line = move |line: &str| {
+        if is_capture_lost(line) {
+            w.lost.lock().unwrap().get_or_insert_with(|| format!("capture lost: {line}"));
+        }
+    };
+    let drain = spawn_stderr_drain_with(child.stderr.take().expect("stderr piped"), tail.clone(), "engine", on_line);
+    {
+        let mut slot = sh.child.lock().unwrap();
+        if sh.stopping.load(SeqCst) {
+            let _ = child.kill(); // stop() ran while we were spawning
+        }
+        *slot = Some(child);
     }
-    *slot = Some(child);
-    Ok(Pipeline { stdout, audio, tail, drain, started: Instant::now(), pid, cid: cid.to_string() })
+    let watchdog = spawn_watchdog(sh.clone(), watch.clone(), pid);
+    Ok(Pipeline { stdout, audio, tail, drain, watch, watchdog, started, pid, cid: cid.to_string() })
 }
 
 /// Read FFmpeg until it dies; restart it unless the engine is stopping.
@@ -345,23 +422,30 @@ fn supervise(sh: Arc<Shared>, first: Pipeline) {
     }
 }
 
-/// Pump stdout into the ring/recording until EOF, then reap FFmpeg and stop
-/// audio. Returns (restart reason, how long the pipeline ran).
+/// Pump stdout into the ring/recording until EOF (FFmpeg exited, or the
+/// watchdog killed it), then reap FFmpeg and stop audio. Returns (restart
+/// reason, how long the pipeline ran).
 fn run_pipeline(sh: &Shared, mut p: Pipeline, epoch: u32) -> (String, Duration) {
-    pump(sh, &mut p.stdout, epoch);
+    pump(sh, &mut p.stdout, epoch, &p.watch);
+    p.watch.done.store(true, SeqCst);
+    let _ = p.watchdog.join();
+    let killed_for = p.watch.fired.lock().unwrap().take();
     let status = reap(sh);
     stop_audio(p.audio.take());
     let _ = p.drain.join();
     let ran = p.started.elapsed();
     tracing::info!(stage = Stage::FfmpegExited.as_str(), cid = %p.cid, pid = p.pid, purpose = "engine", epoch,
-                   status = ?status, ran_s = ran.as_secs_f64(), "ffmpeg exited");
+                   status = ?status, ran_s = ran.as_secs_f64(), killed_for = ?killed_for, "ffmpeg exited");
+    if let Some(reason) = killed_for {
+        return (reason, ran);
+    }
     let code = status.map(|s| s.to_string()).unwrap_or_else(|| "unknown exit status".into());
     let lines = p.tail.last_messages(3);
     let reason = if lines.is_empty() { code } else { format!("{code}: {}", lines.join(" | ")) };
     (reason, ran)
 }
 
-fn pump(sh: &Shared, stdout: &mut impl Read, epoch: u32) {
+fn pump(sh: &Shared, stdout: &mut impl Read, epoch: u32, watch: &Watch) {
     let mut chunker = TsChunker::new(epoch);
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -382,6 +466,9 @@ fn pump(sh: &Shared, stdout: &mut impl Read, epoch: u32) {
                 ring.push(c.clone());
             }
         }
+        // The ring fills whether or not a recording is paused, so a paused
+        // recording never looks like a stall.
+        watch.detector.lock().unwrap().on_chunk(Instant::now());
         if let Some(r) = sh.rec.lock().unwrap().as_mut() {
             for c in &chunks {
                 if let Err(e) = r.sink.on_chunk(c, &psi) {

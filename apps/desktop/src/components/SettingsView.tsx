@@ -150,6 +150,20 @@ export function SettingsView({ settings, onSave, ready = true }: Props) {
                <span style={{ fontSize: 12, color: "var(--text-muted)" }}>MB (0 = default, 512 MB)</span>
              </div>
            </div>
+
+           <div className="form-row">
+             <span className="form-label" title="What happens to the buffered footage once a clip is saved.">
+               After saving a clip
+             </span>
+             <select
+               aria-label="After saving a clip"
+               value={s.replay_clear_after_save ? "clear" : "keep"}
+               onChange={e => update("replay_clear_after_save", e.target.value === "clear")}
+             >
+               <option value="clear">Start fresh (clear the buffer)</option>
+               <option value="keep">Keep rolling (next clip may overlap)</option>
+             </select>
+           </div>
          </div>
        </div>
 

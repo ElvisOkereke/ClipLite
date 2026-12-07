@@ -28,6 +28,7 @@ const DEFAULT_SETTINGS: Settings = {
   replay_filename_template: "replay_{datetime}",
   selected_monitor: 0,
   max_replay_buffer_size_mb: 500,
+  replay_clear_after_save: true,
 };
 
 /** Settings that change what the capture engine records. */

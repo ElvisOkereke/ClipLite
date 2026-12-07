@@ -81,6 +81,7 @@ export interface Settings {
   replay_filename_template: string;     // e.g. "replay_{datetime}"
   selected_monitor: number;             // last-used monitor index (0 = primary)
   max_replay_buffer_size_mb: number;    // max temp buffer size in MB (0 = default, 512 MB; always bounded)
+  replay_clear_after_save: boolean;     // true = a saved clip is dropped from the buffer (next clip starts fresh)
 }
 
 export type View = "recorder" | "library" | "settings";

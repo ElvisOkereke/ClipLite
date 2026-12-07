@@ -10,6 +10,7 @@ import type {
   Region, Settings,
 } from "../types";
 import { autoSelectPlan, isGpuAudioDevice } from "../audioSelect";
+import { replaySaveFailure, shouldAnnounceRestart, type EngineRestartedEvent } from "../replay";
 import { FPS_OPTIONS, QUALITY_PRESETS as QP } from "../types";
 
 interface Props {
@@ -197,10 +198,22 @@ export function RecorderView({ settings, hwEncoder, onStatus, onSettingsChange }
     const p = listen("hotkey-fired", () => { syncRef.current(); });
     return () => { p.then(f => f()); };
   }, []);
+  // A save may clear the buffer (Settings: "Start fresh"). Show the new fill
+  // level right away, from button and hotkey saves alike; only the buffer
+  // gauge is touched, so a click still in flight is not disturbed.
+  useEffect(() => {
+    const p = listen("replay-saved", async () => {
+      try { setBufferedSecs((await getRecordingStatus()).buffered_secs ?? 0); } catch { /* next poll */ }
+    });
+    return () => { p.then(f => f()); };
+  }, []);
 
   // Capture restarted underneath us (engine crash/respawn) — say so, unobtrusively.
   useEffect(() => {
-    const p = listen("engine-restarted", () => onStatus("Capture restarted."));
+    // Only the first restart of a streak (e.g. PC locked) is announced.
+    const p = listen<EngineRestartedEvent>("engine-restarted", (e) => {
+      if (shouldAnnounceRestart(e.payload)) onStatus("Capture restarted.");
+    });
     return () => { p.then(f => f()); };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -321,9 +334,10 @@ export function RecorderView({ settings, hwEncoder, onStatus, onSettingsChange }
       // A status poll will correct it within 3s if restart actually failed.
       setReplayActive(true);
     } catch (e: any) {
-      onStatus(`Replay save error: ${e}`);
-      // On error the buffer state is unknown — let the status poll resolve it.
-      setReplayActive(false);
+      const f = replaySaveFailure(e);
+      onStatus(f.status);
+      // Otherwise the buffer state is unknown — let the status poll resolve it.
+      if (!f.bufferOk) setReplayActive(false);
     } finally { setReplayBusy(false); }
   };
 
