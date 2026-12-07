@@ -11,6 +11,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{
     audio, capture_config, clip_files, ffmpeg,
+    overlay::{self, Notice},
     library::{self, ClipMeta},
     recorder::{EngineClient, RecorderInner, RecorderState, RecordingStatus},
     settings::{Settings, SettingsState, SETTINGS_VERSION},
@@ -201,6 +202,9 @@ fn on_unsolicited(app: &AppHandle, ev: Event) {
         Event::EngineRestarted { reason, restarts } => {
             let notify = app.state::<RecorderState>().0.lock().unwrap().restarts.on_restart(std::time::Instant::now());
             tracing::warn!(%reason, restarts, notify, "capture engine restarted");
+            if notify {
+                overlay::notify(app, Notice::CaptureRestarted);
+            }
             app.emit("engine-restarted", serde_json::json!({ "reason": reason, "restarts": restarts, "notify": notify })).ok();
         }
         // StopEngine finalized a live recording.
@@ -210,7 +214,9 @@ fn on_unsolicited(app: &AppHandle, ev: Event) {
         }
         // A save that outlived its request's timeout.
         // No request captured an app: the foreground app now is the best guess.
-        Event::ReplaySaved { path, .. } => replay_saved(app, &path, crate::source_app::current(app)),
+        Event::ReplaySaved { path, duration_s } => {
+            replay_saved(app, &path, crate::source_app::current(app), duration_s.unwrap_or(0.0))
+        }
         Event::Error { message } => log::warn!("[recorder] unsolicited error: {message}"),
         other => log::debug!("[recorder] unsolicited event ignored: {other:?}"),
     }
@@ -302,6 +308,21 @@ pub(crate) async fn start_buffer(app: &AppHandle, cid: &str) -> Result<u32, Stri
     Ok(secs)
 }
 
+/// `start_buffer` for the user-triggered paths (UI, hotkey, tray): pops up
+/// "buffer on", or the error. The launch path stays quiet.
+async fn start_buffer_notified(app: &AppHandle, cid: &str) -> Result<u32, String> {
+    match start_buffer(app, cid).await {
+        Ok(secs) => {
+            overlay::notify(app, Notice::BufferOn { secs });
+            Ok(secs)
+        }
+        Err(message) => {
+            overlay::notify(app, Notice::Error { message: message.clone() });
+            Err(message)
+        }
+    }
+}
+
 /// At launch, after encoder detection: clear legacy buffer files and start
 /// the buffer when Settings has it on (this is also how test mode starts it).
 pub fn start_buffer_at_launch(app: &AppHandle) {
@@ -349,7 +370,7 @@ fn apply_ring_limits(app: &AppHandle, settings: &Settings) {
 /// library can refresh.
 fn add_clip_in_background(
     handle: &AppHandle, path: &str, kind: &'static str, source: Option<String>,
-    done_event: Option<&'static str>,
+    done_event: Option<&'static str>, thumbnail_notice: bool,
 ) {
     if path.is_empty() || !std::path::Path::new(path).exists() {
         return;
@@ -359,7 +380,10 @@ fn add_clip_in_background(
     std::thread::spawn(move || {
         if let Ok(meta) = probe_file(&p) {
             if let Ok(clip) = library::add_clip_to_db(&p, &meta, kind, source.as_deref(), None) {
-                attach_thumbnail(&p, clip.id);
+                let thumb = attach_thumbnail(&p, clip.id);
+                if let (true, Some(thumbnail)) = (thumbnail_notice, thumb) {
+                    overlay::notify(&handle, Notice::ThumbnailReady { id: p.clone(), thumbnail });
+                }
                 if let Some(ev) = done_event {
                     handle.emit(ev, &p).ok();
                 }
@@ -383,17 +407,37 @@ fn recording_finished(app: &AppHandle, path: Option<&str>) {
         let state = app.state::<RecorderState>();
         let mut rec = state.0.lock().unwrap();
         rec.recording_path = None;
+        rec.rec_clock.stop();
         rec.recording_app.take()
     };
     tray::set_recording_state(app, false);
+    overlay::set_recording(app, overlay::RecState::default());
     if let Some(p) = path {
-        add_clip_in_background(app, p, "recording", source, Some("recording-finished"));
+        let filename = std::path::Path::new(p).file_name().unwrap_or_default().to_string_lossy().to_string();
+        overlay::notify(app, Notice::RecordingStopped { filename });
+        add_clip_in_background(app, p, "recording", source, Some("recording-finished"), false);
     }
 }
 
-/// `source`: the app captured when the save was requested.
-fn replay_saved(app: &AppHandle, path: &str, source: Option<String>) {
-    add_clip_in_background(app, path, "replay", source, Some("library-changed"));
+/// The display string of the chord bound to `action` (e.g. "Ctrl + Alt + F12");
+/// `None` if unbound or unparsable.
+fn hotkey_display(s: &Settings, action: &str) -> Option<String> {
+    let one = std::collections::HashMap::from([(action.to_string(), s.hotkeys.get(action)?.clone())]);
+    describe_bindings(&one).remove(action).filter(|d| d.valid).map(|d| d.display)
+}
+
+/// `source`: the app captured when the save was requested. `secs`: the clip
+/// length. The single funnel for a saved replay (reply or late event), so the
+/// pop-up is raised exactly once.
+fn replay_saved(app: &AppHandle, path: &str, source: Option<String>, secs: f64) {
+    overlay::notify(app, Notice::ClipSaved {
+        id: path.to_string(),
+        secs,
+        app: source.clone(),
+        shortcut: hotkey_display(&settings_of(app), "replay_save"),
+        thumbnail: None,
+    });
+    add_clip_in_background(app, path, "replay", source, Some("library-changed"), true);
     let filename = std::path::Path::new(path)
         .file_name().unwrap_or_default()
         .to_string_lossy().to_string();
@@ -444,6 +488,14 @@ pub async fn start_recording(
 /// Start a recording (engine configured from Settings). Shared by the
 /// `start_recording` command and the hotkey dispatcher.
 pub(crate) async fn start_recording_core(app: &AppHandle, cid: &str) -> Result<String, String> {
+    let res = start_recording_inner(app, cid).await;
+    if let Err(message) = &res {
+        overlay::notify(app, Notice::Error { message: message.clone() });
+    }
+    res
+}
+
+async fn start_recording_inner(app: &AppHandle, cid: &str) -> Result<String, String> {
     let source = crate::source_app::current(app);
     let output = settings_of(app).build_output_path(".mp4", source.as_deref()).to_string_lossy().into_owned();
 
@@ -452,13 +504,18 @@ pub(crate) async fn start_recording_core(app: &AppHandle, cid: &str) -> Result<S
     let res = request_ok(&client, Command::StartRecording { output_path: output }, cid, CONTROL_TIMEOUT).await;
     match res {
         Ok(Event::RecordingStarted { path }) => {
-            {
+            let rec_state = {
                 let state = app.state::<RecorderState>();
                 let mut rec = state.0.lock().unwrap();
                 rec.recording_path = Some(path.clone());
-                rec.recording_app = source;
-            }
+                rec.recording_app = source.clone();
+                let now = overlay::now_ms();
+                rec.rec_clock.start(now);
+                rec.rec_clock.state(now)
+            };
             tray::set_recording_state(app, true);
+            overlay::notify(app, Notice::RecordingStarted { app: source });
+            overlay::set_recording(app, rec_state);
             Ok(path)
         }
         other => {
@@ -501,8 +558,18 @@ pub(crate) async fn stop_recording_core(app: &AppHandle, cid: &str) -> Result<St
 
 async fn pause_or_resume(app: &AppHandle, cmd: Command, cid: &str) -> Result<(), String> {
     let client = live_client(app).ok_or("Not recording")?;
+    let pausing = matches!(cmd, Command::Pause);
     let ev = request_ok(&client, cmd, cid, CONTROL_TIMEOUT).await?;
     remember_status(app, &ev);
+    let rec_state = {
+        let state = app.state::<RecorderState>();
+        let mut rec = state.0.lock().unwrap();
+        let now = overlay::now_ms();
+        if pausing { rec.rec_clock.pause(now) } else { rec.rec_clock.resume(now) }
+        rec.rec_clock.state(now)
+    };
+    overlay::notify(app, if pausing { Notice::RecordingPaused } else { Notice::RecordingResumed });
+    overlay::set_recording(app, rec_state);
     Ok(())
 }
 
@@ -562,7 +629,7 @@ pub async fn start_replay(
     let cid = received("start_replay", cid);
     let _ = (&region, &enc_cfg);
     adopt_ui_selection(&app, &audio_cfg);
-    start_buffer(&app, &cid).await?;
+    start_buffer_notified(&app, &cid).await?;
     Ok("replay_started".into())
 }
 
@@ -616,6 +683,7 @@ pub(crate) async fn stop_replay_core(app: &AppHandle, cid: &str) -> Result<(), S
         rec.recording_path.is_some()
     };
     tray::set_replay_state(app, None);
+    overlay::notify(app, Notice::BufferOff);
     if recording {
         return Ok(());
     }
@@ -639,13 +707,21 @@ pub(crate) async fn replay_toggle(app: &AppHandle, cid: &str) -> Result<(), Stri
     if on {
         stop_replay_core(app, cid).await
     } else {
-        start_buffer(app, cid).await.map(drop)
+        start_buffer_notified(app, cid).await.map(drop)
     }
 }
 
 /// Save the last `secs` of the buffer. Shared by `save_replay` and the hotkey
 /// dispatcher (which passes Settings' buffer length, as the UI does).
 pub(crate) async fn save_replay_core(app: &AppHandle, secs: u32, cid: &str) -> Result<String, String> {
+    let res = save_replay_inner(app, secs, cid).await;
+    if let Err(message) = &res {
+        overlay::notify(app, Notice::Error { message: message.clone() });
+    }
+    res
+}
+
+async fn save_replay_inner(app: &AppHandle, secs: u32, cid: &str) -> Result<String, String> {
     let buffer_on = app.state::<RecorderState>().0.lock().unwrap().buffer_on;
     if !buffer_on {
         return Err(BUFFER_INACTIVE.into());
@@ -658,8 +734,8 @@ pub(crate) async fn save_replay_core(app: &AppHandle, secs: u32, cid: &str) -> R
     let timeout = Duration::from_secs(u64::from(secs)) + SAVE_EXTRA;
     let reply = request_ok(&client, Command::SaveReplay { secs, output_path: output, clear }, cid, timeout).await;
     match reply.map_err(crate::recorder::friendly_save_error)? {
-        Event::ReplaySaved { path, .. } => {
-            replay_saved(app, &path, source);
+        Event::ReplaySaved { path, duration_s } => {
+            replay_saved(app, &path, source, duration_s.unwrap_or(f64::from(secs)));
             Ok(path)
         }
         other => Err(format!("unexpected reply to save_replay: {other:?}")),
@@ -1299,6 +1375,17 @@ mod describe_tests {
         assert_eq!(chord_from_web_codes(&codes(&["Unidentified", "KeyK"])).unwrap().canonical, "K");
         assert!(chord_from_web_codes(&codes(&["Unidentified"])).is_err());
         assert!(chord_from_web_codes(&[]).is_err());
+    }
+
+    #[test]
+    fn hotkey_display_of_bound_unbound_and_invalid() {
+        let mut s = Settings::default();
+        let d = hotkey_display(&s, "replay_save").expect("default is bound");
+        assert!(d.contains("F12"), "{d}");
+        s.hotkeys.insert("replay_save".into(), "not a chord +".into());
+        assert_eq!(hotkey_display(&s, "replay_save"), None);
+        s.hotkeys.remove("replay_save");
+        assert_eq!(hotkey_display(&s, "replay_save"), None);
     }
 
     #[test]

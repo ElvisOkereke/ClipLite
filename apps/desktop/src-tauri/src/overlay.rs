@@ -104,7 +104,7 @@ impl Notice {
 
     /// Notices that play the sound cue (when `overlay_sound` is on).
     fn has_cue(&self) -> bool {
-        matches!(self, Notice::ClipSaved { .. } | Notice::RecordingStarted { .. } | Notice::RecordingStopped { .. })
+        crate::sound::Cue::of(self).is_some()
     }
 }
 
@@ -118,6 +118,58 @@ pub struct RecState {
     pub started_at_ms: Option<u64>,
     /// Total ms spent paused so far.
     pub paused_total_ms: u64,
+}
+
+/// Current unix time in ms, for `RecClock`.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Tracks the recording's start and pauses so the REC chip can show elapsed
+/// time. Times are unix ms passed in by the caller (pure, testable).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RecClock {
+    started_at: Option<u64>,
+    paused_total: u64,
+    paused_since: Option<u64>,
+}
+
+impl RecClock {
+    pub fn start(&mut self, now: u64) {
+        *self = RecClock { started_at: Some(now), ..Default::default() };
+    }
+
+    pub fn pause(&mut self, now: u64) {
+        if self.started_at.is_some() && self.paused_since.is_none() {
+            self.paused_since = Some(now);
+        }
+    }
+
+    pub fn resume(&mut self, now: u64) {
+        if let Some(since) = self.paused_since.take() {
+            self.paused_total += now.saturating_sub(since);
+        }
+    }
+
+    pub fn stop(&mut self) {
+        *self = RecClock::default();
+    }
+
+    /// The chip state at `now`. While paused, the running pause is included in
+    /// `paused_total_ms` (so the page can freeze elapsed time).
+    pub fn state(&self, now: u64) -> RecState {
+        let Some(started) = self.started_at else { return RecState::default() };
+        let running_pause = self.paused_since.map_or(0, |s| now.saturating_sub(s));
+        RecState {
+            recording: true,
+            paused: self.paused_since.is_some(),
+            started_at_ms: Some(started),
+            paused_total_ms: self.paused_total + running_pause,
+        }
+    }
 }
 
 /// Notices waiting for the page; holds the newest `BUFFER_CAP`.
@@ -206,13 +258,30 @@ fn rec_for_ui(s: &Settings, rec: RecState) -> RecState {
     if s.overlay_rec_timer { rec } else { RecState::default() }
 }
 
-// The helpers below run with the state lock held, so seq order, emit order
-// and the order of show/hide on the main thread all agree.
+// The helpers below run with the state lock held. Seq assignment and the
+// posting of show/hide to the main thread happen under the lock, so seq order
+// and main-thread order agree. Events are only *queued* (`Out`) there and sent
+// after the lock is released: `emit_to` under the lock would deadlock if
+// tauri's `tracing` feature were ever enabled (its span handling can re-enter
+// code that takes this lock). The page keeps the highest seq it has seen, so
+// two events that reach it out of order cannot leave a stale ack.
 
-fn emit<T: Serialize + Clone>(app: &AppHandle, i: &mut Inner, event: &str, body: T) {
+/// Events to send once the lock is released.
+type Out = Vec<(&'static str, serde_json::Value)>;
+
+fn queue<T: Serialize>(i: &mut Inner, out: &mut Out, event: &'static str, body: T) {
     i.seq += 1;
-    if let Err(e) = app.emit_to(LABEL, event, Stamped { seq: i.seq, body }) {
-        log::warn!("overlay: emit {event} failed: {e}");
+    match serde_json::to_value(Stamped { seq: i.seq, body }) {
+        Ok(v) => out.push((event, v)),
+        Err(e) => log::warn!("overlay: serialize {event} failed: {e}"),
+    }
+}
+
+fn send(app: &AppHandle, out: Out) {
+    for (event, payload) in out {
+        if let Err(e) = app.emit_to(LABEL, event, payload) {
+            log::warn!("overlay: emit {event} failed: {e}");
+        }
     }
 }
 
@@ -243,43 +312,59 @@ fn hide(app: &AppHandle, i: &mut Inner) {
     });
 }
 
+/// (show a pop-up, play the sound cue) for `n` under `s`. The cue does not
+/// depend on pop-ups being enabled.
+pub fn notice_policy(s: &Settings, n: &Notice) -> (bool, bool) {
+    (s.overlay_enabled, s.overlay_sound && n.has_cue())
+}
+
 /// Show a pop-up for `n` (or queue it until the page is ready), and play the
 /// sound cue if enabled, even when pop-ups are off.
-#[allow(dead_code)] // wired into the cores in T2
 pub fn notify(app: &AppHandle, n: Notice) {
     let s = settings(app);
-    if s.overlay_sound && n.has_cue() {
+    let (show_popup, sound) = notice_policy(&s, &n);
+    if sound {
         crate::sound::cue(&n);
     }
-    let state = app.state::<OverlayState>();
-    let mut i = state.0.lock().unwrap();
-    if !active(&s, &i) {
+    if !show_popup {
         return;
     }
-    if !i.ready {
-        i.buffer.push(n);
-        return;
+    let mut out = Out::new();
+    {
+        let state = app.state::<OverlayState>();
+        let mut i = state.0.lock().unwrap();
+        if !active(&s, &i) {
+            return;
+        }
+        if !i.ready {
+            i.buffer.push(n);
+            return;
+        }
+        if n.adds_card() {
+            show(app, &mut i, &s);
+        }
+        queue(&mut i, &mut out, "overlay-notice", n);
     }
-    if n.adds_card() {
-        show(app, &mut i, &s);
-    }
-    emit(app, &mut i, "overlay-notice", n);
+    send(app, out);
 }
 
 /// Update the REC chip. Shows the window only while recording with the timer on.
-#[allow(dead_code)] // wired into the cores in T2
 pub fn set_recording(app: &AppHandle, rec: RecState) {
     let s = settings(app);
-    let state = app.state::<OverlayState>();
-    let mut i = state.0.lock().unwrap();
-    i.rec = rec;
-    if !active(&s, &i) || !i.ready {
-        return;
+    let mut out = Out::new();
+    {
+        let state = app.state::<OverlayState>();
+        let mut i = state.0.lock().unwrap();
+        i.rec = rec;
+        if !active(&s, &i) || !i.ready {
+            return;
+        }
+        if chip_visible(&s, &i) {
+            show(app, &mut i, &s);
+        }
+        queue(&mut i, &mut out, "overlay-rec", rec_for_ui(&s, rec));
     }
-    if chip_visible(&s, &i) {
-        show(app, &mut i, &s);
-    }
-    emit(app, &mut i, "overlay-rec", rec_for_ui(&s, rec));
+    send(app, out);
 }
 
 /// Follow a settings save: hide when disabled; otherwise resend the REC state
@@ -287,46 +372,54 @@ pub fn set_recording(app: &AppHandle, rec: RecState) {
 /// corner and captured monitor.
 pub fn apply_settings(app: &AppHandle) {
     let s = settings(app);
-    let state = app.state::<OverlayState>();
-    let mut i = state.0.lock().unwrap();
-    if !i.usable {
-        return;
-    }
-    if !s.overlay_enabled {
-        if i.shown {
-            hide(app, &mut i);
+    let mut out = Out::new();
+    {
+        let state = app.state::<OverlayState>();
+        let mut i = state.0.lock().unwrap();
+        if !i.usable {
+            return;
         }
-        return;
+        if !s.overlay_enabled {
+            if i.shown {
+                hide(app, &mut i);
+            }
+            return;
+        }
+        if !i.ready {
+            return;
+        }
+        if i.shown || chip_visible(&s, &i) {
+            show(app, &mut i, &s);
+        }
+        let rec = rec_for_ui(&s, i.rec);
+        queue(&mut i, &mut out, "overlay-rec", rec);
     }
-    if !i.ready {
-        return;
-    }
-    if i.shown || chip_visible(&s, &i) {
-        show(app, &mut i, &s);
-    }
-    let rec = rec_for_ui(&s, i.rec);
-    emit(app, &mut i, "overlay-rec", rec);
+    send(app, out);
 }
 
 /// The page listens now: send what was queued and the current REC state.
 #[tauri::command]
 pub fn overlay_ready(app: AppHandle) {
     let s = settings(&app);
-    let state = app.state::<OverlayState>();
-    let mut i = state.0.lock().unwrap();
-    i.ready = true;
-    let queued = i.buffer.drain();
-    if !active(&s, &i) {
-        return;
+    let mut out = Out::new();
+    {
+        let state = app.state::<OverlayState>();
+        let mut i = state.0.lock().unwrap();
+        i.ready = true;
+        let queued = i.buffer.drain();
+        if !active(&s, &i) {
+            return;
+        }
+        if queued.iter().any(Notice::adds_card) || chip_visible(&s, &i) {
+            show(&app, &mut i, &s);
+        }
+        for n in queued {
+            queue(&mut i, &mut out, "overlay-notice", n);
+        }
+        let rec = rec_for_ui(&s, i.rec);
+        queue(&mut i, &mut out, "overlay-rec", rec);
     }
-    if queued.iter().any(Notice::adds_card) || chip_visible(&s, &i) {
-        show(&app, &mut i, &s);
-    }
-    for n in queued {
-        emit(&app, &mut i, "overlay-notice", n);
-    }
-    let rec = rec_for_ui(&s, i.rec);
-    emit(&app, &mut i, "overlay-rec", rec);
+    send(&app, out);
 }
 
 /// The page has nothing on screen and has seen events up to `seq`.

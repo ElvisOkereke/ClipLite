@@ -107,3 +107,64 @@ fn capture_exclusion_needs_build_19041() {
     assert!(capture_exclusion_supported(19041), "2004");
     assert!(capture_exclusion_supported(22631));
 }
+
+fn saved() -> Notice {
+    Notice::ClipSaved { id: "a.mp4".into(), secs: 30.0, app: None, shortcut: None, thumbnail: None }
+}
+
+#[test]
+fn notice_policy_disabled_overlay_still_sounds_if_enabled() {
+    let mut s = Settings::default();
+    s.overlay_enabled = false;
+    s.overlay_sound = true;
+    assert_eq!(notice_policy(&s, &saved()), (false, true));
+    s.overlay_sound = false;
+    assert_eq!(notice_policy(&s, &saved()), (false, false));
+    s.overlay_enabled = true;
+    assert_eq!(notice_policy(&s, &saved()), (true, false));
+}
+
+#[test]
+fn notice_policy_sound_only_for_save_start_stop() {
+    let mut s = Settings::default();
+    s.overlay_sound = true;
+    let with_cue = [
+        saved(),
+        Notice::RecordingStarted { app: None },
+        Notice::RecordingStopped { filename: "x.mp4".into() },
+    ];
+    let silent = [
+        Notice::ThumbnailReady { id: "a".into(), thumbnail: "t".into() },
+        Notice::RecordingPaused,
+        Notice::RecordingResumed,
+        Notice::BufferOn { secs: 30 },
+        Notice::BufferOff,
+        Notice::CaptureRestarted,
+        Notice::Error { message: "e".into() },
+    ];
+    for n in &with_cue {
+        assert!(notice_policy(&s, n).1, "{n:?}");
+    }
+    for n in &silent {
+        assert!(!notice_policy(&s, n).1, "{n:?}");
+        assert!(notice_policy(&s, n).0, "{n:?}");
+    }
+}
+
+#[test]
+fn rec_clock_tracks_start_pause_resume_stop() {
+    let mut c = RecClock::default();
+    assert_eq!(c.state(5_000), RecState::default());
+    c.start(1_000);
+    assert_eq!(c.state(2_000), RecState { recording: true, paused: false, started_at_ms: Some(1_000), paused_total_ms: 0 });
+    c.pause(3_000);
+    // While paused the running pause counts toward the total.
+    assert_eq!(c.state(3_500), RecState { recording: true, paused: true, started_at_ms: Some(1_000), paused_total_ms: 500 });
+    c.resume(4_000);
+    assert_eq!(c.state(9_000), RecState { recording: true, paused: false, started_at_ms: Some(1_000), paused_total_ms: 1_000 });
+    c.pause(9_000);
+    c.pause(9_500); // a repeated pause keeps the first pause start
+    assert_eq!(c.state(10_000).paused_total_ms, 2_000);
+    c.stop();
+    assert_eq!(c.state(11_000), RecState::default());
+}

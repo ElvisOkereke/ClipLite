@@ -23,7 +23,7 @@ const warn = (what: string) => (e: unknown) => console.warn(`overlay: ${what} fa
 function OverlayApp() {
   const [cards, setCards] = useState<Card[]>([]);
   const [rec, setRec] = useState<RecState | null>(null);
-  // Bumped on every handled event, so the hide effect runs after each one.
+  // Highest seq seen (events can arrive out of order); bumps rerun the hide effect.
   const [lastSeq, setLastSeq] = useState(0);
 
   useEffect(() => {
@@ -32,7 +32,7 @@ function OverlayApp() {
     const unlisten = Promise.all([
       listen<Stamped<OverlayNotice>>("overlay-notice", ({ payload }) => {
         const { seq, ...notice } = payload;
-        setLastSeq(seq);
+        setLastSeq(prev => Math.max(prev, seq));
         if (notice.kind === "thumbnailReady") return; // T3 attaches it to its card
         const key = next++;
         setCards(cs => [...cs, { key, notice }].slice(-MAX_CARDS));
@@ -44,7 +44,7 @@ function OverlayApp() {
       }),
       listen<Stamped<RecState>>("overlay-rec", ({ payload }) => {
         const { seq, ...state } = payload;
-        setLastSeq(seq);
+        setLastSeq(prev => Math.max(prev, seq));
         setRec(state);
       }),
     ]);
