@@ -84,7 +84,7 @@ fn physical_size(size_logical: (u32, u32), scale: f64) -> (i32, i32) {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Notice {
-    ClipSaved { id: String, secs: f64, app: Option<String>, shortcut: Option<String>, thumbnail: Option<String> },
+    ClipSaved { id: String, secs: Option<f64>, app: Option<String>, shortcut: Option<String>, thumbnail: Option<String> },
     ThumbnailReady { id: String, thumbnail: String },
     RecordingStarted { app: Option<String> },
     RecordingPaused,
@@ -142,15 +142,23 @@ impl RecClock {
         *self = RecClock { started_at: Some(now), ..Default::default() };
     }
 
-    pub fn pause(&mut self, now: u64) {
+    /// True if this changed the state (recording and not already paused).
+    pub fn pause(&mut self, now: u64) -> bool {
         if self.started_at.is_some() && self.paused_since.is_none() {
             self.paused_since = Some(now);
+            return true;
         }
+        false
     }
 
-    pub fn resume(&mut self, now: u64) {
-        if let Some(since) = self.paused_since.take() {
-            self.paused_total += now.saturating_sub(since);
+    /// True if this changed the state (was paused).
+    pub fn resume(&mut self, now: u64) -> bool {
+        match self.paused_since.take() {
+            Some(since) => {
+                self.paused_total += now.saturating_sub(since);
+                true
+            }
+            None => false,
         }
     }
 
@@ -217,6 +225,9 @@ struct Inner {
     ready: bool,
     buffer: NoticeBuffer,
     rec: RecState,
+    /// Start/pause times behind `rec`; changed only under this lock, so a
+    /// snapshot is taken and applied atomically.
+    clock: RecClock,
     /// Seq of the last event sent to the page.
     seq: u64,
     /// We showed the window and have not hidden it since.
@@ -348,23 +359,30 @@ pub fn notify(app: &AppHandle, n: Notice) {
     send(app, out);
 }
 
-/// Update the REC chip. Shows the window only while recording with the timer on.
-pub fn set_recording(app: &AppHandle, rec: RecState) {
+/// Change the recording clock with `f` (which returns whether it changed
+/// anything) and update the REC chip from the result. The snapshot is taken
+/// and applied under the overlay lock, so two racing updates cannot leave a
+/// stale chip. Shows the window only while recording with the timer on.
+/// Returns what `f` returned.
+pub fn update_recording(app: &AppHandle, f: impl FnOnce(&mut RecClock) -> bool) -> bool {
     let s = settings(app);
     let mut out = Out::new();
+    let changed;
     {
         let state = app.state::<OverlayState>();
         let mut i = state.0.lock().unwrap();
+        changed = f(&mut i.clock);
+        let rec = i.clock.state(now_ms());
         i.rec = rec;
-        if !active(&s, &i) || !i.ready {
-            return;
+        if active(&s, &i) && i.ready {
+            if chip_visible(&s, &i) {
+                show(app, &mut i, &s);
+            }
+            queue(&mut i, &mut out, "overlay-rec", rec_for_ui(&s, rec));
         }
-        if chip_visible(&s, &i) {
-            show(app, &mut i, &s);
-        }
-        queue(&mut i, &mut out, "overlay-rec", rec_for_ui(&s, rec));
     }
     send(app, out);
+    changed
 }
 
 /// Follow a settings save: hide when disabled; otherwise resend the REC state

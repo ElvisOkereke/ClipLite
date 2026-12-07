@@ -495,8 +495,6 @@ pub struct RecorderInner {
     pub last_status:    RecordingStatus,
     /// Which engine restarts the UI is told about.
     pub restarts:       RestartStreak,
-    /// Start/pause times of the recording in progress (for the overlay's REC chip).
-    pub rec_clock:      crate::overlay::RecClock,
 }
 
 #[derive(Default)]

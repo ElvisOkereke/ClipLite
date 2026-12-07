@@ -11,6 +11,7 @@ import { useEffect, useState } from "react";
 import ReactDOM from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { isNewerRec } from "./ordering";
 import type { OverlayNotice, RecState, Stamped } from "../types";
 
 const CARD_MS = 3000;
@@ -28,6 +29,7 @@ function OverlayApp() {
 
   useEffect(() => {
     let next = 0;
+    let lastRecSeq = 0;
     const timers = new Set<ReturnType<typeof setTimeout>>();
     const unlisten = Promise.all([
       listen<Stamped<OverlayNotice>>("overlay-notice", ({ payload }) => {
@@ -45,6 +47,8 @@ function OverlayApp() {
       listen<Stamped<RecState>>("overlay-rec", ({ payload }) => {
         const { seq, ...state } = payload;
         setLastSeq(prev => Math.max(prev, seq));
+        if (!isNewerRec(seq, lastRecSeq)) return; // an older snapshot arrived late
+        lastRecSeq = seq;
         setRec(state);
       }),
     ]);
@@ -67,7 +71,9 @@ function OverlayApp() {
       {chip && <div style={{ background: "rgba(0,0,0,.7)", padding: "2px 6px" }}>{rec?.paused ? "PAUSED" : "REC"}</div>}
       {cards.map(c => (
         <div key={c.key} style={{ background: "rgba(0,0,0,.7)", marginTop: 4, padding: "4px 6px" }}>
-          {c.notice.kind}
+          {c.notice.kind === "clipSaved" && c.notice.secs != null
+            ? `clipSaved ${Math.round(c.notice.secs)}s`
+            : c.notice.kind}
         </div>
       ))}
     </div>

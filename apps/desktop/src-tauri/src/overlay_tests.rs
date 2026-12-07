@@ -40,7 +40,7 @@ fn buffer_caps_at_ten_keeps_newest() {
 #[test]
 fn notice_serializes_tagged() {
     let n = Notice::ClipSaved {
-        id: "C:/clips/a.mp4".into(), secs: 42.5, app: Some("Valorant".into()),
+        id: "C:/clips/a.mp4".into(), secs: Some(42.5), app: Some("Valorant".into()),
         shortcut: Some("Ctrl+Alt+F12".into()), thumbnail: None,
     };
     let v = serde_json::to_value(&n).unwrap();
@@ -109,7 +109,7 @@ fn capture_exclusion_needs_build_19041() {
 }
 
 fn saved() -> Notice {
-    Notice::ClipSaved { id: "a.mp4".into(), secs: 30.0, app: None, shortcut: None, thumbnail: None }
+    Notice::ClipSaved { id: "a.mp4".into(), secs: Some(30.0), app: None, shortcut: None, thumbnail: None }
 }
 
 #[test]
@@ -149,6 +149,25 @@ fn notice_policy_sound_only_for_save_start_stop() {
         assert!(!notice_policy(&s, n).1, "{n:?}");
         assert!(notice_policy(&s, n).0, "{n:?}");
     }
+}
+
+#[test]
+fn clip_saved_unknown_length_serializes_null() {
+    let n = Notice::ClipSaved { id: "a".into(), secs: None, app: None, shortcut: None, thumbnail: None };
+    assert!(serde_json::to_value(&n).unwrap()["secs"].is_null());
+}
+
+#[test]
+fn rec_clock_reports_whether_pause_resume_changed_anything() {
+    let mut c = RecClock::default();
+    assert!(!c.pause(1), "not recording");
+    assert!(!c.resume(1), "not recording");
+    c.start(10);
+    assert!(!c.resume(11), "not paused");
+    assert!(c.pause(12));
+    assert!(!c.pause(13), "already paused");
+    assert!(c.resume(14));
+    assert!(!c.resume(15), "already running");
 }
 
 #[test]

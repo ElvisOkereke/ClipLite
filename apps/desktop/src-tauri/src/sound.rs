@@ -129,12 +129,17 @@ mod tests {
     fn tone_wav_fades() {
         let w = tone_wav(660, 90, 44_100);
         let n = (w.len() - 44) / 2;
-        let s = |i: usize| i16_at(&w, 44 + i * 2).abs();
-        assert!(s(0) < 300 && s(n - 1) < 300, "ends: {} {}", s(0), s(n - 1));
+        let s = |i: usize| i16_at(&w, 44 + i * 2).unsigned_abs() as i32;
         let peak = (0..n).map(s).max().unwrap();
-        assert!(peak > 5_000, "tone has body: {peak}");
-        // Fade is a ramp, not a cliff: the 5 ms mark is at full level.
-        let fade = 44_100 * 5 / 1000;
-        assert!((0..fade).map(s).max().unwrap() < peak);
+        assert!(peak > 11_000, "tone reaches full level: {peak}");
+        assert_eq!((s(0), s(n - 1)), (0, 0), "silent at both ends");
+        // The fade is a ramp: the first/last 1 ms stay well below full level,
+        // and full level is reached within the 5 ms fade.
+        let (ms1, fade) = (44_100 / 1000, 44_100 * 5 / 1000);
+        let max_in = |r: std::ops::Range<usize>| r.map(s).max().unwrap();
+        assert!(max_in(0..ms1) < peak / 4, "fade in is gradual");
+        assert!(max_in(n - ms1..n) < peak / 4, "fade out is gradual");
+        assert!(max_in(0..fade + 50) > peak * 9 / 10, "full level after the fade in");
+        assert!(max_in(n - fade - 50..n) > peak * 9 / 10, "full level before the fade out");
     }
 }

@@ -110,7 +110,7 @@ export type OverlayCorner = "top-left" | "top-right" | "bottom-left" | "bottom-r
 
 /** Overlay pop-up payload (`overlay-notice`), tagged by `kind`. */
 export type OverlayNotice =
-  | { kind: "clipSaved"; id: string; secs: number; app: string | null; shortcut: string | null; thumbnail: string | null }
+  | { kind: "clipSaved"; id: string; secs: number | null; app: string | null; shortcut: string | null; thumbnail: string | null }
   | { kind: "thumbnailReady"; id: string; thumbnail: string }
   | { kind: "recordingStarted"; app: string | null }
   | { kind: "recordingPaused" }
