@@ -65,9 +65,45 @@ fn rec_state_and_corner_serialize_for_the_ui() {
 }
 
 #[test]
-fn hide_is_refused_right_after_a_notice_or_while_the_chip_shows() {
-    assert!(should_hide(10_000, Some(5_000), false));
-    assert!(should_hide(10_000, None, false));
-    assert!(!should_hide(10_000, Some(9_500), false), "a card was just sent");
-    assert!(!should_hide(10_000, Some(1_000), true), "the REC chip is on screen");
+fn stale_ack_is_ignored() {
+    assert!(!should_hide(4, 5, false), "the page has not seen seq 5 yet");
+}
+
+#[test]
+fn matching_ack_hides() {
+    assert!(should_hide(5, 5, false));
+    assert!(should_hide(0, 0, false), "nothing ever sent");
+}
+
+#[test]
+fn chip_visible_blocks_hide() {
+    assert!(!should_hide(5, 5, true));
+}
+
+#[test]
+fn ack_from_the_future_is_ignored() {
+    assert!(!should_hide(6, 5, false));
+}
+
+#[test]
+fn stamped_payload_carries_seq_and_body() {
+    let v = serde_json::to_value(Stamped { seq: 7, body: Notice::BufferOn { secs: 30 } }).unwrap();
+    assert_eq!(v, serde_json::json!({ "seq": 7, "kind": "bufferOn", "secs": 30 }));
+    let r = serde_json::to_value(Stamped { seq: 8, body: RecState::default() }).unwrap();
+    assert_eq!((r["seq"].as_u64(), r["recording"].as_bool()), (Some(8), Some(false)));
+}
+
+#[test]
+fn only_notices_that_add_a_card_show_the_window() {
+    assert!(!Notice::ThumbnailReady { id: "a".into(), thumbnail: "t".into() }.adds_card());
+    assert!(Notice::BufferOff.adds_card());
+    assert!(Notice::Error { message: "x".into() }.adds_card());
+}
+
+#[test]
+fn capture_exclusion_needs_build_19041() {
+    assert!(!capture_exclusion_supported(18363), "1909");
+    assert!(!capture_exclusion_supported(19040));
+    assert!(capture_exclusion_supported(19041), "2004");
+    assert!(capture_exclusion_supported(22631));
 }

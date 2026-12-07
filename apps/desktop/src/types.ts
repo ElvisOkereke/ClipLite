@@ -121,6 +121,9 @@ export type OverlayNotice =
   | { kind: "captureRestarted" }
   | { kind: "error"; message: string };
 
+/** Overlay event payloads carry an increasing `seq` (acked by `hide_overlay`). */
+export type Stamped<T> = T & { seq: number };
+
 /** REC chip state (`overlay-rec`). */
 export interface RecState {
   recording: boolean;

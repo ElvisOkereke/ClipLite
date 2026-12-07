@@ -837,6 +837,7 @@ pub fn save_settings(app: AppHandle, mut settings: Settings, state: State<'_, Se
     if capture_config::ring_limits(&old) != capture_config::ring_limits(&settings) {
         apply_ring_limits(&app, &settings);
     }
+    crate::overlay::apply_settings(&app);
     Ok(())
 }
 
@@ -1107,6 +1108,7 @@ pub fn get_debug_state(
     hotkey_handle: State<'_, crate::HotkeyListenerHandle>,
     settings: State<'_, SettingsState>,
     recorder: State<'_, RecorderState>,
+    overlay: State<'_, crate::overlay::OverlayState>,
 ) -> serde_json::Value {
     let hotkeys = settings.0.lock().unwrap().hotkeys.clone();
     let is_recording = recorder.0.lock().unwrap().recording_path.is_some();
@@ -1118,6 +1120,7 @@ pub fn get_debug_state(
         "listener_alive": listener_alive,
         "hotkey_status": hotkey_status,
         "is_recording": is_recording,
+        "overlay": overlay.debug(),
         "timestamp": chrono::Utc::now().to_rfc3339(),
     })
 }

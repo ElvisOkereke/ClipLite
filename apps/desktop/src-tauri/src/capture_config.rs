@@ -27,14 +27,16 @@ pub fn capture_source(env: Option<&str>) -> CaptureSource {
     }
 }
 
+/// The monitor capture records: `selected_monitor`, else the first one (a
+/// stale index after a monitor was unplugged). The overlay uses it too.
+pub fn captured_monitor<'a>(s: &Settings, monitors: &'a [MonitorInfo]) -> Option<&'a MonitorInfo> {
+    monitors.iter().find(|m| m.index == s.selected_monitor).or_else(|| monitors.first())
+}
+
 /// Engine start args from Settings: selected monitor (else the first), audio
 /// device ids, fps/quality, always MP4.
 pub fn engine_args(s: &Settings, monitors: &[MonitorInfo], ffmpeg: &Path, encoder: &str, source: CaptureSource) -> EngineArgs {
-    let m = monitors
-        .iter()
-        .find(|m| m.index == s.selected_monitor)
-        .or_else(|| monitors.first());
-    let region = match m {
+    let region = match captured_monitor(s, monitors) {
         Some(m) => Region { x: m.x, y: m.y, width: m.width as i32, height: m.height as i32, monitor: m.index },
         None => Region { x: 0, y: 0, width: 1920, height: 1080, monitor: 0 },
     };
@@ -111,6 +113,17 @@ mod tests {
         let e = &a.enc_cfg;
         assert_eq!((e.fps, e.quality_crf, e.format.as_str(), e.hw_encoder.as_str()), (60, 23, "mp4", "h264_nvenc"));
         assert!(a.audio_pipe.is_none(), "the recorder picks its engine pipe");
+    }
+
+    #[test]
+    fn captured_monitor_is_selected_else_first() {
+        let ms = vec![mon(0, -1920, 1920, 1080), mon(1, 0, 2560, 1440)];
+        let mut s = Settings::default();
+        s.selected_monitor = 1;
+        assert_eq!(captured_monitor(&s, &ms).map(|m| m.index), Some(1));
+        s.selected_monitor = 9;
+        assert_eq!(captured_monitor(&s, &ms).map(|m| m.index), Some(0), "stale index: the first, like capture");
+        assert!(captured_monitor(&s, &[]).is_none());
     }
 
     #[test]

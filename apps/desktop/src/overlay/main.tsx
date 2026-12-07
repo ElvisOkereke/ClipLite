@@ -1,51 +1,66 @@
 /**
  * Overlay window entry (overlay.html). Minimal renderer: lists notices as
  * text and shows the REC state. Rust shows/positions the window; this page
- * only draws, and asks Rust to hide it when nothing is on screen.
+ * only draws. After every event it handles while nothing is on screen (and
+ * whenever the screen becomes empty) it calls `hide_overlay` with the last
+ * seq it saw, so Rust can ignore a hide that a newer event has overtaken.
+ * No StrictMode: a double mount would register listeners and call
+ * `overlay_ready` twice.
  */
-import React, { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import ReactDOM from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { OverlayNotice, RecState } from "../types";
+import type { OverlayNotice, RecState, Stamped } from "../types";
 
 const CARD_MS = 3000;
 const MAX_CARDS = 3;
 
 type Card = { key: number; notice: OverlayNotice };
 
+const warn = (what: string) => (e: unknown) => console.warn(`overlay: ${what} failed`, e);
+
 function OverlayApp() {
   const [cards, setCards] = useState<Card[]>([]);
   const [rec, setRec] = useState<RecState | null>(null);
+  // Bumped on every handled event, so the hide effect runs after each one.
+  const [lastSeq, setLastSeq] = useState(0);
 
   useEffect(() => {
     let next = 0;
     const timers = new Set<ReturnType<typeof setTimeout>>();
     const unlisten = Promise.all([
-      listen<OverlayNotice>("overlay-notice", ({ payload }) => {
+      listen<Stamped<OverlayNotice>>("overlay-notice", ({ payload }) => {
+        const { seq, ...notice } = payload;
+        setLastSeq(seq);
+        if (notice.kind === "thumbnailReady") return; // T3 attaches it to its card
         const key = next++;
-        setCards(cs => [...cs, { key, notice: payload }].slice(-MAX_CARDS));
+        setCards(cs => [...cs, { key, notice }].slice(-MAX_CARDS));
         const t = setTimeout(() => {
           timers.delete(t);
           setCards(cs => cs.filter(c => c.key !== key));
         }, CARD_MS);
         timers.add(t);
       }),
-      listen<RecState>("overlay-rec", ({ payload }) => setRec(payload)),
+      listen<Stamped<RecState>>("overlay-rec", ({ payload }) => {
+        const { seq, ...state } = payload;
+        setLastSeq(seq);
+        setRec(state);
+      }),
     ]);
     // Listeners first, then tell Rust to flush what it queued.
-    unlisten.then(() => invoke("overlay_ready")).catch(() => {});
+    unlisten.then(() => invoke("overlay_ready")).catch(warn("overlay_ready"));
     return () => {
       timers.forEach(clearTimeout);
-      unlisten.then(fns => fns.forEach(f => f())).catch(() => {});
+      unlisten.then(fns => fns.forEach(f => f())).catch(warn("unlisten"));
     };
   }, []);
 
   const chip = rec?.recording ?? false;
   const empty = cards.length === 0 && !chip;
   useEffect(() => {
-    if (empty) invoke("hide_overlay").catch(() => {});
-  }, [empty]);
+    if (empty) invoke("hide_overlay", { seq: lastSeq }).catch(warn("hide_overlay"));
+  }, [empty, lastSeq]);
 
   return (
     <div style={{ font: "13px sans-serif", color: "#fff", padding: 4 }}>
@@ -59,8 +74,4 @@ function OverlayApp() {
   );
 }
 
-ReactDOM.createRoot(document.getElementById("root")!).render(
-  <React.StrictMode>
-    <OverlayApp />
-  </React.StrictMode>
-);
+ReactDOM.createRoot(document.getElementById("root")!).render(<OverlayApp />);

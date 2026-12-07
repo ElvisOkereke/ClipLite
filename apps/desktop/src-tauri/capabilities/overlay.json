@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "overlay",
+  "description": "In-game overlay window: listens to overlay events only. The app commands it invokes (overlay_ready, hide_overlay) need no permission: the app has no command manifest, so app commands are open to every window.",
+  "windows": ["overlay"],
+  "permissions": ["core:event:default"]
+}
