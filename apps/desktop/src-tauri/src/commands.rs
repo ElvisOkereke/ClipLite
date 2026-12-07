@@ -175,23 +175,42 @@ fn announce_exit(app: &AppHandle, was_active: bool) {
         true
     });
     if was_active {
-        overlay::notify(app, Notice::Error { message: "Recorder stopped unexpectedly".into() });
+        overlay::notify(app, Notice::Error { message: RECORDER_DIED.into() });
     }
 }
 
-/// The running recorder, if any (never spawns).
-fn live_client(app: &AppHandle) -> Option<Arc<EngineClient>> {
+/// Shown (and already announced as a pop-up) when the recorder died mid-use.
+const RECORDER_DIED: &str = "Recorder stopped unexpectedly";
+
+/// The running recorder, if any (never spawns). The bool is true when this
+/// call found it dead while something was active and announced that (so the
+/// caller must not raise a second, misleading error for the same action).
+fn live_client_checked(app: &AppHandle) -> (Option<Arc<EngineClient>>, bool) {
     let state = app.state::<RecorderState>();
     let mut rec = state.0.lock().unwrap();
-    let client = rec.client.clone()?;
+    let Some(client) = rec.client.clone() else { return (None, false) };
     if client.is_alive() {
-        return Some(client);
+        return (Some(client), false);
     }
     log::warn!("[recorder] pid={} exited unexpectedly", client.pid());
     let was_active = reset_after_exit(app, &mut rec);
     drop(rec);
     announce_exit(app, was_active);
-    None
+    (None, was_active)
+}
+
+fn live_client(app: &AppHandle) -> Option<Arc<EngineClient>> {
+    live_client_checked(app).0
+}
+
+/// Like `live_client`, but the error to return when there is none: the
+/// recorder-died message if it just died mid-use, else `otherwise`.
+fn live_client_or(app: &AppHandle, otherwise: &str) -> Result<Arc<EngineClient>, String> {
+    match live_client_checked(app) {
+        (Some(c), _) => Ok(c),
+        (None, true) => Err(RECORDER_DIED.into()),
+        (None, false) => Err(otherwise.into()),
+    }
 }
 
 /// The running recorder, spawning (or respawning) the process if needed.
@@ -571,7 +590,10 @@ pub(crate) async fn stop_recording_core(app: &AppHandle, cid: &str) -> Result<St
 /// Raise an `Error` notice if `res` failed; pass `res` through.
 fn notify_err<T>(app: &AppHandle, res: Result<T, String>) -> Result<T, String> {
     if let Err(message) = &res {
-        overlay::notify(app, Notice::Error { message: message.clone() });
+        // Already announced by `announce_exit`.
+        if message != RECORDER_DIED {
+            overlay::notify(app, Notice::Error { message: message.clone() });
+        }
     }
     res
 }
@@ -602,7 +624,7 @@ async fn pause_or_resume(app: &AppHandle, cmd: Command, cid: &str) -> Result<(),
 }
 
 async fn pause_or_resume_inner(app: &AppHandle, cmd: Command, cid: &str) -> Result<(), String> {
-    let client = live_client(app).ok_or("Not recording")?;
+    let client = live_client_or(app, "Not recording")?;
     let pausing = matches!(cmd, Command::Pause);
     let ev = request_ok(&client, cmd, cid, CONTROL_TIMEOUT).await?;
     remember_status(app, &ev);
@@ -636,7 +658,7 @@ pub(crate) async fn toggle_pause(app: &AppHandle, cid: &str) -> Result<(), Strin
 }
 
 async fn toggle_pause_inner(app: &AppHandle, cid: &str) -> Result<(), String> {
-    let client = live_client(app).ok_or("Not recording")?;
+    let client = live_client_or(app, "Not recording")?;
     let ev = request_ok(&client, Command::Status, cid, STATUS_TIMEOUT).await?;
     let paused = match &ev {
         Event::Status { recording: true, paused, .. } => *paused,
@@ -764,11 +786,7 @@ pub(crate) async fn replay_toggle(app: &AppHandle, cid: &str) -> Result<(), Stri
 /// Save the last `secs` of the buffer. Shared by `save_replay` and the hotkey
 /// dispatcher (which passes Settings' buffer length, as the UI does).
 pub(crate) async fn save_replay_core(app: &AppHandle, secs: u32, cid: &str) -> Result<String, String> {
-    let res = save_replay_inner(app, secs, cid).await;
-    if let Err(message) = &res {
-        overlay::notify(app, Notice::Error { message: message.clone() });
-    }
-    res
+    notify_err(app, save_replay_inner(app, secs, cid).await)
 }
 
 async fn save_replay_inner(app: &AppHandle, secs: u32, cid: &str) -> Result<String, String> {
@@ -776,7 +794,7 @@ async fn save_replay_inner(app: &AppHandle, secs: u32, cid: &str) -> Result<Stri
     if !buffer_on {
         return Err(BUFFER_INACTIVE.into());
     }
-    let client = live_client(app).ok_or(BUFFER_INACTIVE)?;
+    let client = live_client_or(app, BUFFER_INACTIVE)?;
     let settings = settings_of(app);
     let source = crate::source_app::current(app);
     let output = settings.build_replay_output_path(".mp4", source.as_deref()).to_string_lossy().into_owned();

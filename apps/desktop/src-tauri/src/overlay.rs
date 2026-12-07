@@ -1,7 +1,7 @@
 //! In-game pop-ups: a second webview window (`overlay`) that is transparent,
 //! topmost, click-through, never activated and excluded from screen capture.
 //!
-//! Rust drives it: `notify` shows a card, `set_recording` the REC chip,
+//! Rust drives it: `notify` shows a card, `update_recording` the REC chip,
 //! `apply_settings` follows a settings save. The page (overlay.html) sends
 //! `overlay_ready` once it listens; notices sent before that are buffered
 //! (`NoticeBuffer`) and flushed then.
@@ -287,17 +287,34 @@ fn rec_for_ui(s: &Settings, rec: RecState) -> RecState {
 type Out = Vec<(&'static str, serde_json::Value)>;
 
 fn queue<T: Serialize>(i: &mut Inner, out: &mut Out, event: &'static str, body: T) {
-    i.seq += 1;
-    match serde_json::to_value(Stamped { seq: i.seq, body }) {
-        Ok(v) => out.push((event, v)),
+    // The seq advances only for a payload that will be sent: an unsent seq
+    // would make every later ack look stale and wedge the window.
+    let seq = i.seq + 1;
+    match serde_json::to_value(Stamped { seq, body }) {
+        Ok(v) => {
+            i.seq = seq;
+            out.push((event, v));
+        }
         Err(e) => log::warn!("overlay: serialize {event} failed: {e}"),
     }
 }
 
+/// Send queued events. If one is lost the page never acks its seq, so hide a
+/// window that has no reason to stay up (no chip) instead of leaving it wedged.
 fn send(app: &AppHandle, out: Out) {
+    let mut lost = false;
     for (event, payload) in out {
         if let Err(e) = app.emit_to(LABEL, event, payload) {
             log::warn!("overlay: emit {event} failed: {e}");
+            lost = true;
+        }
+    }
+    if lost {
+        let s = settings(app);
+        let state = app.state::<OverlayState>();
+        let mut i = state.0.lock().unwrap();
+        if i.shown && !chip_visible(&s, &i) {
+            hide(app, &mut i);
         }
     }
 }
@@ -407,17 +424,18 @@ pub fn apply_settings(app: &AppHandle) {
             if i.shown {
                 hide(app, &mut i);
             }
-            return;
+            // A hidden page must stop ticking its REC chip.
+            if i.ready {
+                queue(&mut i, &mut out, "overlay-rec", RecState::default());
+            }
+        } else if i.ready {
+            if i.shown || chip_visible(&s, &i) {
+                show(app, &mut i, &s);
+            }
+            queue(&mut i, &mut out, "overlay-config", OverlayConfig { corner: s.overlay_corner });
+            let rec = rec_for_ui(&s, i.rec);
+            queue(&mut i, &mut out, "overlay-rec", rec);
         }
-        if !i.ready {
-            return;
-        }
-        if i.shown || chip_visible(&s, &i) {
-            show(app, &mut i, &s);
-        }
-        queue(&mut i, &mut out, "overlay-config", OverlayConfig { corner: s.overlay_corner });
-        let rec = rec_for_ui(&s, i.rec);
-        queue(&mut i, &mut out, "overlay-rec", rec);
     }
     send(app, out);
 }
@@ -501,6 +519,10 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     let excluded = win32::init(&win);
     if !excluded {
         log::warn!("overlay: disabled; capture exclusion failed, pop-ups would appear in clips");
+        // Don't keep a WebView2 alive for a window that is never shown.
+        if let Err(e) = win.destroy() {
+            log::warn!("overlay: destroying the unusable window failed: {e}");
+        }
     }
     app.state::<OverlayState>().0.lock().unwrap().usable = excluded;
     Ok(())

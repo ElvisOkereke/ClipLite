@@ -193,3 +193,33 @@ fn rec_clock_tracks_start_pause_resume_stop() {
     c.stop();
     assert_eq!(c.state(11_000), RecState::default());
 }
+
+struct Unserializable;
+impl Serialize for Unserializable {
+    fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom("boom"))
+    }
+}
+
+#[test]
+fn queue_advances_seq_only_for_payloads_it_queues() {
+    let mut i = Inner::default();
+    let mut out = Out::new();
+    queue(&mut i, &mut out, "overlay-notice", Notice::BufferOff);
+    assert_eq!((i.seq, out.len()), (1, 1));
+    queue(&mut i, &mut out, "overlay-notice", Unserializable);
+    assert_eq!((i.seq, out.len()), (1, 1), "a payload that failed to serialize must not consume a seq");
+    queue(&mut i, &mut out, "overlay-rec", RecState::default());
+    assert_eq!(out[1].1["seq"], 2);
+    assert!(should_hide(2, i.seq, false), "an ack of the last queued event still hides");
+}
+
+#[test]
+fn rec_for_ui_is_idle_while_timer_off() {
+    let rec = RecState { recording: true, paused: false, started_at_ms: Some(1), paused_total_ms: 0 };
+    let mut s = Settings::default();
+    s.overlay_rec_timer = false;
+    assert_eq!(rec_for_ui(&s, rec), RecState::default());
+    s.overlay_rec_timer = true;
+    assert_eq!(rec_for_ui(&s, rec), rec);
+}

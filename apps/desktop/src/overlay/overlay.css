@@ -25,6 +25,7 @@ body { font-family: var(--f-body); color: #f2f3f6; }
 .toast b { display: block; font-size: 13px; }
 .toast small { display: block; color: #b9bdc8; font: 12px var(--f-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .toast.error b { color: var(--err); }
+.toast.error small { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .toast .bar {
   position: absolute; left: 0; bottom: 0; height: 2px; width: 100%; background: var(--accent);
   transform-origin: left; animation: drain 3000ms linear forwards;
