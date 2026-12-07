@@ -170,6 +170,21 @@ The foreground watcher keeps the last app that was not ClipLite; a clip records 
 ### `hotkey_actions.rs` and `tray.rs`
 Hotkeys and the tray menu run the same actions in Rust. `tray_start` shows the window, then starts exactly like the Start hotkey (unless already recording) and emits `hotkey-fired`; the Library action shows the window and emits `navigate`. `tray.rs` builds the icon and menu (Open ClipLite, Start Recording, Quit); a single left-click toggles window visibility.
 
+### `overlay.rs` and `sound.rs` — in-game pop-ups
+A second webview window, label `overlay`, loads the separate Vite entry `overlay.html` (`src/overlay/`). It is transparent, undecorated, topmost, click-through and never activated.
+
+**Rust owns it.** `overlay::notify(app, Notice)` shows a card (and plays the sound cue), `update_recording(app, f)` changes the `RecClock` and updates the REC chip, and `apply_settings(app)` follows a settings save (hide when disabled, re-place on the current corner and captured monitor, resend config and REC state). `OverlayState` holds the page's `ready` flag, the `NoticeBuffer`, the recording clock and the current `seq` behind one lock; events are queued under the lock and emitted after it is released.
+
+**Events** (Rust to the overlay page, each stamped with an increasing `seq`): `overlay-notice` (a tagged `Notice`), `overlay-rec` (REC chip state) and `overlay-config` (corner). Until the page calls `overlay_ready`, notices go into `NoticeBuffer` (newest 10) and are flushed then. A serialize failure does not consume a seq; an emit failure hides the window if no chip needs it.
+
+**Hide ack.** After handling an event while nothing is on screen, the page calls `hide_overlay(seq)`. Rust hides only if `seq` is the last one it sent and the REC chip is not visible, so a newer event in flight is never hidden by a stale ack.
+
+**Win32 details.** `create` builds the window hidden and applies `WS_EX_NOACTIVATE | TOOLWINDOW | TRANSPARENT | LAYERED` plus `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`. Below Windows build 19041 (checked with `RtlGetVersion`) exclusion is unsupported, so the window is not created; if exclusion fails the window is destroyed. Pop-ups are then off, the sound cue still works, and `get_debug_state().overlay` says why. It is shown with `SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE | SWP_SHOWWINDOW)` on the main thread at the captured monitor's corner, DPI-scaled; after `create`, Tauri window methods are never called on it.
+
+**Capability.** `capabilities/overlay.json` applies to the `overlay` window only and grants just `core:event:allow-listen` and `core:event:allow-unlisten`. Its commands (`overlay_ready`, `hide_overlay`) need no permission because the app has no command manifest.
+
+**`sound.rs`** builds a short sine beep in memory and plays it with `PlaySoundW`. Only clip saved, recording started and recording stopped have a cue; it plays whenever `overlay_sound` is on, even with pop-ups off.
+
 ### Events (Rust → UI)
 | Event | Meaning |
 |---|---|
@@ -360,7 +375,7 @@ NVIDIA HDMI audio:        33 frames, catastrophic stalls, 3.98fps ❌
 Always request `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY`. WASAPI converts from the device's native format to your requested float32. Never trust `wBitsPerSample` from `GetMixFormat()` — `32` can mean float32 OR 24-bit PCM packed in 32-bit containers.
 
 ### Named Pipe Temp Path
-`std::env::temp_dir()` may return an 8.3 short path (e.g. `C:\Users\AHEEEE~1\...`). FFmpeg cannot read 8.3 paths. Always use `std::env::var("USERPROFILE")` for temp file paths.
+`std::env::temp_dir()` may return an 8.3 short path (e.g. `C:\Users\FIRSTL~1\...`). FFmpeg cannot read 8.3 paths. Always use `std::env::var("USERPROFILE")` for temp file paths.
 
 ### EncoderCache
 Hardware encoder detection runs once at startup in a background thread. Cached in `EncoderCache(Mutex<String>)`. `start_recording` reads from cache — never blocks on FFmpeg test encode at record time.

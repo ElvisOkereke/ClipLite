@@ -94,7 +94,7 @@ All numbers are from the [baseline report](docs/benchmarks/raw/baseline/README.m
 ### Build and release hygiene
 
 - **Characterization tests** pinned behaviour before the big refactor: 26 FFmpeg command snapshots, golden IPC wire-format tests and hotkey parsing.
-- **341 automated tests** (261 Rust, 80 frontend), all passing; CI on Windows builds with zero warnings allowed.
+- **385 automated tests** (287 Rust, 98 frontend), all passing; CI on Windows builds with zero warnings allowed.
 - **Pinned FFmpeg:** a checksum-verified build is downloaded rather than committed. The newest builds need NVIDIA driver 610 or later, which is documented in the fetch script.
 - **Installer:** the release build packages the app, the recorder and FFmpeg.
 
@@ -165,12 +165,14 @@ Use this section to describe the project accurately. Everything under **Built an
 - **Root-caused and fixed a 21 s save stall**, now under 1 s (about 30× faster), caused by an undrained FFmpeg stderr pipe. Evidence: `docs/benchmarks/raw/baseline/README.md`, `docs/benchmarks/raw/phase1-ws0-checks/`.
 - **Diagnosed the "hotkeys/capture fail in fullscreen" reports** as two separate causes, each with evidence: UIPI blocking the keyboard hook for elevated games (1/60 vs 60/60), and `DXGI_ERROR_ACCESS_LOST` ending capture in exclusive fullscreen. These are diagnosed, not yet fixed in a verified way.
 - **Benchmarked performance cost:** −2.5 % average fps / −8.6 % 1%-low fps, about 650 MB, about 1 % CPU core, flat memory over 2 h.
-- **Build and release:** CI on Windows with zero warnings, 341 tests (261 Rust, 80 frontend), pinned and checksum-verified FFmpeg (including a driver-compatibility analysis), and an installer that bundles the recorder.
+- **Build and release:** CI on Windows with zero warnings, 385 tests (287 Rust, 98 frontend), pinned and checksum-verified FFmpeg (including a driver-compatibility analysis), and an installer that bundles the recorder.
 
 **Built, hardware verification pending**
 - **WS1 hotkeys rewrite** (branch `phase1/ws1`): hooks plus `RegisterHotKey` on one Rust input thread (registrations are exclusive, so they're held only while an elevated app or ClipLite itself is focused), Rust-side action dispatch, capture of any chord (mouse, modifier-only) through the hook, conflict warnings, and an elevated-foreground banner. Unit-tested, but the 20/20 hardware matrix, the elevated matrix and a real-game check have not been run, so do not claim the hotkey problem is fixed. Evidence and open items: `docs/adr/0003-hotkeys.md`.
 
 - **Library-first UI redesign** (branch `phase2/ui-redesign`): a top bar for capture, a library with sidebar filters, day-grouped clip grid and hover previews, a detail panel with the player, rename, tags and trim/export, per-clip source app, favorites, Recycle Bin delete, reveal in Explorer, copy file, and a settings side panel. Unit-tested (library helpers, file naming and collision rules, schema migration, settings diffing), and design-reviewed against the spec in `docs/superpowers/specs/2026-12-06-library-first-ui-design.md`. The owner's manual check of the UI has not been run, so do not describe it as verified in use.
+
+- **In-game pop-ups** (branch `phase2/overlay`): a capture-excluded, never-focused, click-through overlay window driven from Rust (seq-acked hide) that shows clip, recording and buffer notices and a REC timer, with an optional sound cue. Unit-tested (placement, notice buffering, seq-ack hide, recording clock, notice policy). Hardware checks pending: transparency under `--disable-gpu-compositing`, no focus steal over borderless games, and absence from `ddagrab` and `gfxcapture` clips. Games in exclusive fullscreen cannot show it (the optional sound cue still plays). Do not describe it as verified in use.
 
 **Planned (do not describe as built)**
 - AI or ML features of any kind (transcription, search, highlight detection), the model registry, eval sets, and quantization.

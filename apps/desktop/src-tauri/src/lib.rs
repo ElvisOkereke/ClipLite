@@ -11,6 +11,8 @@ mod hotkey_actions;
 mod elevation;
 mod source_app;
 mod test_mode;
+mod overlay;
+mod sound;
 
 use std::sync::Mutex;
 use tauri::Manager;
@@ -43,6 +45,7 @@ pub fn run() {
         .manage(EncoderCache::default())
         .manage(HotkeyListenerHandle::default())
         .manage(source_app::LastApp::default())
+        .manage(overlay::OverlayState::default())
         .invoke_handler(tauri::generate_handler![
             commands::find_ffmpeg,
             commands::detect_hw_encoder,
@@ -80,6 +83,8 @@ pub fn run() {
             commands::describe_hotkeys,
             commands::default_hotkeys,
             commands::chord_from_web,
+            overlay::overlay_ready,
+            overlay::hide_overlay,
         ])
         .setup(|app| {
             library::init_db().expect("Failed to initialize database");
@@ -89,6 +94,11 @@ pub fn run() {
             allow_asset_dirs(app.handle(), &settings);
 
             tray::setup_tray(app)?;
+
+            // In-game pop-ups: hidden until a notice; a failure only loses pop-ups.
+            if let Err(e) = overlay::create(app.handle()) {
+                log::warn!("overlay window not created: {e}");
+            }
 
             // Hotkeys: input thread (hooks + RegisterHotKey) feeding a
             // dispatcher that runs the actions in Rust (hotkey_listener.rs).

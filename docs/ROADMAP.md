@@ -37,6 +37,7 @@ A seventh, a 21 s save stall caused by an undrained FFmpeg stderr pipe, is alrea
 - Transcribe every clip on-device (Whisper-family models through ONNX Runtime with GPU acceleration; heavy jobs are deferred until the game closes).
 - Auto-generate titles, tags and summaries from the transcript plus sampled frames.
 - Meaning-based search over the library from a local vector index (speech and frame embeddings), jumping to the exact second.
+- In-game pop-ups (clip saved, recording and buffer events, REC timer) are built on `phase2/overlay` as a capture-excluded click-through overlay; hardware checks (transparency, focus, absence from clips) are pending, and exclusive-fullscreen games cannot show it.
 - Search in the redesigned library: the library-first UI (sidebar, grid, detail panel, settings side panel) is built and awaits the owner's manual check; AI-powered search is what remains for this phase.
 
 ## Phase 3: live highlight detection and the MLOps layer ⏳

@@ -94,7 +94,10 @@ pub async fn run(app: &AppHandle, action: Action, cid: &str) -> Result<(), Strin
             // Same length the UI's Save button uses (its selector mirrors Settings).
             let secs = commands::settings_of(app).replay_buffer_duration_secs;
             if secs == 0 {
-                return Err("Replay buffer duration is Off in Settings".into());
+                // Fails before the core runs, so this is the only place to say so.
+                let message = "Replay buffer duration is Off in Settings".to_string();
+                crate::overlay::notify(app, crate::overlay::Notice::Error { message: message.clone() });
+                return Err(message);
             }
             commands::save_replay_core(app, secs, cid).await.map(drop)
         }

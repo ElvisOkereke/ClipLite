@@ -100,6 +100,36 @@ export interface Settings {
   selected_monitor: number;             // last-used monitor index (0 = primary)
   max_replay_buffer_size_mb: number;    // max temp buffer size in MB (0 = default, 512 MB; always bounded)
   replay_clear_after_save: boolean;     // true = a saved clip is dropped from the buffer (next clip starts fresh)
+  overlay_enabled: boolean;             // in-game pop-ups
+  overlay_corner: OverlayCorner;        // corner of the captured monitor
+  overlay_rec_timer: boolean;           // REC timer chip while recording
+  overlay_sound: boolean;               // tone on save/start/stop (off: it would be recorded)
+}
+
+export type OverlayCorner = "top-left" | "top-right" | "bottom-left" | "bottom-right";
+
+/** Overlay pop-up payload (`overlay-notice`), tagged by `kind`. */
+export type OverlayNotice =
+  | { kind: "clipSaved"; id: string; secs: number | null; app: string | null; shortcut: string | null; thumbnail: string | null }
+  | { kind: "thumbnailReady"; id: string; thumbnail: string }
+  | { kind: "recordingStarted"; app: string | null }
+  | { kind: "recordingPaused" }
+  | { kind: "recordingResumed" }
+  | { kind: "recordingStopped"; filename: string }
+  | { kind: "bufferOn"; secs: number }
+  | { kind: "bufferOff" }
+  | { kind: "captureRestarted" }
+  | { kind: "error"; message: string };
+
+/** Overlay event payloads carry an increasing `seq` (acked by `hide_overlay`). */
+export type Stamped<T> = T & { seq: number };
+
+/** REC chip state (`overlay-rec`). */
+export interface RecState {
+  recording: boolean;
+  paused: boolean;
+  startedAtMs: number | null;
+  pausedTotalMs: number;
 }
 
 export type View = "library" | "settings";
