@@ -1,17 +1,15 @@
 ---
-source: src/rec_ffmpeg_tests.rs
+source: crates/cliplite-core/src/ffmpeg_tests.rs
 ---
 [
     "C:\\ff mpeg\\ffmpeg.exe",
-    "-y",
+    "-re",
     "-f",
     "lavfi",
     "-i",
-    "ddagrab=output_idx=0:framerate=60:draw_mouse=1",
+    "testsrc2=s=1920x1080:r=30",
     "-map",
     "0:v",
-    "-vf",
-    "hwdownload,format=bgra",
     "-c:v",
     "libx264",
     "-pix_fmt",
@@ -26,8 +24,16 @@ source: src/rec_ffmpeg_tests.rs
     "16M",
     "-threads",
     "0",
+    "-g",
+    "30",
+    "-keyint_min",
+    "30",
     "-an",
-    "-movflags",
-    "+faststart",
-    "C:\\out dir\\clip.mp4",
+    "-pes_payload_size",
+    "0",
+    "-mpegts_flags",
+    "+resend_headers",
+    "-f",
+    "mpegts",
+    "pipe:1",
 ]

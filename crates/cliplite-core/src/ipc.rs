@@ -7,31 +7,27 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Command {
-    Start       { args: StartArgs },
-    Stop,
+    StartEngine    { args: EngineArgs, max_secs: u32, max_mb: u32 },
+    StopEngine,
+    SetLimits      { max_secs: u32, max_mb: u32 },
+    SaveReplay     { secs: u32, output_path: String },
+    StartRecording { output_path: String },
+    StopRecording,
     Pause,
     Resume,
     Status,
-    StartReplay { args: StartArgs },
-    StopReplay,
-    SaveReplay  { secs: u32, output_path: String },
 }
 
+/// Arguments for the single capture+encode engine pipeline.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StartArgs {
-    pub ffmpeg_path:  String,
-    pub output_path:  String,
-    pub region:       Region,
-    pub audio_cfg:    AudioConfig,
-    pub enc_cfg:      EncConfig,
-    /// Named pipe for audio. Recording uses cliplite_sysaudio, replay uses cliplite_sysaudio_replay.
-    /// If absent, defaults to cliplite_sysaudio.
+pub struct EngineArgs {
+    pub ffmpeg_path: String,
+    pub source:      crate::ffmpeg::CaptureSource,
+    pub region:      Region,
+    pub audio_cfg:   AudioConfig,
+    pub enc_cfg:     EncConfig,
     #[serde(default)]
-    pub audio_pipe:   Option<String>,
-    /// Max size in MB for temporary replay buffer files (0 = unlimited).
-    /// When exceeded, oldest temp files are automatically cleaned up.
-    #[serde(default)]
-    pub max_replay_buffer_size_mb: u32,
+    pub audio_pipe:  Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,17 +50,26 @@ pub struct EncConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
-    Started       { path: String },
-    Stopped       { path: String },
-    ReplayStarted { path: String },
-    ReplayStopped,
-    ReplaySaved   { path: String },
-    Status        { is_recording: bool, is_paused: bool, elapsed: f64, replay_active: bool },
-    Error         { message: String },
+    EngineStarted,
+    EngineStopped,
+    /// Unsolicited (fresh cid).
+    EngineRestarted { reason: String, restarts: u32 },
+    ReplaySaved {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_s: Option<f64>,
+    },
+    RecordingStarted { path: String },
+    RecordingStopped { path: String },
+    Status {
+        engine_running: bool, recording: bool, paused: bool, elapsed: f64,
+        buffered_secs: f64, buffered_bytes: u64, restarts: u32,
+    },
+    Error { message: String },
 }
 
 /// A command or event plus an optional correlation id, serialized flat:
-/// `{"cmd":"stop","cid":"abc"}` / `{"event":"stopped","path":"…","cid":"abc"}`.
+/// `{"cmd":"stop_recording","cid":"abc"}` / `{"event":"recording_stopped","path":"…","cid":"abc"}`.
 /// A missing `cid` deserializes to `None`, so pre-telemetry JSON still parses.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Envelope<T> {

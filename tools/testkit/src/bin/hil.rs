@@ -3,6 +3,7 @@
 //!   hil matrix   --app <cliplite.exe> [--trials 5] [--elevated] --out <dir>
 //!   hil soak     --app <cliplite.exe> [--hours 2] [--save-every-mins 10] --out <dir>
 //!   hil bench    --app <cliplite.exe> [--runs 5] [--duration-secs 60] --out <dir>
+//!   hil capture-spike --source <ddagrab|gfxcapture> [--trials 10] [--gpu-load 100] --out <dir>
 //!   hil self-test [--ffmpeg-dir <dir>]
 //!   hil elevated-helper --pipe <name>        (launched by `matrix --elevated`)
 use anyhow::Result;
@@ -32,6 +33,9 @@ enum Cmd {
         /// Replay buffer length; the UI only accepts 60/120/180/300.
         #[arg(long, default_value_t = 60)]
         buffer_secs: u32,
+        /// Fake-game GPU load percent (0..=100).
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u8).range(0..=100))]
+        gpu_load: u8,
         #[arg(long)]
         out: PathBuf,
     },
@@ -62,6 +66,17 @@ enum Cmd {
         /// (ddagrab) dies with DXGI_ERROR_ACCESS_LOST, which would hide its cost.
         #[arg(long, default_value = "borderless")]
         mode: String,
+        #[arg(long, default_value_t = 100)]
+        gpu_load: u8,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Does a capture source survive a game entering exclusive fullscreen? (takes over the screen)
+    CaptureSpike {
+        #[arg(long, value_parser = ["ddagrab", "gfxcapture"])]
+        source: String,
+        #[arg(long, default_value_t = 10)]
+        trials: usize,
         #[arg(long, default_value_t = 100)]
         gpu_load: u8,
         #[arg(long)]
@@ -112,18 +127,19 @@ mod win {
     use std::time::Instant;
     use cliplite_testkit::job::Job;
     use cliplite_testkit::matrix::{
-        apply_context, cells, evaluate_trial, read_json_logs, stages_for_trial, summary_markdown, CpuLoad, TrialResult,
+        apply_context, cells, matrix_game_args, evaluate_trial, read_json_logs, stages_for_trial, summary_markdown, CpuLoad, TrialResult,
     };
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     pub fn run(cmd: Cmd) -> Result<()> {
         match cmd {
-            Cmd::Matrix { app, trials, elevated, hotkey, buffer_secs, out } => matrix(&app, trials, elevated, &hotkey, buffer_secs, &out),
+            Cmd::Matrix { app, trials, elevated, hotkey, buffer_secs, gpu_load, out } => matrix(&app, trials, elevated, &hotkey, buffer_secs, gpu_load, &out),
             Cmd::Soak { app, hours, save_every_mins, sample_every_secs, warmup_mins, out } => {
                 soak(&app, hours, save_every_mins, sample_every_secs, warmup_mins, &out)
             }
             Cmd::Bench { app, runs, duration_secs, mode, gpu_load, out } => bench(&app, runs, duration_secs, &mode, gpu_load, &out),
+            Cmd::CaptureSpike { source, trials, gpu_load, out } => capture_spike(&source, trials, gpu_load, &out),
             Cmd::SelfTest { ffmpeg_dir } => {
                 let dir = match ffmpeg_dir {
                     Some(d) => d,
@@ -135,6 +151,31 @@ mod win {
             }
             Cmd::ElevatedHelper { pipe, client_pid } => serve(&pipe, &sibling_exe("fakegame.exe")?, client_pid),
         }
+    }
+
+    fn capture_spike(source: &str, trials: usize, gpu_load: u8, out: &Path) -> Result<()> {
+        use cliplite_testkit::harness::prepare_out;
+        use cliplite_testkit::spike::{run_trial, trial_passed, SpikeReport};
+        let foreign = procmon::foreign_capture();
+        if !foreign.is_empty() {
+            anyhow::bail!("a ClipLite capture is already running, close it first (not killing it): {}", foreign.join("; "));
+        }
+        let ffmpeg = default_ffmpeg_dir()?.join("ffmpeg.exe");
+        let fakegame = sibling_exe("fakegame.exe")?;
+        prepare_out(out)?;
+        let job = Job::new_kill_on_close(false)?;
+        let mut report = SpikeReport { source: source.to_string(), trials: Vec::new() };
+        for i in 1..=trials {
+            let t = run_trial(&job, &ffmpeg, &fakegame, source, gpu_load)?;
+            let ok = trial_passed(t.game_launched, t.game_fullscreen, t.alive_at_end, t.frames, t.expected_frames);
+            println!("trial {i}/{trials}: {} (game={}/fs={} alive={} frames={}/{})", if ok { "PASS" } else { "FAIL" }, t.game_launched, t.game_fullscreen, t.alive_at_end, t.frames, t.expected_frames);
+            report.trials.push(t);
+            std::fs::write(out.join("spike.json"), serde_json::to_string_pretty(&report)?)?;
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        let passed = report.trials.iter().filter(|t| trial_passed(t.game_launched, t.game_fullscreen, t.alive_at_end, t.frames, t.expected_frames)).count();
+        println!("{source}: {passed}/{trials} trials passed");
+        Ok(())
     }
 
     fn default_ffmpeg_dir() -> Result<PathBuf> {
@@ -462,7 +503,7 @@ mod win {
         Ok(())
     }
 
-    fn matrix(app: &Path, trials: usize, elevated: bool, chord: &str, buffer_secs: u32, out: &Path) -> Result<()> {
+    fn matrix(app: &Path, trials: usize, elevated: bool, chord: &str, buffer_secs: u32, gpu_load: u8, out: &Path) -> Result<()> {
         cliplite_testkit::harness::prepare_out(out)?;
         let fakegame = sibling_exe("fakegame.exe")?;
         let started_at = chrono::Local::now().to_rfc3339();
@@ -487,10 +528,7 @@ mod win {
                     CpuLoad::Idle => 0,
                     CpuLoad::Saturated => threads,
                 };
-                let args: Vec<String> = ["--mode", cell.mode, "--gpu-load", "50", "--cpu-threads", &cpu.to_string()]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect();
+                let args = matrix_game_args(cell.mode, gpu_load, cpu);
 
                 let game_ready = Instant::now();
                 let (running, fullscreen, focused) = match helper.as_mut() {
@@ -561,6 +599,7 @@ mod win {
             "started_at": started_at,
             "hotkey": chord,
             "trials_per_cell": trials,
+            "gpu_load": gpu_load,
             "cells": cells,
         });
         std::fs::write(out.join("matrix.json"), serde_json::to_vec_pretty(&report)?)?;
