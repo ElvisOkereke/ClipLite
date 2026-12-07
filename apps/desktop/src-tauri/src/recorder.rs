@@ -489,6 +489,8 @@ pub struct RecorderInner {
     pub buffer_on:      bool,
     /// Output path of the recording in progress.
     pub recording_path: Option<String>,
+    /// Source app of the recording in progress (captured at start).
+    pub recording_app:  Option<String>,
     /// Last status from the engine, served when a status request times out.
     pub last_status:    RecordingStatus,
     /// Which engine restarts the UI is told about.

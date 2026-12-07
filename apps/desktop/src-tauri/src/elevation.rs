@@ -121,6 +121,7 @@ pub fn spawn_poller(app: tauri::AppHandle) {
                 Elevation::Unknown => log::warn!("could not read ClipLite's own token; elevation notices disabled"),
             }
             let mut notice = ElevationNotice::new();
+            let last_app = app.state::<crate::source_app::LastApp>();
             // Last foreground window: its process is probed only when it changes.
             let mut last: Option<((isize, u32), win::FgProcess)> = None;
             loop {
@@ -134,6 +135,16 @@ pub fn spawn_poller(app: tauri::AppHandle) {
                         let p = win::probe_process(pid);
                         if !p.own && p.elevation == Elevation::Unknown {
                             log::debug!("foreground elevation unknown ({}); no notice", p.exe);
+                        }
+                        use crate::source_app::Kind;
+                        let path = Some(p.path.as_str()).filter(|s| !s.is_empty());
+                        match crate::source_app::classify(p.own, &win::window_class(key.0), path) {
+                            Kind::App => {
+                                *last_app.0.lock().unwrap() = Some(crate::source_app::app_info(&p.path));
+                            }
+                            // No app is focused (or it cannot be read): never keep a stale one.
+                            Kind::Desktop | Kind::Unknown => *last_app.0.lock().unwrap() = None,
+                            Kind::Own | Kind::Denied => {}
                         }
                         last = Some((key, p.clone()));
                         Some(p)
@@ -161,6 +172,19 @@ pub fn spawn_poller(app: tauri::AppHandle) {
 #[cfg(not(windows))]
 pub fn spawn_poller(_app: tauri::AppHandle) {}
 
+/// The foreground window now: `(is_clip_lite, window class, full exe path if readable)`.
+#[cfg(windows)]
+pub fn foreground_now() -> Option<(bool, String, Option<String>)> {
+    let (hwnd, pid) = win::foreground_window()?;
+    let p = win::probe_process(pid);
+    Some((p.own, win::window_class(hwnd), Some(p.path).filter(|s| !s.is_empty())))
+}
+
+#[cfg(not(windows))]
+pub fn foreground_now() -> Option<(bool, String, Option<String>)> {
+    None
+}
+
 #[cfg(windows)]
 mod win {
     use super::{classify, Elevation, ErrKind};
@@ -173,7 +197,8 @@ mod win {
         GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
         PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId};
 
     #[derive(Clone)]
     pub struct FgProcess {
@@ -182,6 +207,8 @@ mod win {
         pub own: bool,
         pub elevation: Elevation,
         pub exe: String,
+        /// Full image path; empty when unreadable.
+        pub path: String,
     }
 
     /// Reads `TokenIsElevated`; a failure is an error, never "not elevated".
@@ -231,10 +258,17 @@ mod win {
         }
     }
 
+    /// Window class name of a handle from [`foreground_window`].
+    pub fn window_class(hwnd: isize) -> String {
+        let mut buf = [0u16; 256];
+        let n = unsafe { GetClassNameW(HWND(hwnd as *mut _), &mut buf) };
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
+
     /// Elevation and exe name of `pid`. ClipLite itself is not probed.
     pub fn probe_process(pid: u32) -> FgProcess {
         if pid == std::process::id() {
-            return FgProcess { own: true, elevation: Elevation::Unknown, exe: String::new() };
+            return FgProcess { own: true, elevation: Elevation::Unknown, exe: String::new(), path: String::new() };
         }
         unsafe {
             let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
@@ -242,18 +276,21 @@ mod win {
                     own: false,
                     elevation: classify(false, Err(ErrKind::Other)),
                     exe: format!("pid {pid}"),
+                    path: String::new(),
                 };
             };
             let mut exe = String::new();
+            let mut full = String::new();
             let mut buf = [0u16; 520];
             let mut len = buf.len() as u32;
             if QueryFullProcessImageNameW(proc, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok() {
                 let path = String::from_utf16_lossy(&buf[..len as usize]);
                 exe = path.rsplit(['\\', '/']).next().unwrap_or("").to_string();
+                full = path;
             }
             let elevation = classify(true, probe(proc));
             let _ = CloseHandle(proc);
-            FgProcess { own: false, elevation, exe }
+            FgProcess { own: false, elevation, exe, path: full }
         }
     }
 }

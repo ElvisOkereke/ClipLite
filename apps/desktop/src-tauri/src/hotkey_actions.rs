@@ -102,6 +102,40 @@ pub async fn run(app: &AppHandle, action: Action, cid: &str) -> Result<(), Strin
     }
 }
 
+/// The `hotkey-fired` payload for an action that ran (the UI syncs and toasts on it).
+pub(crate) fn fired_payload(action: Action, cid: &str, display: &str, result: &Result<(), String>) -> serde_json::Value {
+    match result {
+        Ok(()) => serde_json::json!({ "action": action.as_str(), "cid": cid, "display": display }),
+        Err(error) => serde_json::json!({ "action": action.as_str(), "cid": cid, "error": error }),
+    }
+}
+
+/// Tray "Start Recording": show the window, then start exactly like the Start
+/// hotkey (same core path, same `hotkey-fired` event). A recording already in
+/// progress is left alone (the top bar shows it).
+pub fn tray_start(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        win.unminimize().ok();
+        win.show().ok();
+        win.set_focus().ok();
+    }
+    let recording = app.state::<crate::recorder::RecorderState>().0.lock()
+        .map(|r| r.recording_path.is_some())
+        .unwrap_or(false);
+    if recording {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let cid = cliplite_core::telemetry::new_cid();
+        let result = run(&app, Action::Start, &cid).await;
+        if let Err(error) = &result {
+            tracing::warn!(cid = %cid, %error, "tray start failed");
+        }
+        app.emit("hotkey-fired", fired_payload(Action::Start, &cid, "", &result)).ok();
+    });
+}
+
 /// Show and focus the main window, then ask the UI to switch to the library.
 fn open_library(app: &AppHandle) -> Result<(), String> {
     let win = app.get_webview_window("main").ok_or("main window not found")?;
@@ -143,5 +177,17 @@ mod tests {
         assert_eq!(Action::from_any("start-recording"), Ok(Action::Start));
         assert_eq!(Action::from_any("hotkey-open-library"), Ok(Action::Library));
         assert!(Action::from_any("annotate").is_err());
+    }
+
+    #[test]
+    fn fired_payload_ok_and_error() {
+        assert_eq!(
+            fired_payload(Action::Start, "c1", "Ctrl + F9", &Ok(())),
+            serde_json::json!({ "action": "start", "cid": "c1", "display": "Ctrl + F9" })
+        );
+        assert_eq!(
+            fired_payload(Action::Start, "c2", "", &Err("boom".into())),
+            serde_json::json!({ "action": "start", "cid": "c2", "error": "boom" })
+        );
     }
 }

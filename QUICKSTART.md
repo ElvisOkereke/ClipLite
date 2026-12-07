@@ -27,9 +27,10 @@ Outputs to `target/release/`. Both `cliplite.exe` and `cliplite-recorder.exe` mu
 
 | File | Purpose |
 |---|---|
-| `src/components/RecorderView.tsx` | Main recorder UI + hotkey listeners |
-| `src/components/SettingsView.tsx` | Settings + keybind capture UI |
-| `src/App.tsx` | Root: nav, global event listeners, replay toast |
+| `src/App.tsx` | Shell: top bar, library, settings panel, global event listeners |
+| `src/capture.ts` | `useCapture()`: replay buffer and recording state for the top bar |
+| `src/components/LibraryView.tsx` + `library/` | Clip library: sidebar, grid, detail panel, context menu |
+| `src/components/settings/` | Settings side panel and its sections (incl. hotkey capture) |
 | `src/api.ts` | All `invoke()` wrappers for Tauri commands |
 | `apps/desktop/src-tauri/src/hotkey_listener.rs` | Win32 WM_HOTKEY message pump |
 | `apps/desktop/src-tauri/src/commands.rs` | All `#[tauri::command]` handlers |
@@ -59,7 +60,7 @@ Outputs to `target/release/`. Both `cliplite.exe` and `cliplite-recorder.exe` mu
 | Toggle replay buffer | `Ctrl+Alt+F8` |
 | Save replay clip | `Ctrl+Alt+F12` |
 
-All hotkeys are configurable in Settings → Save Settings to apply. Saved bindings are kept when defaults change.
+All hotkeys are configurable in Settings → Hotkeys; press Save in the panel to apply. Saved bindings are kept when defaults change.
 
 ## Things that must never be removed
 
@@ -73,14 +74,14 @@ All hotkeys are configurable in Settings → Save Settings to apply. Saved bindi
 
 - Don't add `hwdownload` to the NVENC pipeline — it caps at ~18fps at 1440p.
 - Don't use dshow for mic capture in FFmpeg — it causes the same GPU kernel lock stalls as NVIDIA audio.
-- Don't call `detectHwEncoder()` in `RecorderView` — it spawns FFmpeg on every tab switch.
-- Don't poll `getRecordingStatus()` more often than every 5s during recording — it adds GPU scheduler pressure.
+- Don't call `detectHwEncoder()` from a component that remounts — it spawns FFmpeg each time. `App.tsx` calls it once.
+- Recording status is polled every 3 s by `useCapture` (capture.ts); avoid adding faster polling elsewhere — it adds IPC and GPU scheduler pressure.
 - Don't use `std::env::temp_dir()` for named pipe paths — may return an 8.3 short path FFmpeg can't open.
 - Don't hardcode audio sample rate as 44100 — read from `IAudioClient::GetMixFormat().nSamplesPerSec`.
 
 ## Troubleshooting hotkeys
 
-1. Open Debug Panel (🐛 button, bottom-right of the app).
+1. Open Settings → Diagnostics → Debug panel.
 2. Click a simulate button — if the Recent Events list shows the event, frontend listeners work.
 3. Press a physical hotkey — backend log (`~/.cliplite/logs/app.<date>.jsonl` / `recorder.<date>.jsonl` (JSON lines; filter by `cid`)) should show `"stage":"hotkey.pressed"` then `"stage":"hotkey.dispatched"` with the same `cid`.
 4. If browser console shows `event.listen not allowed` — `apps/desktop/src-tauri/capabilities/default.json` is missing or malformed.

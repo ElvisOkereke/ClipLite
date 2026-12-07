@@ -49,6 +49,24 @@ export interface Clip {
   created_at: string;
   tags: string;
   thumbnail: string;
+  kind: ClipKind;
+  app: string | null;     // source app display name; null = "Desktop"
+  title: string | null;   // user-typed title (set by rename)
+  favorite: boolean;
+  missing: boolean;       // file not found when the list was loaded
+}
+
+export type ClipKind = "replay" | "recording" | "export";
+
+/** How a clip is removed: keep the file, or send it to the Recycle Bin. */
+export type RemoveMode = "library" | "recycle";
+
+/** Disk use of one folder that holds clips (storage_summary). */
+export interface FolderUsage {
+  folder: string;
+  clips_bytes: number;
+  clip_count: number;
+  free_bytes: number | null;
 }
 
 export interface RecordingStatus {
@@ -84,7 +102,7 @@ export interface Settings {
   replay_clear_after_save: boolean;     // true = a saved clip is dropped from the buffer (next clip starts fresh)
 }
 
-export type View = "recorder" | "library" | "settings";
+export type View = "library" | "settings";
 
 export const QUALITY_PRESETS = [
   { label: "Low",       crf: 35 },

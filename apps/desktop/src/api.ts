@@ -3,13 +3,12 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import type {
-  AudioConfig, AudioDevice, Clip, EncConfig, ExportFormat,
-  MonitorInfo, RecordingStatus, Region, Settings,
+  AudioConfig, AudioDevice, Clip, EncConfig, ExportFormat, FolderUsage,
+  MonitorInfo, RecordingStatus, Region, RemoveMode, Settings,
 } from "./types";
 import type { HotkeyDescription, HotkeyStatus } from "./hotkeys";
 
 // FFmpeg
-export const findFFmpeg = () => invoke<string>("find_ffmpeg");
 export const detectHwEncoder = () => invoke<string>("detect_hw_encoder");
 
 // Recording
@@ -36,11 +35,20 @@ export const listSystemAudioDevices = () => invoke<AudioDevice[]>("list_system_a
 
 // Library
 export const getClips = (search = "") => invoke<Clip[]>("get_clips", { search });
-export const deleteClip = (clip_id: number, delete_file = true) =>
-  invoke<void>("delete_clip", { clipId: clip_id, deleteFile: delete_file });
+export const removeClip = (clipId: number, mode: RemoveMode) =>
+  invoke<void>("remove_clip", { clipId, mode });
+/** Renames the file to the sanitized title (extension kept); returns the updated clip. */
+export const renameClip = (clipId: number, title: string) =>
+  invoke<Clip>("rename_clip", { clipId, title });
+export const setFavorite = (clipId: number, favorite: boolean) =>
+  invoke<void>("set_favorite", { clipId, favorite });
+export const revealInExplorer = (path: string) => invoke<void>("reveal_in_explorer", { path });
+/** Puts the files on the clipboard (CF_HDROP) so they paste as attachments. */
+export const copyFilesToClipboard = (paths: string[]) =>
+  invoke<void>("copy_files_to_clipboard", { paths });
+export const storageSummary = () => invoke<FolderUsage[]>("storage_summary");
 export const updateClipTags = (clip_id: number, tags: string) =>
   invoke<void>("update_clip_tags", { clipId: clip_id, tags });
-export const addClip = (filepath: string) => invoke<Clip>("add_clip", { filepath });
 
 // Settings
 export const getSettings = () => invoke<Settings>("get_settings");
@@ -50,13 +58,13 @@ export const applyHotkeys = () => invoke<void>("apply_hotkeys");
 // Utility
 export const getMonitors = () => invoke<MonitorInfo[]>("get_monitors");
 export const openPath = (path: string) => invoke<void>("open_path", { path });
+/** Trims a library clip into `<stem> (trim).<ext>` next to it; returns the new library row. */
 export const exportClip = (
-  input_path: string,
-  output_path: string,
-  start_time: number,
-  end_time: number,
+  sourceClipId: number,
+  startTime: number,
+  endTime: number,
   format: ExportFormat,
-) => invoke<void>("export_clip", { inputPath: input_path, outputPath: output_path, startTime: start_time, endTime: end_time, format });
+) => invoke<Clip>("export_clip", { sourceClipId, startTime, endTime, format });
 
 // Re-apply monitor/audio/fps/quality to the running replay buffer (no-op while recording)
 export const applyCaptureSettings = () => invoke<void>("apply_capture_settings");

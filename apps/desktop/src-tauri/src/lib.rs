@@ -3,11 +3,13 @@ mod commands;
 use cliplite_core::{audio, ffmpeg};
 mod recorder;
 mod library;
+mod clip_files;
 mod settings;
 mod tray;
 mod hotkey_listener;
 mod hotkey_actions;
 mod elevation;
+mod source_app;
 mod test_mode;
 
 use std::sync::Mutex;
@@ -40,6 +42,7 @@ pub fn run() {
         .manage(settings::SettingsState::default())
         .manage(EncoderCache::default())
         .manage(HotkeyListenerHandle::default())
+        .manage(source_app::LastApp::default())
         .invoke_handler(tauri::generate_handler![
             commands::find_ffmpeg,
             commands::detect_hw_encoder,
@@ -54,7 +57,12 @@ pub fn run() {
             commands::list_audio_devices,
             commands::list_system_audio_devices,
             commands::get_clips,
-            commands::delete_clip,
+            commands::remove_clip,
+            commands::rename_clip,
+            commands::set_favorite,
+            commands::reveal_in_explorer,
+            commands::copy_files_to_clipboard,
+            commands::storage_summary,
             commands::update_clip_tags,
             commands::add_clip,
             commands::get_settings,
