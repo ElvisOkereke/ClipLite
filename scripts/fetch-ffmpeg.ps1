@@ -47,9 +47,14 @@ $Dest = (Resolve-Path -LiteralPath $Dest).Path
 $StampPath = Join-Path $Dest $Stamp
 $Ffmpeg    = Join-Path $Dest "ffmpeg.exe"
 $Ffprobe   = Join-Path $Dest "ffprobe.exe"
+# FFmpeg is GPL: its license and build README travel with the binaries
+# (they end up in the installer next to ffmpeg.exe).
+$License   = Join-Path $Dest "FFmpeg-LICENSE.txt"
+$Readme    = Join-Path $Dest "FFmpeg-README.txt"
 
 # Idempotent: skip when this exact archive was already installed here.
-if ((Test-Path -LiteralPath $StampPath) -and (Test-Path -LiteralPath $Ffmpeg) -and (Test-Path -LiteralPath $Ffprobe)) {
+if ((Test-Path -LiteralPath $StampPath) -and (Test-Path -LiteralPath $Ffmpeg) -and (Test-Path -LiteralPath $Ffprobe) -and
+    (Test-Path -LiteralPath $License) -and (Test-Path -LiteralPath $Readme)) {
     if ((Get-Content -LiteralPath $StampPath -Raw).Trim() -eq $Sha256) {
         Write-Host "FFmpeg $Version already present in '$Dest'."
         exit 0
@@ -74,6 +79,12 @@ try {
 
     Copy-Item -LiteralPath (Join-Path $Bin.FullName "ffmpeg.exe")  -Destination $Ffmpeg  -Force
     Copy-Item -LiteralPath (Join-Path $Bin.FullName "ffprobe.exe") -Destination $Ffprobe -Force
+    $Root = Split-Path -Parent $Bin.FullName
+    foreach ($pair in @(@("LICENSE", $License), @("README.txt", $Readme))) {
+        $src = Join-Path $Root $pair[0]
+        if (-not (Test-Path -LiteralPath $src)) { throw "Archive layout unexpected: no $($pair[0]) next to bin/" }
+        Copy-Item -LiteralPath $src -Destination $pair[1] -Force
+    }
     # Copy-Item keeps the archive's (old) timestamps; Cargo's change detection
     # is mtime-based, so stamp "now" or tauri-build won't re-copy bin/ next to
     # the exe and a stale FFmpeg keeps being used.
