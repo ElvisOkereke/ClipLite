@@ -11,23 +11,24 @@ const LARGEST_GAPS: usize = 8;
 /// Summarises frame timing from video PTS values (90 kHz units).
 ///
 /// `pts_90k` must be in **stream (arrival) order**: the 33-bit PTS wrap is undone before
-/// sorting (a drop of more than 2^32 between consecutive values adds 2^33 to everything
-/// after it); the values are then sorted to undo B-frame reordering.
+/// sorting by placing each value within +-2^32 of the running maximum (so a frame reordered
+/// back across the wrap is handled); the values are then sorted to undo B-frame reordering.
 ///
 /// Duplicate PTS (gap 0) land in histogram bucket 0 and do not count towards `actual_fps`,
 /// which uses unique frames; `frames` is the number of values given.
 pub fn clip_timing(pts_90k: &[i64], nominal_fps: f64) -> ClipTiming {
+    // Unwrap each sample to the representative closest to the running maximum
+    // (within +-2^32), so a frame reordered back across the wrap is placed correctly.
     let mut pts: Vec<i128> = Vec::with_capacity(pts_90k.len());
-    let mut offset: i128 = 0;
-    let mut prev: Option<i64> = None;
+    let mut max_seen: Option<i128> = None;
     for &raw in pts_90k {
-        if let Some(p) = prev {
-            if (p as i128) - (raw as i128) > (1i128 << 32) {
-                offset += PTS_WRAP;
-            }
-        }
-        prev = Some(raw);
-        pts.push(raw as i128 + offset);
+        let raw = raw as i128;
+        let v = match max_seen {
+            None => raw,
+            Some(m) => raw + (m - raw + PTS_WRAP / 2).div_euclid(PTS_WRAP) * PTS_WRAP,
+        };
+        max_seen = Some(max_seen.map_or(v, |m| m.max(v)));
+        pts.push(v);
     }
     pts.sort_unstable();
 

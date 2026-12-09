@@ -169,11 +169,13 @@ pub fn error_template(msg: &str) -> String {
     static HEX: OnceLock<Regex> = OnceLock::new();
     static NUM: OnceLock<Regex> = OnceLock::new();
 
+    // Leak-redact first: user paths (spaces, end of text) and IPs/emails never reach a template.
+    let msg = crate::leak::redact_leaks(msg).0;
     let s = re(
         &GUID,
         r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
     )
-    .replace_all(msg, "<guid>");
+    .replace_all(&msg, "<guid>");
     let s = re(&STR_DQ, r#""[^"]*"|`[^`]*`"#).replace_all(&s, "<str>");
     // A single quote only opens a string after whitespace or punctuation (not in "can't").
     let s = re(&STR_SQ, r"(^|[\s(\[=:,])'[^']*'").replace_all(&s, "${1}<str>");

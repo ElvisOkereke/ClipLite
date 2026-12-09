@@ -69,13 +69,16 @@ fn name_forbidden(c: char) -> bool {
 }
 
 /// End (byte offset) of the profile-folder name starting at `start`; `start` if there is none.
+///
 /// If a separator follows within [`MAX_NAME_CHARS`] chars the name runs up to it, spaces
-/// included ("John Smith"); otherwise it stops at whitespace.
+/// included ("John Smith"). Otherwise it runs up to the first line break, quote, closing
+/// bracket, `,` `;` tab or `<>|:*?` (capped at [`MAX_NAME_CHARS`]) with trailing spaces
+/// trimmed. Over-redacting trailing words is deliberate: a leaked surname is worse.
 fn name_end(s: &str, start: usize) -> usize {
     for (n, (off, c)) in s[start..].char_indices().enumerate() {
         let i = start + off;
         if sep_at(s, i) > 0 {
-            if off > 0 && !s[start..].starts_with(char::is_whitespace) {
+            if off > 0 {
                 return i;
             }
             break;
@@ -85,30 +88,44 @@ fn name_end(s: &str, start: usize) -> usize {
         }
     }
     let mut end = start;
-    for (off, c) in s[start..].char_indices() {
+    for (n, (off, c)) in s[start..].char_indices().enumerate() {
         let i = start + off;
-        if c.is_whitespace() || name_forbidden(c) || sep_at(s, i) > 0 {
+        if n >= MAX_NAME_CHARS
+            || name_forbidden(c)
+            || matches!(c, '\'' | ')' | ']' | ',' | ';' | '\t')
+            || sep_at(s, i) > 0
+        {
             break;
         }
         end = i + c.len_utf8();
     }
-    end
+    let trimmed = s[start..end].trim_end_matches(' ').len();
+    if s[start..start + trimmed].trim().is_empty() {
+        start
+    } else {
+        start + trimmed
+    }
 }
 
-/// True when the text just before an IPv4-looking match says it is a version number.
+fn version_keyword_re() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(r#"(?i)(?:\b(?:version|ver|driver|build)\b|_version)"?\s*[:=]?\s*"?$"#).unwrap()
+    })
+}
+
+/// True when the text just before an IPv4-looking match marks it as a version number:
+/// a whole keyword (`version`, `ver`, `driver`, `build`, or a `..._version` key) directly
+/// before it with only spaces, `:`, `=` or quotes between, or a `v` glued to the number.
 fn version_context(s: &str, start: usize) -> bool {
     let line_start = s[..start].rfind('\n').map_or(0, |i| i + 1);
-    let from = s[..start]
-        .char_indices()
-        .rev()
-        .nth(23)
-        .map_or(0, |(i, _)| i)
-        .max(line_start);
-    let window = s[from..start].to_ascii_lowercase();
-    window.contains("version")
-        || window
-            .split(|c: char| !c.is_ascii_alphabetic())
-            .any(|t| matches!(t, "ver" | "driver" | "build" | "v"))
+    let before = &s[line_start..start];
+    if let Some(rest) = before.strip_suffix(['v', 'V']) {
+        if !rest.chars().next_back().is_some_and(char::is_alphanumeric) {
+            return true;
+        }
+    }
+    version_keyword_re().is_match(before)
 }
 
 fn email_re() -> &'static Regex {
@@ -166,10 +183,6 @@ fn scan(s: &str) -> Vec<Hit> {
         let after_dotted = b + 1 < bytes.len() && bytes[b] == b'.' && bytes[b + 1].is_ascii_digit();
         let before_dotted = a >= 2 && bytes[a - 1] == b'.' && bytes[a - 2].is_ascii_digit();
         if after_dotted || before_dotted || version_context(s, a) {
-            continue;
-        }
-        // `{1.2.3.4}` is a version-like token, not an address.
-        if s[..a].trim_end_matches(' ').ends_with('{') && s[b..].trim_start_matches(' ').starts_with('}') {
             continue;
         }
         hits.push(Hit {
@@ -252,51 +265,57 @@ pub fn redact_leaks(s: &str) -> (String, usize) {
     (out, hits.len())
 }
 
-/// Top-level manifest keys that are structured data we generate ourselves (versions,
-/// hashes, ids, numbers); never rewritten by [`redact_leaks_json`].
+/// Scalar fields we generate ourselves (versions, ids, timestamps) that must survive
+/// [`redact_leaks_json`] untouched. Only the string value of the exact key is skipped, and
+/// only where we put it, so planting a path anywhere else is still redacted.
+const JSON_SKIP_ANYWHERE: &[&str] = &["driver_version", "os_build"];
 const JSON_SKIP_TOP_LEVEL: &[&str] = &[
-    "system",
     "app_version",
     "git_sha",
-    "fingerprint_inputs",
-    "health",
-    "clip_timing",
     "install_id",
     "report_local_id",
     "created_at",
+    "fingerprint",
+    "fingerprint_hash",
 ];
 
-/// Keys skipped at any depth: dotted versions that look like IPv4 addresses.
-const JSON_SKIP_ANYWHERE: &[&str] = &["driver_version", "os_build"];
-
 /// Redacts leaks inside every string of a JSON document, in place; returns the number of
-/// replacements. Keys are never rewritten. Skips `driver_version` / `os_build` anywhere and
-/// the structured top-level manifest keys listed in `JSON_SKIP_TOP_LEVEL`. Walks `note`,
-/// `trigger.detail` and `settings`.
+/// replacements. Keys are never rewritten. Every string is walked (`system`,
+/// `fingerprint_inputs`, `trigger.detail`, `note`, `settings`, `health` ...) except the
+/// scalar fields above, plus the `t` timestamp of `health` samples; numbers are never touched.
 ///
 /// `manifest.json` must go through this function, never through [`redact_leaks`]: the plain
 /// text redactor cannot tell a 4-part driver version from an IPv4 address in free-form text.
 pub fn redact_leaks_json(value: &mut serde_json::Value) -> usize {
-    fn walk(v: &mut serde_json::Value, top: bool) -> usize {
+    use serde_json::Value;
+    // The root object's keys have depth 0.
+    fn walk(v: &mut Value, depth: usize, in_health: bool) -> usize {
         match v {
-            serde_json::Value::String(s) => {
+            Value::String(s) => {
                 let (out, n) = redact_leaks(s);
                 if n > 0 {
                     *s = out;
                 }
                 n
             }
-            serde_json::Value::Array(a) => a.iter_mut().map(|x| walk(x, false)).sum(),
-            serde_json::Value::Object(m) => m
-                .iter_mut()
-                .filter(|(k, _)| {
-                    !JSON_SKIP_ANYWHERE.contains(&k.as_str())
-                        && !(top && JSON_SKIP_TOP_LEVEL.contains(&k.as_str()))
-                })
-                .map(|(_, x)| walk(x, false))
-                .sum(),
+            Value::Array(a) => a.iter_mut().map(|x| walk(x, depth + 1, in_health)).sum(),
+            Value::Object(m) => {
+                let mut total = 0;
+                for (k, x) in m.iter_mut() {
+                    let is_str = x.is_string();
+                    let skip = is_str
+                        && (JSON_SKIP_ANYWHERE.contains(&k.as_str())
+                            || (depth == 0 && JSON_SKIP_TOP_LEVEL.contains(&k.as_str()))
+                            || (in_health && k == "t"));
+                    if !skip {
+                        let health = in_health || (depth == 0 && k == "health");
+                        total += walk(x, depth + 1, health);
+                    }
+                }
+                total
+            }
             _ => 0,
         }
     }
-    walk(value, true)
+    walk(value, 0, false)
 }

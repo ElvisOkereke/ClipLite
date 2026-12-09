@@ -31,11 +31,39 @@ pub struct AudioDevice {
     pub kind: AudioKind,
 }
 
+struct Entry {
+    /// Lowercased spelling.
+    lower: String,
+    placeholder: String,
+    /// Short ASCII values must not be glued to ASCII alphanumerics ("Al" is not "Allocation").
+    whole_word: bool,
+}
+
+/// Values shorter than this (in chars) get the whole-word check.
+const WHOLE_WORD_BELOW: usize = 5;
+
 pub struct Scrubber {
     /// None when there is nothing known to replace.
     re: Option<Regex>,
-    /// Lowercased variant -> (placeholder, is_path). Non-path values only match whole words.
-    map: HashMap<String, (String, bool)>,
+    /// Longest spelling first.
+    entries: Vec<Entry>,
+    /// Lowercased spelling -> index into `entries`.
+    index: HashMap<String, usize>,
+}
+
+/// If `s[start..]` begins with `lower` (compared case-insensitively), the end offset.
+fn match_at(s: &str, start: usize, lower: &str) -> Option<usize> {
+    let mut want = lower;
+    let mut end = start;
+    for c in s[start..].chars() {
+        if want.is_empty() {
+            break;
+        }
+        let lc: String = c.to_lowercase().collect();
+        want = want.strip_prefix(lc.as_str())?;
+        end += c.len_utf8();
+    }
+    want.is_empty().then_some(end)
 }
 
 fn pct_encode(s: &str, keep: &dyn Fn(u8) -> bool) -> String {
@@ -176,40 +204,65 @@ impl Scrubber {
         entries.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()));
 
         if entries.is_empty() {
-            return Scrubber { re: None, map: HashMap::new() };
+            return Scrubber { re: None, entries: Vec::new(), index: HashMap::new() };
         }
         let pattern = format!(
             "(?i){}",
             entries.iter().map(|(v, _, _)| regex::escape(v)).collect::<Vec<_>>().join("|")
         );
         let re = Regex::new(&pattern).expect("escaped literals form a valid regex");
-        let map = entries.into_iter().map(|(v, p, path)| (v.to_lowercase(), (p, path))).collect();
-        Scrubber { re: Some(re), map }
+        let entries: Vec<Entry> = entries
+            .into_iter()
+            .map(|(v, placeholder, is_path)| Entry {
+                whole_word: !is_path && v.is_ascii() && v.chars().count() < WHOLE_WORD_BELOW,
+                lower: v.to_lowercase(),
+                placeholder,
+            })
+            .collect();
+        let mut index = HashMap::new();
+        for (i, e) in entries.iter().enumerate() {
+            index.entry(e.lower.clone()).or_insert(i);
+        }
+        Scrubber { re: Some(re), entries, index }
+    }
+
+    fn glued(s: &str, start: usize, end: usize) -> bool {
+        s[..start].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric())
+            || s[end..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
     }
 
     pub fn scrub(&self, s: &str) -> String {
-        let replaced = match &self.re {
-            Some(re) => re
-                .replace_all(s, |c: &regex::Captures<'_>| {
-                    let m = c.get(0).unwrap();
-                    match self.map.get(&m.as_str().to_lowercase()) {
-                        Some((placeholder, is_path)) => {
-                            // Names and devices only match as whole words ("Al" is not "Allocation").
-                            let glued = !*is_path
-                                && (s[..m.start()].chars().next_back().is_some_and(char::is_alphanumeric)
-                                    || s[m.end()..].chars().next().is_some_and(char::is_alphanumeric));
-                            if glued {
-                                m.as_str().to_string()
-                            } else {
-                                placeholder.clone()
-                            }
-                        }
-                        None => "<redacted>".to_string(),
-                    }
-                })
-                .into_owned(),
-            None => s.to_string(),
+        let Some(re) = &self.re else {
+            return redact_leaks(s).0;
         };
-        redact_leaks(&replaced).0
+        let mut out = String::with_capacity(s.len());
+        let (mut copied, mut pos) = (0, 0);
+        while let Some(m) = re.find_at(s, pos) {
+            let first_len = s[m.start()..].chars().next().map_or(1, char::len_utf8);
+            let idx = self.index.get(&m.as_str().to_lowercase()).copied();
+            // The longest spelling may be rejected as glued to a word ("Bob-PC" in "Bob-PCs");
+            // then try the shorter known values that start at the same place ("Bob").
+            let accepted = idx.and_then(|idx| {
+                self.entries[idx..].iter().enumerate().find_map(|(k, e)| {
+                    let end = if k == 0 { Some(m.end()) } else { match_at(s, m.start(), &e.lower) }?;
+                    (end > m.start() && !(e.whole_word && Self::glued(s, m.start(), end)))
+                        .then_some((e, end))
+                })
+            });
+            match accepted {
+                Some((e, end)) => {
+                    out.push_str(&s[copied..m.start()]);
+                    out.push_str(&e.placeholder);
+                    copied = end;
+                    pos = end;
+                }
+                None => pos = m.start() + first_len,
+            }
+            if pos > s.len() {
+                break;
+            }
+        }
+        out.push_str(&s[copied..]);
+        redact_leaks(&out).0
     }
 }
