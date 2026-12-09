@@ -36,6 +36,8 @@ use triggers::{DiagEvent, TriggerEngine};
 const NEW_RUN_GAP_S: u64 = 5;
 /// Previous session's log tail attached after an unclean shutdown.
 const PREVIOUS_TAIL_BYTES: usize = 256 * 1024;
+/// The last clip's timing goes into reports triggered at most this long after it was saved.
+const CLIP_TIMING_WINDOW_S: u64 = 10 * 60;
 
 #[derive(Default)]
 pub struct DiagInner {
@@ -48,8 +50,8 @@ pub struct DiagInner {
     /// Unix s of the current engine run's start (or last restart).
     run_start_t: u64,
     last_health_t: u64,
-    /// Timing of the last saved clip.
-    clip_timing: Option<ClipTiming>,
+    /// Timing of the last saved clip, with when it was saved (unix s).
+    clip_timing: Option<(ClipTiming, u64)>,
 }
 
 #[derive(Default)]
@@ -158,8 +160,17 @@ pub fn is_capturing(buffer_on: bool, recording: bool) -> bool {
 /// The timing summary of a saved clip (kept for the next report).
 pub fn on_clip_timing(app: &AppHandle, timing: Option<ClipTiming>) {
     if let Some(t) = timing {
-        app.state::<DiagState>().0.lock().unwrap().clip_timing = Some(t);
+        app.state::<DiagState>().0.lock().unwrap().clip_timing = Some((t, crash::unix_now()));
     }
+}
+
+/// The clip timing a report triggered by `kind` at `now` carries: the last
+/// saved clip's, if it was saved within [`CLIP_TIMING_WINDOW_S`], or always
+/// for a failed save or a manual report.
+pub fn clip_timing_for(kind: TriggerKind, last: &Option<(ClipTiming, u64)>, now: u64) -> Option<ClipTiming> {
+    let (timing, saved_at) = last.as_ref()?;
+    let recent = now.saturating_sub(*saved_at) <= CLIP_TIMING_WINDOW_S;
+    (recent || matches!(kind, TriggerKind::SaveFailed | TriggerKind::Manual)).then(|| timing.clone())
 }
 
 /// An app event (restart, failure, crash); builds a report if it triggers.
@@ -204,7 +215,7 @@ fn spawn_report(app: &AppHandle, trigger: Trigger, error: Option<String>, previo
         let _one_at_a_time = BUILD.lock().unwrap_or_else(|e| e.into_inner());
         let kind = trigger.kind;
         let records = if kind == TriggerKind::Crash { crash::pending_records(&app_dir()) } else { Vec::new() };
-        let ctx = gather(&app, error, &records, previous_tail);
+        let ctx = gather(&app, kind, error, &records, previous_tail);
         match report::build(trigger, &ctx) {
             Ok(path) => {
                 crash::mark_reported(&app_dir(), &records);
@@ -229,7 +240,7 @@ fn spawn_report(app: &AppHandle, trigger: Trigger, error: Option<String>, previo
 pub fn build_preview(app: &AppHandle, note: Option<String>) -> anyhow::Result<PathBuf> {
     let _one_at_a_time = BUILD.lock().unwrap_or_else(|e| e.into_inner());
     queue().prune_previews(queue::MAX_PREVIEWS.saturating_sub(1));
-    let mut ctx = gather(app, None, &[], false);
+    let mut ctx = gather(app, TriggerKind::Manual, None, &[], false);
     ctx.out_dir = queue().preview_dir();
     ctx.note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
     let trigger = Trigger { kind: TriggerKind::Manual, detail: "sent from Settings".into() };
@@ -316,14 +327,15 @@ fn upload_config(settings: &Settings) -> UploadConfig {
 }
 
 /// The report context from current app state.
-fn gather(app: &AppHandle, error: Option<String>, records: &[PathBuf], previous_tail: bool) -> report::ReportCtx {
+fn gather(app: &AppHandle, kind: TriggerKind, error: Option<String>, records: &[PathBuf], previous_tail: bool) -> report::ReportCtx {
     let settings = crate::commands::settings_of(app);
     let detected = app.state::<crate::EncoderCache>().0.lock().unwrap().clone();
     let used = crate::capture_config::resolve_encoder(&detected, &settings.hw_encoder);
     let (health, clip_timing, source) = {
         let state = app.state::<DiagState>();
         let d = state.0.lock().unwrap();
-        (d.health.iter().cloned().collect::<Vec<_>>(), d.clip_timing.clone(), d.capture_source.clone())
+        let timing = clip_timing_for(kind, &d.clip_timing, crash::unix_now());
+        (d.health.iter().cloned().collect::<Vec<_>>(), timing, d.capture_source.clone())
     };
     let source = source.unwrap_or_else(|| {
         let s = crate::capture_config::capture_source(std::env::var("CLIPLITE_CAPTURE_SOURCE").ok().as_deref());
@@ -443,6 +455,31 @@ mod tests {
             })
             .collect();
         assert_eq!(fired.len(), 1);
+    }
+
+    #[test]
+    fn clip_timing_only_for_a_recent_clip_or_a_save_or_manual_report() {
+        let timing = ClipTiming {
+            nominal_fps: 60.0,
+            actual_fps: 59.5,
+            frames: 3570,
+            span_s: 60.0,
+            gap_histogram: vec![],
+            largest_gaps_ms: vec![],
+        };
+        let saved = Some((timing.clone(), 1_000));
+        let ten_min = CLIP_TIMING_WINDOW_S;
+        assert_eq!(ten_min, 600);
+        // Recent: attached for any trigger.
+        assert_eq!(clip_timing_for(TriggerKind::LowFps, &saved, 1_000 + ten_min), Some(timing.clone()));
+        // Older than 10 minutes: not for an unrelated trigger.
+        for kind in [TriggerKind::LowFps, TriggerKind::Crash, TriggerKind::RestartStorm] {
+            assert_eq!(clip_timing_for(kind, &saved, 1_000 + ten_min + 1), None, "{kind:?}");
+        }
+        // A failed save or a manual report: always.
+        assert_eq!(clip_timing_for(TriggerKind::SaveFailed, &saved, 1_000 + 5 * ten_min), Some(timing.clone()));
+        assert_eq!(clip_timing_for(TriggerKind::Manual, &saved, 1_000 + 5 * ten_min), Some(timing));
+        assert_eq!(clip_timing_for(TriggerKind::Manual, &None, 1_000), None);
     }
 
     #[test]

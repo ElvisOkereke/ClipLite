@@ -2,7 +2,9 @@
 //!
 //! - `manifest.json` ([`ReportManifest`], redacted with `redact_leaks_json`)
 //! - `system.json`, `settings.json`, `health.json` (the same data as the manifest)
-//! - `clip_timing.json` when the last saved clip has a timing summary
+//! - `clip_timing.json` when the last saved clip has a timing summary and was
+//!   saved within 10 minutes of the trigger (always for a failed save or a
+//!   manual report)
 //! - `logs/*.log`: app and recorder logs since app start (plus the previous
 //!   session's tail after an unclean shutdown), scrubbed, sharing a 3 MB cap
 //!   and trimmed from the oldest end
