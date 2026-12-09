@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["apps/desktop/src-tauri", "crates/cliplite-core", "crates/cliplite-diag", "crates/cliplite-recorder", "tools/testkit"]
+# Its own workspace (own lockfile, ubuntu CI): see services/diagnostics-api.
+exclude = ["services/diagnostics-api"]
 
 [workspace.package]
 edition = "2021"

@@ -1,0 +1,95 @@
+name: diagnostics-api
+
+on:
+  push:
+    paths:
+      - "services/diagnostics-api/**"
+      - "crates/cliplite-diag/**"
+      - ".github/workflows/diagnostics-api.yml"
+  pull_request:
+    paths:
+      - "services/diagnostics-api/**"
+      - "crates/cliplite-diag/**"
+      - ".github/workflows/diagnostics-api.yml"
+
+concurrency:
+  group: diagnostics-api-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Server tests (ubuntu, Postgres)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      # S3-compatible server for the storage smoke test (throwaway credentials).
+      s3:
+        image: rustfs/rustfs:1.0.6
+        env:
+          RUSTFS_ACCESS_KEY: devaccess
+          RUSTFS_SECRET_KEY: devsecret123
+        ports:
+          - 9000:9000
+    env:
+      CARGO_TERM_COLOR: always
+      # Also enables the #[sqlx::test] DB tests at build time (see build.rs).
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+      S3_TEST_ENDPOINT: http://localhost:9000
+      S3_TEST_ACCESS_KEY: devaccess
+      S3_TEST_SECRET_KEY: devsecret123
+    defaults:
+      run:
+        working-directory: services/diagnostics-api
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: services/diagnostics-api
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy (zero warnings)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Wait for the S3 server
+        run: |
+          for i in $(seq 1 30); do
+            curl -s -o /dev/null http://localhost:9000/ && exit 0
+            sleep 1
+          done
+          echo "S3 server did not start" && exit 1
+
+      - name: Tests (unit, handler, DB, S3 smoke)
+        run: cargo test --locked
+
+      # The dashboard arrives with the next task; build it once it exists.
+      - uses: actions/setup-node@v4
+        if: hashFiles('services/diagnostics-api/dashboard/package.json') != ''
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: services/diagnostics-api/dashboard/package-lock.json
+
+      - name: Dashboard build
+        if: hashFiles('services/diagnostics-api/dashboard/package.json') != ''
+        working-directory: services/diagnostics-api/dashboard
+        run: |
+          npm ci
+          npm test --if-present
+          npm run build
