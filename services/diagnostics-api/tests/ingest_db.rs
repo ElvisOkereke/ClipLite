@@ -729,3 +729,39 @@ async fn complete_is_still_limited_per_ip(db: PgPool) {
     let (st, _, _) = send(&t.router, req("POST", &complete_path(&id), Some(&i.secret), Some(json!({})))).await;
     assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn delete_clears_the_title_of_a_triaged_group_left_empty(db: PgPool) {
+    let t = app(db.clone());
+    let i = Install::new();
+    full_upload(&t, &i, &clean_bundle(&manifest(&i.id))).await;
+    let title: String = sqlx::query_scalar("SELECT title FROM groups").fetch_one(&db).await.unwrap();
+    assert_ne!(title, cliplite_diagnostics_api::grouping::DELETED_TITLE);
+    sqlx::query("UPDATE groups SET status = 'fixed', note = 'triaged'").execute(&db).await.unwrap();
+
+    let (st, _, _) = send(&t.router, req("DELETE", &delete_install_path(&i.id), Some(&i.secret), None)).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let row = sqlx::query("SELECT title, note, report_count FROM groups").fetch_one(&db).await.unwrap();
+    assert_eq!(row.get::<String, _>("title"), cliplite_diagnostics_api::grouping::DELETED_TITLE);
+    assert_eq!(row.get::<Option<String>, _>("note").as_deref(), Some("triaged"), "the owner's triage stays");
+    assert_eq!(row.get::<i64, _>("report_count"), 0);
+
+    // A new report for the same problem brings a title back.
+    let other = Install::new();
+    full_upload(&t, &other, &clean_bundle(&manifest(&other.id))).await;
+    let again: String = sqlx::query_scalar("SELECT title FROM groups").fetch_one(&db).await.unwrap();
+    assert_eq!(again, title);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn delete_keeps_the_title_of_a_group_others_still_report(db: PgPool) {
+    let t = app(db.clone());
+    let (i, other) = (Install::new(), Install::new());
+    full_upload(&t, &i, &clean_bundle(&manifest(&i.id))).await;
+    full_upload(&t, &other, &clean_bundle(&manifest(&other.id))).await;
+    let title: String = sqlx::query_scalar("SELECT title FROM groups").fetch_one(&db).await.unwrap();
+    let (st, _, _) = send(&t.router, req("DELETE", &delete_install_path(&i.id), Some(&i.secret), None)).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let after: String = sqlx::query_scalar("SELECT title FROM groups").fetch_one(&db).await.unwrap();
+    assert_eq!(after, title);
+}

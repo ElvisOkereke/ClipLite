@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::auth::{bearer_secret, constant_time_eq, is_valid_hash, secret_hash, ClientIp};
 use crate::db::{find_install, is_deleted_secret, lock_install, register_or_verify, share_lock_install, verify};
 use crate::error::{AppError, AppResult};
-use crate::grouping::{is_valid_fingerprint, refresh_counts, server_fingerprint, title, upsert_group};
+use crate::grouping::{clear_empty_titles, is_valid_fingerprint, refresh_counts, server_fingerprint, title, upsert_group};
 use crate::{bundle, AppState, MAX_BUNDLE_BYTES, MAX_MANIFEST_BYTES, UPLOAD_URL_EXPIRY};
 
 /// Create body: the manifest plus a little room for the other two fields.
@@ -409,9 +409,11 @@ pub async fn delete_install(
     }
     groups.sort_unstable();
     groups.dedup();
-    for g in groups {
+    for &g in &groups {
         refresh_counts(&mut tx, g).await?;
     }
+    // A title built from this install's error text does not outlive its reports.
+    clear_empty_titles(&mut tx, &groups).await?;
     tx.commit().await?;
 
     // Objects after the commit: anything a racing request writes later has no row and is

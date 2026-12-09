@@ -60,6 +60,11 @@ pub fn title(i: &FingerprintInputs) -> String {
 }
 
 /// Inserts the group if new (or bumps nothing if it exists); returns its id.
+/// The title of a group whose every report and seen-again row was deleted by its
+/// install's owner ("Delete my data"): the old title came from their scrubbed error
+/// text. A later report for the same fingerprint brings a title back.
+pub const DELETED_TITLE: &str = "(reports deleted)";
+
 pub async fn upsert_group(
     conn: &mut PgConnection,
     fp_version: i32,
@@ -68,14 +73,33 @@ pub async fn upsert_group(
 ) -> sqlx::Result<i64> {
     sqlx::query_scalar(
         "INSERT INTO groups (fp_version, fingerprint, title) VALUES ($1, $2, $3)
-         ON CONFLICT (fp_version, fingerprint) DO UPDATE SET fp_version = EXCLUDED.fp_version
+         ON CONFLICT (fp_version, fingerprint) DO UPDATE
+             SET title = CASE WHEN groups.title = $4 THEN EXCLUDED.title ELSE groups.title END
          RETURNING id",
     )
     .bind(fp_version)
     .bind(fingerprint)
     .bind(title)
+    .bind(DELETED_TITLE)
     .fetch_one(conn)
     .await
+}
+
+/// Replaces the title of each of `groups` that has no report (in any state) and no
+/// seen-again row left with [`DELETED_TITLE`] (the reaper later drops it unless the
+/// owner triaged it).
+pub async fn clear_empty_titles(conn: &mut PgConnection, groups: &[i64]) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE groups g SET title = $2
+         WHERE g.id = ANY($1)
+           AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.group_id = g.id)
+           AND NOT EXISTS (SELECT 1 FROM report_seen s WHERE s.fingerprint = g.fingerprint)",
+    )
+    .bind(groups)
+    .bind(DELETED_TITLE)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Recomputes a group's counts and `last_seen` from its rows.
