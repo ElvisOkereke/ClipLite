@@ -9,7 +9,7 @@
 //! - 3 or more failures of the same action within 10 min ([`TriggerKind::RepeatedFailure`])
 //!
 //! fps/stall checks are suppressed for 15 s after an engine start or restart,
-//! while the buffer is off, and when the capture source is `gfxcapture`
+//! while nothing is capturing (neither the buffer nor a recording), and when the capture source is `gfxcapture`
 //! (variable frame rate on a static screen). Each trigger fires once per
 //! episode and re-arms after 5 min without the symptom.
 use std::collections::{HashMap, VecDeque};
@@ -110,17 +110,17 @@ fn prune(q: &mut VecDeque<u64>, now: u64, window: u64) {
 }
 
 impl TriggerEngine {
-    /// One health sample (time = `sample.t`). `buffer_on`: the replay buffer is
-    /// on; `since_engine_start_s`: seconds since the engine (re)started.
+    /// One health sample (time = `sample.t`). `capturing`: the engine is capturing for the
+    /// buffer or a recording; `since_engine_start_s`: seconds since the engine (re)started.
     pub fn on_health(
         &mut self,
         sample: &HealthSample,
         capture_source: &str,
-        buffer_on: bool,
+        capturing: bool,
         since_engine_start_s: f64,
     ) -> Option<Trigger> {
         let t = sample.t;
-        let suppressed = !buffer_on
+        let suppressed = !capturing
             || since_engine_start_s < SUPPRESS_AFTER_START_SECS
             || capture_source.eq_ignore_ascii_case(GFXCAPTURE)
             || sample.target_fps <= 0.0;

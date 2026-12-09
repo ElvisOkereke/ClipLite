@@ -49,6 +49,8 @@ pub struct DiagState(pub Mutex<DiagInner>);
 static APP_START: OnceLock<chrono::DateTime<chrono::Utc>> = OnceLock::new();
 /// The previous session ended without a clean exit.
 static UNCLEAN: AtomicBool = AtomicBool::new(false);
+/// The unclean-shutdown marker, held until a clean exit.
+static LOCK: Mutex<Option<crash::SessionLock>> = Mutex::new(None);
 /// One report build at a time.
 static BUILD: Mutex<()> = Mutex::new(());
 
@@ -57,12 +59,19 @@ static BUILD: Mutex<()> = Mutex::new(());
 pub fn begin_session() {
     let _ = APP_START.set(chrono::Utc::now());
     crash::install_panic_hook();
-    UNCLEAN.store(crash::begin_session(&app_dir()), Ordering::SeqCst);
+    let (start, lock) = crash::begin_session(&app_dir());
+    UNCLEAN.store(start == crash::SessionStart::Unclean, Ordering::SeqCst);
+    if start == crash::SessionStart::OtherInstance {
+        log::info!("diagnostics: another instance holds the session marker");
+    }
+    *LOCK.lock().unwrap_or_else(|e| e.into_inner()) = lock;
 }
 
 /// Clean exit: remove the marker.
 pub fn end_session() {
-    crash::end_session(&app_dir());
+    if let Some(lock) = LOCK.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        lock.release();
+    }
 }
 
 /// After startup (encoder known): report an unclean previous shutdown and
@@ -102,7 +111,11 @@ pub fn on_engine_started(app: &AppHandle) {
 
 /// A health sample from the recorder (1 Hz, recorder reader thread).
 pub fn on_health(app: &AppHandle, sample: HealthSample, capture_source: String, epoch: u32) {
-    let buffer_on = app.state::<RecorderState>().0.lock().unwrap().buffer_on;
+    let capturing = {
+        let state = app.state::<RecorderState>();
+        let rec = state.0.lock().unwrap();
+        is_capturing(rec.buffer_on, rec.recording_path.is_some())
+    };
     let fired = {
         let state = app.state::<DiagState>();
         let mut d = state.0.lock().unwrap();
@@ -113,7 +126,7 @@ pub fn on_health(app: &AppHandle, sample: HealthSample, capture_source: String, 
         d.epoch = Some(epoch);
         d.last_health_t = t;
         let since = t.saturating_sub(d.run_start_t) as f64;
-        let fired = d.engine.on_health(&sample, &capture_source, buffer_on, since);
+        let fired = d.engine.on_health(&sample, &capture_source, capturing, since);
         if d.health.len() >= report::HEALTH_RING {
             d.health.pop_front();
         }
@@ -125,6 +138,11 @@ pub fn on_health(app: &AppHandle, sample: HealthSample, capture_source: String, 
         log::warn!("diagnostics: trigger {:?}: {}", trigger.kind, trigger.detail);
         spawn_report(app, trigger, None, false);
     }
+}
+
+/// fps/stall checks run while the engine captures: for the buffer or a recording.
+pub fn is_capturing(buffer_on: bool, recording: bool) -> bool {
+    buffer_on || recording
 }
 
 /// The timing summary of a saved clip (kept for the next report).
@@ -229,35 +247,117 @@ fn gather(app: &AppHandle, error: Option<String>, records: &[PathBuf], previous_
     }
 }
 
+/// Every audio device name seen this session (a device that disconnected
+/// since is still scrubbed).
+static SEEN_DEVICES: Mutex<Vec<AudioDevice>> = Mutex::new(Vec::new());
+
+/// Add `new` devices to `seen` (case-insensitive by name; empty names skipped).
+pub fn merge_devices(seen: &mut Vec<AudioDevice>, new: impl IntoIterator<Item = AudioDevice>) {
+    for d in new {
+        if !d.name.trim().is_empty() && !seen.iter().any(|s| s.name.eq_ignore_ascii_case(&d.name)) {
+            seen.push(d);
+        }
+    }
+}
+
+/// Map `cliplite_core` devices (`kind` "input"/"output") to scrubber devices.
+pub fn scrub_devices(devices: &[cliplite_core::audio::AudioDevice]) -> Vec<AudioDevice> {
+    devices
+        .iter()
+        .map(|d| AudioDevice {
+            name: d.name.clone(),
+            kind: if d.kind == "output" { AudioKind::Speaker } else { AudioKind::Mic },
+        })
+        .collect()
+}
+
+/// Remember the devices the UI just listed (called from the audio commands).
+pub fn remember_devices(devices: &[cliplite_core::audio::AudioDevice]) {
+    merge_devices(&mut SEEN_DEVICES.lock().unwrap_or_else(|e| e.into_inner()), scrub_devices(devices));
+}
+
+/// The scrubber's known values from raw inputs (pure).
+/// `devices`: every device name to scrub (all states, seen this session, Settings).
+pub fn build_known_secrets(user: &str, home: &str, home_short: &str, machine: &str, devices: Vec<AudioDevice>) -> KnownSecrets {
+    let mut audio = Vec::new();
+    merge_devices(&mut audio, devices);
+    KnownSecrets {
+        user_name: user.to_string(),
+        home_dir: home.to_string(),
+        home_dir_short: if home_short.eq_ignore_ascii_case(home) { String::new() } else { home_short.to_string() },
+        machine_name: machine.to_string(),
+        audio_devices: audio,
+    }
+}
+
 /// The exact values to scrub: Windows user, home (long and 8.3), machine
-/// name, and audio device names (current devices plus those named in Settings).
+/// name, and audio device names: every endpoint in any state (active,
+/// unplugged, disabled), every name seen this session, and those in Settings.
 pub fn known_secrets(settings: &Settings) -> KnownSecrets {
     let env = |k: &str| std::env::var(k).unwrap_or_default();
     let home = env("USERPROFILE");
     let home_short = if home.is_empty() { String::new() } else { sysinfo::short_path(&home) };
-    let mut devices: Vec<AudioDevice> = Vec::new();
-    let mut add = |name: &str, kind: AudioKind| {
-        if !name.trim().is_empty() && !devices.iter().any(|d| d.name.eq_ignore_ascii_case(name)) {
-            devices.push(AudioDevice { name: name.to_string(), kind });
+    let all = scrub_devices(&cliplite_core::audio::list_all_devices());
+    let devices = {
+        let mut seen = SEEN_DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+        merge_devices(&mut seen, all);
+        let mut v = seen.clone();
+        if let Some(n) = &settings.mic_device {
+            merge_devices(&mut v, [AudioDevice { name: n.clone(), kind: AudioKind::Mic }]);
         }
+        if let Some(n) = &settings.sys_audio_device {
+            merge_devices(&mut v, [AudioDevice { name: n.clone(), kind: AudioKind::Speaker }]);
+        }
+        v
     };
-    for d in cliplite_core::audio::list_input_devices() {
-        add(&d.name, AudioKind::Mic);
+    build_known_secrets(&env("USERNAME"), &home, &home_short, &env("COMPUTERNAME"), devices)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recording_only_still_checked() {
+        assert!(is_capturing(false, true), "a recording with the buffer off still captures");
+        assert!(is_capturing(true, false));
+        assert!(!is_capturing(false, false));
+        let mut e = TriggerEngine::default();
+        let capturing = is_capturing(false, true);
+        let fired: Vec<_> = (0..40u64)
+            .filter_map(|i| {
+                let s = HealthSample { t: 1_700_000_000 + i, target_fps: 60.0, actual_fps: 20.0, stalls: 0, ring_secs: 0.0 };
+                e.on_health(&s, "ddagrab", capturing, 100.0)
+            })
+            .collect();
+        assert_eq!(fired.len(), 1);
     }
-    for d in cliplite_core::audio::list_output_devices() {
-        add(&d.name, AudioKind::Speaker);
-    }
-    if let Some(n) = &settings.mic_device {
-        add(n, AudioKind::Mic);
-    }
-    if let Some(n) = &settings.sys_audio_device {
-        add(n, AudioKind::Speaker);
-    }
-    KnownSecrets {
-        user_name: env("USERNAME"),
-        home_dir: home,
-        home_dir_short: if home_short.eq_ignore_ascii_case(&env("USERPROFILE")) { String::new() } else { home_short },
-        machine_name: env("COMPUTERNAME"),
-        audio_devices: devices,
+
+    #[test]
+    fn known_secrets_include_inactive_and_seen_devices() {
+        let core = |name: &str, kind: &str| cliplite_core::audio::AudioDevice {
+            id: String::new(),
+            name: name.into(),
+            kind: kind.into(),
+        };
+        // Earlier this session the UI listed a headset that has since disconnected.
+        let mut seen = Vec::new();
+        merge_devices(&mut seen, scrub_devices(&[core("Headset (Jane's AirPods)", "output")]));
+        // Now: one active mic and one unplugged speaker (all-state enumeration).
+        merge_devices(&mut seen, scrub_devices(&[
+            core("Microphone (Fancy USB Mic)", "input"),
+            core("Speakers (Unplugged Dock)", "output"),
+            core("headset (jane's airpods)", "output"),
+        ]));
+        let k = build_known_secrets("Jane Q Doe", r"C:\Users\Jane Q Doe", r"C:\Users\JANEQD~1", "TEST-PC-01", seen);
+        let names: Vec<&str> = k.audio_devices.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["Headset (Jane's AirPods)", "Microphone (Fancy USB Mic)", "Speakers (Unplugged Dock)"]);
+        assert_eq!(k.audio_devices[1].kind, AudioKind::Mic);
+        assert_eq!(k.audio_devices[2].kind, AudioKind::Speaker);
+        let s = cliplite_diag::Scrubber::new(k);
+        let out = s.scrub("lost Headset (Jane's AirPods) and Speakers (Unplugged Dock)");
+        assert!(!out.contains("AirPods") && !out.contains("Unplugged Dock"), "{out}");
+        // A short path equal to the long one is not a separate value.
+        assert_eq!(build_known_secrets("u", r"C:\H", r"c:\h", "m", vec![]).home_dir_short, "");
     }
 }

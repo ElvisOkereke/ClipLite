@@ -13,25 +13,38 @@ pub struct AudioDevice {
 // ── Public API ────────────────────────────────────────────────────────────────
 
 pub fn list_input_devices() -> Vec<AudioDevice> {
-    #[cfg(windows)] { wasapi_enum(false).unwrap_or_default() }
+    #[cfg(windows)] { wasapi_enum(false, false).unwrap_or_default() }
     #[cfg(not(windows))] { vec![] }
 }
 
 pub fn list_output_devices() -> Vec<AudioDevice> {
-    #[cfg(windows)] { wasapi_enum(true).unwrap_or_default() }
+    #[cfg(windows)] { wasapi_enum(true, false).unwrap_or_default() }
+    #[cfg(not(windows))] { vec![] }
+}
+
+/// Every input and output endpoint that is active, unplugged or disabled
+/// (not just the active ones): diagnostics scrubs all their names, so a
+/// device that disconnected still never leaks.
+pub fn list_all_devices() -> Vec<AudioDevice> {
+    #[cfg(windows)]
+    {
+        let mut v = wasapi_enum(false, true).unwrap_or_default();
+        v.extend(wasapi_enum(true, true).unwrap_or_default());
+        v
+    }
     #[cfg(not(windows))] { vec![] }
 }
 
 // ── Windows WASAPI enumeration ────────────────────────────────────────────────
 
 #[cfg(windows)]
-fn wasapi_enum(render: bool) -> Result<Vec<AudioDevice>> {
+fn wasapi_enum(render: bool, any_state: bool) -> Result<Vec<AudioDevice>> {
     use windows::{
         core::{BSTR, PWSTR},
         Win32::{
             Media::Audio::{
                 IMMDeviceEnumerator, MMDeviceEnumerator,
-                eCapture, eRender, DEVICE_STATE_ACTIVE,
+                eCapture, eRender, DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED, DEVICE_STATE_UNPLUGGED,
             },
             Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
             System::Com::{
@@ -53,7 +66,12 @@ fn wasapi_enum(render: bool) -> Result<Vec<AudioDevice>> {
         CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?
     };
     let collection = unsafe {
-        enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?
+        let mask = if any_state {
+            DEVICE_STATE(DEVICE_STATE_ACTIVE.0 | DEVICE_STATE_UNPLUGGED.0 | DEVICE_STATE_DISABLED.0)
+        } else {
+            DEVICE_STATE_ACTIVE
+        };
+        enumerator.EnumAudioEndpoints(flow, mask)?
     };
     let count = unsafe { collection.GetCount()? };
     let mut out = Vec::with_capacity(count as usize);

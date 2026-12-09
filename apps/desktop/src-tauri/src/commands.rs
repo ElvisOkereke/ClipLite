@@ -630,7 +630,14 @@ pub(crate) fn is_benign_failure(message: &str) -> bool {
         "engine not running",
         "save duration must be at least 1 second",
     ];
-    BENIGN.iter().any(|b| b.eq_ignore_ascii_case(message.trim()))
+    // The recorder died mid-request: the Crash trigger reports it.
+    const BENIGN_PREFIXES: &[&str] = &[
+        "recorder process exited before answering",
+        "recorder process is not running",
+    ];
+    let m = message.trim();
+    BENIGN.iter().any(|b| b.eq_ignore_ascii_case(m))
+        || BENIGN_PREFIXES.iter().any(|p| m.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p)))
 }
 
 /// Tell diagnostics an action failed: a save failure is its own trigger,
@@ -871,12 +878,16 @@ async fn save_replay_inner(app: &AppHandle, secs: u32, cid: &str) -> Result<Stri
 
 #[tauri::command]
 pub fn list_audio_devices() -> Vec<audio::AudioDevice> {
-    audio::list_input_devices()
+    let devices = audio::list_input_devices();
+    diagnostics::remember_devices(&devices);
+    devices
 }
 
 #[tauri::command]
 pub fn list_system_audio_devices() -> Vec<audio::AudioDevice> {
-    audio::list_output_devices()
+    let devices = audio::list_output_devices();
+    diagnostics::remember_devices(&devices);
+    devices
 }
 
 // ── Monitors ──────────────────────────────────────────────────────────────────
@@ -1427,6 +1438,9 @@ mod export_tests {
         assert!(is_benign_failure(BUFFER_INACTIVE));
         assert!(is_benign_failure("not recording"));
         assert!(is_benign_failure(RECORDER_DIED), "reported as a crash instead");
+        assert!(is_benign_failure("recorder process exited before answering save_replay"));
+        assert!(is_benign_failure("recorder process is not running"));
+        assert!(!is_benign_failure("rec"), "short messages are not a prefix match");
         assert!(!is_benign_failure("remux failed (exit code 1): Invalid data"));
         assert!(!is_benign_failure("Failed to spawn recorder: not found"));
     }

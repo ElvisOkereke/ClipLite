@@ -28,6 +28,8 @@ pub const MAX_BUNDLE_BYTES: u64 = 5 * 1024 * 1024;
 pub const MAX_LOG_BYTES: usize = 3 * 1024 * 1024;
 /// Health samples kept (1 Hz, 5 min).
 pub const HEALTH_RING: usize = 300;
+/// Settings keys never put in a report.
+pub const SETTINGS_DROPPED: &[&str] = &["mic_device_id", "sys_audio_device_id"];
 /// Health samples averaged for the fingerprint's fps bucket.
 const FPS_BUCKET_SAMPLES: usize = 30;
 
@@ -88,6 +90,12 @@ pub fn build(trigger: Trigger, ctx: &ReportCtx) -> anyhow::Result<PathBuf> {
         .collect();
     let error = ctx.error_message.as_deref().map(|m| scrubber.scrub(m));
     let mut settings = ctx.settings.clone();
+    if let Some(m) = settings.as_object_mut() {
+        // Endpoint ids are stable per-device identifiers: not needed, not sent.
+        for k in SETTINGS_DROPPED {
+            m.remove(*k);
+        }
+    }
     scrub_json_strings(&mut settings, &scrubber);
 
     let fingerprint_inputs = FingerprintInputs {
@@ -177,9 +185,13 @@ fn scrub_json_strings(v: &mut serde_json::Value, scrubber: &Scrubber) {
     }
 }
 
-/// A zip entry name without separators or parent references.
+/// A zip entry name that is a plain, Windows-valid file name (no separators,
+/// parent references or reserved characters such as the placeholders' `<>`).
 fn safe_name(name: &str) -> String {
-    name.chars().map(|c| if matches!(c, '/' | '\\' | ':') { '_' } else { c }).collect::<String>().replace("..", "_")
+    name.chars()
+        .map(|c| if matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control() { '_' } else { c })
+        .collect::<String>()
+        .replace("..", "_")
 }
 
 fn zip_entries(entries: &[(String, Vec<u8>)]) -> anyhow::Result<Vec<u8>> {
@@ -232,12 +244,14 @@ pub fn trim_oldest(s: &str, max: usize) -> String {
     }
     let marker = trim_marker(s.len());
     let keep = if marker.len() < max { max - marker.len() } else { max };
-    // First line start at or after s.len() - keep ('\n' is ASCII, so a char boundary).
+    // First line start at or after s.len() - keep. Searched in bytes: `from`
+    // may fall inside a multi-byte char; a byte after '\n' is always a char boundary.
+    let bytes = s.as_bytes();
     let from = s.len() - keep;
-    let start = if from == 0 || s.as_bytes()[from - 1] == b'\n' {
+    let start = if from == 0 || bytes[from - 1] == b'\n' {
         from
     } else {
-        match s[from..].find('\n') {
+        match bytes[from..].iter().position(|&b| b == b'\n') {
             Some(i) => from + i + 1,
             None => s.len(),
         }
@@ -308,8 +322,18 @@ fn collect_lines(
     let mut keeping = false;
     for path in log_files(dir, stem, from_date) {
         let Ok(f) = std::fs::File::open(&path) else { continue };
-        for line in std::io::BufReader::new(f).lines() {
-            let Ok(line) = line else { break };
+        let mut reader = std::io::BufReader::new(f);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                // A read error ends this file; what was read so far is kept.
+                Err(_) => break,
+            }
+            // Invalid UTF-8 (a torn write) becomes U+FFFD instead of ending the file.
+            let line = String::from_utf8_lossy(&buf).trim_end_matches(['\n', '\r']).to_string();
             if let Some(t) = line_time(&line) {
                 keeping = keep(t);
             }

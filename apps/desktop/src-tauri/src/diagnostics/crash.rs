@@ -3,9 +3,11 @@
 //! - A panic hook writes `app_dir()/crash/app-<unix>.json`
 //!   (`{ when, message, location, thread, backtrace }`), then runs the
 //!   previous hook (the JSON log line).
-//! - `app_dir()/running.lock` is created at start and removed on a clean
-//!   exit; finding it at the next start means the previous session ended
-//!   uncleanly (killed, crashed, power loss).
+//! - `app_dir()/running.lock` is created at start, held open without sharing
+//!   for the session, and removed on a clean exit. At the next start, a
+//!   marker that exists but can be opened exclusively was left by a process
+//!   that died (killed, crashed, power loss); one that cannot be opened is
+//!   held by a running instance.
 //! - Crash records (`recorder-*.json` from the recorder, `app-*.json` from
 //!   the hook) are attached to one Crash report and then moved to
 //!   `crash/reported/`, so each is sent once.
@@ -19,66 +21,75 @@ pub fn crash_dir(app_dir: &Path) -> PathBuf {
     app_dir.join("crash")
 }
 
-/// Start a session: create the marker. True if it was already there (the
-/// previous session did not exit cleanly).
-pub fn begin_session(app_dir: &Path) -> bool {
-    let path = app_dir.join(MARKER);
-    let exists = path.exists();
-    let unclean = exists && is_unclean(std::fs::read_to_string(&path).ok().as_deref(), pid_alive);
-    if exists && !unclean {
-        // Another instance is running and owns the marker.
-        return false;
+/// How a session started, from the marker file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionStart {
+    /// No marker: the previous session exited cleanly (or there was none).
+    Clean,
+    /// A marker nobody holds: its owner died without a clean exit.
+    Unclean,
+    /// The marker is held by a running instance; this one does not own it.
+    OtherInstance,
+}
+
+/// `existed`: the marker was there before we opened it; `locked`: we opened
+/// it exclusively (nobody else holds it).
+pub fn decide(existed: bool, locked: bool) -> SessionStart {
+    match (locked, existed) {
+        (false, _) => SessionStart::OtherInstance,
+        (true, true) => SessionStart::Unclean,
+        (true, false) => SessionStart::Clean,
     }
+}
+
+/// The marker, held open without sharing for the whole session: the OS
+/// releases it when the process dies, however it dies.
+pub struct SessionLock {
+    file: Option<std::fs::File>,
+    path: PathBuf,
+}
+
+impl SessionLock {
+    /// Clean exit: close and delete the marker.
+    pub fn release(mut self) {
+        drop(self.file.take());
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Open `path` so that no other handle can open it while we hold it.
+fn open_exclusive(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.share_mode(0);
+    }
+    o.open(path)
+}
+
+/// Start a session: take the marker. Returns how the previous session ended
+/// and, unless another instance holds it, the lock to keep until a clean exit.
+pub fn begin_session(app_dir: &Path) -> (SessionStart, Option<SessionLock>) {
+    use std::io::{Seek, Write};
+    let path = app_dir.join(MARKER);
     let _ = std::fs::create_dir_all(app_dir);
-    let body = serde_json::json!({ "pid": std::process::id(), "started": unix_now() });
-    if let Err(e) = std::fs::write(&path, body.to_string()) {
-        log::warn!("diagnostics: cannot write {}: {e}", path.display());
-    }
-    unclean
-}
-
-/// A marker left behind means an unclean exit, unless the process that wrote
-/// it is still running (a second instance started).
-pub fn is_unclean(marker: Option<&str>, alive: impl Fn(u32) -> bool) -> bool {
-    let pid = marker
-        .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
-        .and_then(|v| v.get("pid")?.as_u64())
-        .and_then(|p| u32::try_from(p).ok());
-    match pid {
-        Some(pid) if pid != std::process::id() => !alive(pid),
-        _ => true,
-    }
-}
-
-#[cfg(windows)]
-fn pid_alive(pid: u32) -> bool {
-    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-    use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-    unsafe {
-        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
-        let mut code = 0u32;
-        let alive = GetExitCodeProcess(h, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
-        let _ = CloseHandle(h);
-        alive
-    }
-}
-
-#[cfg(not(windows))]
-fn pid_alive(_pid: u32) -> bool {
-    false
-}
-
-/// Clean exit: remove the marker if this process wrote it.
-pub fn end_session(app_dir: &Path) {
-    let path = app_dir.join(MARKER);
-    let ours = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|m| serde_json::from_str::<serde_json::Value>(&m).ok())
-        .and_then(|v| v.get("pid")?.as_u64())
-        .is_some_and(|p| p == u64::from(std::process::id()));
-    if ours {
-        let _ = std::fs::remove_file(path);
-    }
+    let existed = path.exists();
+    let mut file = match open_exclusive(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            // Sharing violation: a running instance holds it. Other errors:
+            // unknown, never reported as a crash.
+            if e.raw_os_error() != Some(32) {
+                log::warn!("diagnostics: cannot open {}: {e}", path.display());
+            }
+            return (decide(existed, false), None);
+        }
+    };
+    let body = serde_json::json!({ "pid": std::process::id(), "started": unix_now() }).to_string();
+    let _ = file.set_len(0).and_then(|_| file.rewind()).and_then(|_| file.write_all(body.as_bytes()));
+    (decide(existed, true), Some(SessionLock { file: Some(file), path }))
 }
 
 pub fn unix_now() -> u64 {
@@ -192,23 +203,29 @@ mod tests {
     }
 
     #[test]
-    fn unclean_marker_detected_next_start() {
-        let dir = tmp("marker");
-        assert!(!begin_session(&dir), "first start is clean");
-        // No end_session: the next start finds the marker.
-        assert!(begin_session(&dir));
-        end_session(&dir);
-        assert!(!begin_session(&dir), "after a clean exit");
-        let _ = std::fs::remove_dir_all(&dir);
+    fn session_start_decision() {
+        assert_eq!(decide(false, true), SessionStart::Clean);
+        assert_eq!(decide(true, true), SessionStart::Unclean, "left behind and nobody holds it");
+        assert_eq!(decide(true, false), SessionStart::OtherInstance);
+        assert_eq!(decide(false, false), SessionStart::OtherInstance);
     }
 
     #[test]
-    fn marker_of_a_running_instance_is_not_unclean() {
-        let m = r#"{"pid":4242,"started":1}"#;
-        assert!(is_unclean(Some(m), |_| false), "writer is gone");
-        assert!(!is_unclean(Some(m), |p| p == 4242), "writer still running");
-        assert!(is_unclean(Some("garbage"), |_| true));
-        assert!(is_unclean(None, |_| true));
+    fn unclean_marker_detected_next_start() {
+        let dir = tmp("marker");
+        let (start, lock) = begin_session(&dir);
+        assert_eq!(start, SessionStart::Clean, "first start");
+        // A second instance while the first runs: not a crash, owns nothing.
+        let (second, none) = begin_session(&dir);
+        assert_eq!(second, SessionStart::OtherInstance);
+        assert!(none.is_none());
+        // The process dies: the OS closes the handle, the file stays.
+        drop(lock);
+        let (start, lock) = begin_session(&dir);
+        assert_eq!(start, SessionStart::Unclean);
+        lock.unwrap().release();
+        assert_eq!(begin_session(&dir).0, SessionStart::Clean, "after a clean exit");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

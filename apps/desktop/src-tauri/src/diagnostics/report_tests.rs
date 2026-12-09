@@ -97,22 +97,41 @@ fn report_scrubs_everything() {
     ]
     .join("\n");
     let recorder_log = r#"{"timestamp":"2026-12-09T10:00:07Z","message":"ffmpeg -i \\\\?\\C:\\Users\\Jane Q Doe\\clip.ts on TEST-PC-01"}"#;
+    let previous = "{\"timestamp\":\"2026-12-09T09:00:00Z\",\"message\":\"last words of TEST-PC-01 in C:\\\\Users\\\\Jane Q Doe\"}\n";
+    // Non-ASCII and over the log cap: trimmed from the oldest end, secrets in what is kept still scrubbed.
+    let mut wide = String::new();
+    for i in 0..4000 {
+        wide.push_str(&format!("{{\"message\":\"録画 {i} 🎮 ジェーン C:\\\\Users\\\\Jane Q Doe\\\\動画 on TEST-PC-01 ✓\"}}\n"));
+    }
+    assert!(wide.len() > 200_000);
     let mut c = ctx(dir.clone(), vec![
         ("app.log".into(), app_log),
         ("recorder.log".into(), recorder_log.into()),
+        ("previous_session.log".into(), previous.into()),
+        ("wide.log".into(), wide),
     ]);
+    c.limits = Limits { bundle: MAX_BUNDLE_BYTES, logs: 200_000 };
+    c.clip_timing = Some(cliplite_diag::ClipTiming {
+        nominal_fps: 60.0, actual_fps: 59.5, frames: 3570, span_s: 60.0,
+        gap_histogram: vec![(1, 3560), (2, 9)], largest_gaps_ms: vec![33.4],
+    });
     c.settings = serde_json::json!({
         "output_dir": r"C:\Users\Jane Q Doe\Videos\ClipLite",
         "replay_output_dir": "C:/Users/JANEQD~1/Clips",
         "mic_device": "Microphone (Fancy USB Mic)",
         "sys_audio_device": "Speakers (Studio Monitor 7)",
         "default_fps": 60,
+        "mic_device_id": "{0.0.1.00000000}.{11111111-2222-3333-4444-555555555555}",
+        "sys_audio_device_id": "{0.0.0.00000000}.{66666666-7777-8888-9999-000000000000}",
     });
     c.note = Some("my PC TEST-PC-01 stutters, mail jane@example.com".into());
-    c.crash_records = vec![(
-        "recorder-1700000000.json".into(),
-        r#"{"message":"boom","backtrace":"at C:\\Users\\Jane Q Doe\\.cargo\\registry\\x.rs"}"#.into(),
-    )];
+    c.crash_records = vec![
+        (
+            "recorder-1700000000.json".into(),
+            r#"{"message":"boom","backtrace":"at C:\\Users\\Jane Q Doe\\.cargo\\registry\\x.rs"}"#.into(),
+        ),
+        ("app-TEST-PC-01-Jane Q Doe.json".into(), r#"{"message":"named after the machine"}"#.into()),
+    ];
     c.error_message = Some(r"save failed: C:\Users\Jane Q Doe\Videos\replay_1.mp4 (os error 112)".into());
     let trigger = Trigger { kind: TriggerKind::SaveFailed, detail: c.error_message.clone().unwrap() };
 
@@ -121,10 +140,24 @@ fn report_scrubs_everything() {
     let entries = unzip(&path);
     let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
     for want in ["manifest.json", "system.json", "settings.json", "health.json", "logs/app.log", "logs/recorder.log",
-                 "crash/recorder-1700000000.json"] {
+                 "logs/previous_session.log", "logs/wide.log", "clip_timing.json", "crash/recorder-1700000000.json"] {
         assert!(names.contains(&want), "missing {want} in {names:?}");
     }
-    assert!(!names.contains(&"clip_timing.json"), "no clip timing given");
+    assert_eq!(names.iter().filter(|n| n.starts_with("crash/")).count(), 2);
+    for name in &names {
+        let lower = name.to_lowercase();
+        for s in SECRETS {
+            assert!(!lower.contains(s), "{s:?} leaked in entry name {name}");
+        }
+        assert!(!name.contains(['<', '>']), "entry names stay filesystem-safe: {name}");
+    }
+    let wide = &entries.iter().find(|(n, _)| n == "logs/wide.log").unwrap().1;
+    assert!(wide.contains("録画 3999 🎮"), "newest non-ASCII line kept");
+    assert!(!wide.contains("録画 0 🎮"), "oldest trimmed");
+    let logs_total: usize = entries.iter().filter(|(n, _)| n.starts_with("logs/")).map(|(_, b)| b.len()).sum();
+    assert!(logs_total <= 200_000, "{logs_total}");
+    let settings_json = &entries.iter().find(|(n, _)| n == "settings.json").unwrap().1;
+    assert!(!settings_json.contains("device_id") && !settings_json.contains("55555555"), "endpoint ids dropped");
     for (name, body) in &entries {
         let lower = body.to_lowercase();
         for s in SECRETS {
@@ -141,6 +174,8 @@ fn report_scrubs_everything() {
     assert!(manifest.settings["output_dir"].as_str().unwrap().contains("<home>"));
     assert_eq!(manifest.settings["mic_device"], "<mic-1>");
     assert_eq!(manifest.health.len(), 300);
+    assert!(manifest.settings.get("mic_device_id").is_none());
+    assert_eq!(manifest.clip_timing.as_ref().map(|t| t.frames), Some(3570));
     // Fingerprint inputs filled in.
     let fi = &manifest.fingerprint_inputs;
     assert_eq!(fi.trigger, TriggerKind::SaveFailed);
@@ -248,5 +283,36 @@ fn logs_since_and_before_split_on_app_start() {
     // Only the newest bytes are kept.
     let tail = logs_before(&dir, "app", start, 100);
     assert!(tail.len() <= 100 && tail.ends_with("continuation of previous\n"), "{tail:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn trim_oldest_multibyte_over_cap() {
+    // The cut point lands inside multi-byte chars for most caps.
+    let s: String = (0..200).map(|i| format!("行{i}🎮ジェーン✓\n")).collect();
+    for max in 1..s.len() {
+        let t = trim_oldest(&s, max);
+        assert!(t.len() <= max, "max {max}: {}", t.len());
+        // What is kept (after the marker line, if any) is a whole-line suffix.
+        let body = if t.starts_with("[...") { &t[t.find('\n').unwrap() + 1..] } else { t.as_str() };
+        assert!(s.ends_with(body), "max {max}");
+        assert!(body.is_empty() || body.starts_with('行'), "max {max}: partial line");
+    }
+    let t = trim_oldest(&s, 100);
+    assert!(t.ends_with("行199🎮ジェーン✓\n"), "{t:?}");
+}
+
+#[test]
+fn logs_survive_invalid_utf8() {
+    let dir = tmp_dir("utf8");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut bytes = b"{\"timestamp\":\"2026-12-09T10:00:01Z\",\"message\":\"before\"}\n".to_vec();
+    bytes.extend_from_slice(b"{\"timestamp\":\"2026-12-09T10:00:02Z\",\"message\":\"torn \xff\xfe\"}\n");
+    bytes.extend_from_slice(b"{\"timestamp\":\"2026-12-09T10:00:03Z\",\"message\":\"after\"}\n");
+    std::fs::write(dir.join("app.2026-12-09.jsonl"), bytes).unwrap();
+    let start = chrono::DateTime::parse_from_rfc3339("2026-12-09T10:00:00Z").unwrap().with_timezone(&chrono::Utc);
+    let out = logs_since(&dir, "app", start, 1 << 20);
+    assert!(out.contains("before") && out.contains("torn") && out.contains("after"), "{out:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
