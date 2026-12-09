@@ -68,13 +68,21 @@ fn name_forbidden(c: char) -> bool {
     matches!(c, '\r' | '\n' | '"' | '<' | '>' | ':' | '*' | '?' | '|')
 }
 
+/// True when `rest` (the text after an apostrophe) is a possessive `s` ("Smith's clip").
+fn possessive_s(rest: &str) -> bool {
+    let mut it = rest.chars();
+    matches!(it.next(), Some('s' | 'S')) && !it.next().is_some_and(char::is_alphabetic)
+}
+
 /// End (byte offset) of the profile-folder name starting at `start`; `start` if there is none.
 ///
 /// If a separator follows within [`MAX_NAME_CHARS`] chars the name runs up to it, spaces
 /// included ("John Smith"). Otherwise it runs up to the first line break, quote, closing
 /// bracket, `,` `;` tab or `<>|:*?` (capped at [`MAX_NAME_CHARS`]) with trailing spaces
-/// trimmed. Over-redacting trailing words is deliberate: a leaked surname is worse.
-fn name_end(s: &str, start: usize) -> usize {
+/// trimmed. An apostrophe ends the name only as a possessive (`'s` + non-letter) or, when
+/// the path was opened by a single quote (`quoted`), as the closing quote; otherwise it is
+/// part of the name ("O'Brien"). Over-redacting trailing words is deliberate: a leaked surname is worse.
+fn name_end(s: &str, start: usize, quoted: bool) -> usize {
     for (n, (off, c)) in s[start..].char_indices().enumerate() {
         let i = start + off;
         if sep_at(s, i) > 0 {
@@ -92,7 +100,8 @@ fn name_end(s: &str, start: usize) -> usize {
         let i = start + off;
         if n >= MAX_NAME_CHARS
             || name_forbidden(c)
-            || matches!(c, '\'' | ')' | ']' | ',' | ';' | '\t')
+            || matches!(c, ')' | ']' | ',' | ';' | '\t')
+            || (c == '\'' && (quoted || possessive_s(&s[i + 1..])))
             || sep_at(s, i) > 0
         {
             break;
@@ -110,7 +119,7 @@ fn name_end(s: &str, start: usize) -> usize {
 fn version_keyword_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        Regex::new(r#"(?i)(?:\b(?:version|ver|driver|build)\b|_version)"?\s*[:=]?\s*"?$"#).unwrap()
+        Regex::new(r#"(?i)(?:\b(?:version|ver|driver|build)\b|_version)(?:\\?")?\s*[:=]?\s*(?:\\?")?$"#).unwrap()
     })
 }
 
@@ -158,7 +167,7 @@ fn scan(s: &str) -> Vec<Hit> {
     let mut hits: Vec<Hit> = Vec::new();
 
     for pre in user_prefix_re().find_iter(s) {
-        let end = name_end(s, pre.end());
+        let end = name_end(s, pre.end(), s[..pre.start()].ends_with('\''));
         let name = s[pre.end()..end].trim().to_ascii_lowercase();
         if name.is_empty() || SHARED_PROFILES.contains(&name.as_str()) {
             continue;
@@ -282,14 +291,15 @@ const JSON_SKIP_TOP_LEVEL: &[&str] = &[
 /// Redacts leaks inside every string of a JSON document, in place; returns the number of
 /// replacements. Keys are never rewritten. Every string is walked (`system`,
 /// `fingerprint_inputs`, `trigger.detail`, `note`, `settings`, `health` ...) except the
-/// scalar fields above, plus the `t` timestamp of `health` samples; numbers are never touched.
+/// scalar fields above; numbers (such as `health[*].t`) are never touched, but a *string* in
+/// any of those places is walked.
 ///
 /// `manifest.json` must go through this function, never through [`redact_leaks`]: the plain
 /// text redactor cannot tell a 4-part driver version from an IPv4 address in free-form text.
 pub fn redact_leaks_json(value: &mut serde_json::Value) -> usize {
     use serde_json::Value;
     // The root object's keys have depth 0.
-    fn walk(v: &mut Value, depth: usize, in_health: bool) -> usize {
+    fn walk(v: &mut Value, depth: usize) -> usize {
         match v {
             Value::String(s) => {
                 let (out, n) = redact_leaks(s);
@@ -298,18 +308,16 @@ pub fn redact_leaks_json(value: &mut serde_json::Value) -> usize {
                 }
                 n
             }
-            Value::Array(a) => a.iter_mut().map(|x| walk(x, depth + 1, in_health)).sum(),
+            Value::Array(a) => a.iter_mut().map(|x| walk(x, depth + 1)).sum(),
             Value::Object(m) => {
                 let mut total = 0;
                 for (k, x) in m.iter_mut() {
                     let is_str = x.is_string();
                     let skip = is_str
                         && (JSON_SKIP_ANYWHERE.contains(&k.as_str())
-                            || (depth == 0 && JSON_SKIP_TOP_LEVEL.contains(&k.as_str()))
-                            || (in_health && k == "t"));
+                            || (depth == 0 && JSON_SKIP_TOP_LEVEL.contains(&k.as_str())));
                     if !skip {
-                        let health = in_health || (depth == 0 && k == "health");
-                        total += walk(x, depth + 1, health);
+                        total += walk(x, depth + 1);
                     }
                 }
                 total
@@ -317,5 +325,5 @@ pub fn redact_leaks_json(value: &mut serde_json::Value) -> usize {
             _ => 0,
         }
     }
-    walk(value, 0, false)
+    walk(value, 0)
 }

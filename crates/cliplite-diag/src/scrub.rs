@@ -51,6 +51,12 @@ pub struct Scrubber {
     index: HashMap<String, usize>,
 }
 
+/// Case folding shared by the index and the matcher: lowercase, with Greek final sigma
+/// unified (the regex's `(?i)` treats the sigma forms as one letter, `to_lowercase` does not).
+fn fold(s: &str) -> String {
+    s.to_lowercase().replace('\u{3c2}', "\u{3c3}")
+}
+
 /// If `s[start..]` begins with `lower` (compared case-insensitively), the end offset.
 fn match_at(s: &str, start: usize, lower: &str) -> Option<usize> {
     let mut want = lower;
@@ -59,7 +65,7 @@ fn match_at(s: &str, start: usize, lower: &str) -> Option<usize> {
         if want.is_empty() {
             break;
         }
-        let lc: String = c.to_lowercase().collect();
+        let lc = fold(c.encode_utf8(&mut [0u8; 4]));
         want = want.strip_prefix(lc.as_str())?;
         end += c.len_utf8();
     }
@@ -194,7 +200,7 @@ impl Scrubber {
                 if v.trim().is_empty() {
                     continue;
                 }
-                if seen.insert(v.to_lowercase()) {
+                if seen.insert(fold(&v)) {
                     entries.push((v, placeholder.clone(), is_path));
                 }
             }
@@ -215,7 +221,7 @@ impl Scrubber {
             .into_iter()
             .map(|(v, placeholder, is_path)| Entry {
                 whole_word: !is_path && v.is_ascii() && v.chars().count() < WHOLE_WORD_BELOW,
-                lower: v.to_lowercase(),
+                lower: fold(&v),
                 placeholder,
             })
             .collect();
@@ -239,20 +245,26 @@ impl Scrubber {
         let (mut copied, mut pos) = (0, 0);
         while let Some(m) = re.find_at(s, pos) {
             let first_len = s[m.start()..].chars().next().map_or(1, char::len_utf8);
-            let idx = self.index.get(&m.as_str().to_lowercase()).copied();
+            let idx = self.index.get(&fold(m.as_str())).copied().or_else(|| {
+                // The regex folds case more loosely than `fold` (e.g. long s): find the
+                // entry for this exact span the slow way.
+                self.entries.iter().position(|e| match_at(s, m.start(), &e.lower) == Some(m.end()))
+            });
             // The longest spelling may be rejected as glued to a word ("Bob-PC" in "Bob-PCs");
             // then try the shorter known values that start at the same place ("Bob").
-            let accepted = idx.and_then(|idx| {
-                self.entries[idx..].iter().enumerate().find_map(|(k, e)| {
+            let accepted: Option<(&str, usize)> = match idx {
+                // Fail closed: the regex matched a known value we cannot identify.
+                None => Some(("<redacted>", m.end())),
+                Some(idx) => self.entries[idx..].iter().enumerate().find_map(|(k, e)| {
                     let end = if k == 0 { Some(m.end()) } else { match_at(s, m.start(), &e.lower) }?;
                     (end > m.start() && !(e.whole_word && Self::glued(s, m.start(), end)))
-                        .then_some((e, end))
-                })
-            });
+                        .then_some((e.placeholder.as_str(), end))
+                }),
+            };
             match accepted {
-                Some((e, end)) => {
+                Some((placeholder, end)) => {
                     out.push_str(&s[copied..m.start()]);
-                    out.push_str(&e.placeholder);
+                    out.push_str(placeholder);
                     copied = end;
                     pos = end;
                 }
