@@ -55,11 +55,12 @@ fn wasapi_enum(render: bool, any_state: bool) -> Result<Vec<AudioDevice>> {
         },
     };
 
-    unsafe {
-        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-        if hr.is_err() && hr.0 != -2147417850i32 { hr.ok()?; }
-    }
-    let _com = ComUninitGuard;
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    if hr.is_err() && hr.0 != RPC_E_CHANGED_MODE { hr.ok()?; }
+    // Balanced: only an init that succeeded (S_OK / S_FALSE) is undone. After
+    // RPC_E_CHANGED_MODE the thread keeps its other apartment (for example the UI
+    // thread's STA), which this call must not tear down.
+    let _com = should_uninit(hr.0).then_some(ComUninitGuard);
 
     let flow = if render { eRender } else { eCapture };
     let enumerator: IMMDeviceEnumerator = unsafe {
@@ -106,6 +107,17 @@ fn wasapi_enum(render: bool, any_state: bool) -> Result<Vec<AudioDevice>> {
     }
 
     Ok(out)
+}
+
+/// `CoInitializeEx`'s `RPC_E_CHANGED_MODE`: the thread is already in another apartment.
+#[cfg_attr(not(windows), allow(dead_code))]
+const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
+
+/// Must a `CoInitializeEx` that returned `hr` be balanced by `CoUninitialize`?
+/// Only S_OK (0) and S_FALSE (1); never after a failure such as `RPC_E_CHANGED_MODE`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn should_uninit(hr: i32) -> bool {
+    hr == 0 || hr == 1
 }
 
 #[cfg(windows)]
@@ -474,4 +486,17 @@ pub struct SysAudioCapture;
 impl SysAudioCapture {
     pub fn start(_: Option<String>, _: Option<String>) -> Result<Self> { Ok(SysAudioCapture) }
     pub fn stop(&mut self) {}
+}
+
+#[cfg(test)]
+mod com_tests {
+    use super::*;
+
+    #[test]
+    fn uninit_only_after_a_successful_init() {
+        assert!(should_uninit(0), "S_OK");
+        assert!(should_uninit(1), "S_FALSE: already initialized in this mode, still counted");
+        assert!(!should_uninit(RPC_E_CHANGED_MODE), "the thread kept its other mode: nothing to undo");
+        assert!(!should_uninit(0x8007_000Eu32 as i32), "E_OUTOFMEMORY");
+    }
 }
