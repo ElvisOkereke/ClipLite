@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import { Loading, Panel, Sparkline, StatusChip, useLoad } from "../components/common";
-import { dateTime, formatBytes, relativeTime, shortId } from "../lib/format";
+import { dateTime, formatBytes, httpsLink, relativeTime, shortId } from "../lib/format";
 import { Link } from "../router";
 import { STATUSES, type BreakdownKey, type Breakdowns, type Group, type Status } from "../types";
 
@@ -188,8 +188,8 @@ function Triage({ group, onSaved }: { group: Group; onSaved: (g: Group) => void 
             onChange={(e) => setIssueUrl(e.target.value)}
           />
         </label>
-        {group.issue_url && (
-          <a className="small" href={group.issue_url} target="_blank" rel="noreferrer noopener">
+        {httpsLink(group.issue_url) && (
+          <a className="small" href={httpsLink(group.issue_url)!} target="_blank" rel="noreferrer noopener">
             Open linked issue ↗
           </a>
         )}

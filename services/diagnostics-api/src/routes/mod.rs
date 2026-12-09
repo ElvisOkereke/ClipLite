@@ -34,6 +34,9 @@ pub const DASHBOARD_CSP: &str = "default-src 'self'; script-src 'self'; style-sr
      img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; \
      frame-ancestors 'none'; form-action 'self'";
 
+/// `Strict-Transport-Security` when `PUBLIC_BASE_URL` is https.
+pub const HSTS: &str = "max-age=31536000";
+
 fn timeout(d: Duration) -> TimeoutLayer {
     TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, d)
 }
@@ -48,9 +51,15 @@ pub fn router(state: AppState) -> Router {
         .route(cliplite_diag::PATH_SEEN_AGAIN, post(ingest::seen_again))
         .route("/v1/installs/{id}", delete(ingest::delete_install))
         .layer(timeout(REQUEST_TIMEOUT));
-    complete
-        .merge(rest)
-        .merge(dashboard(&state))
+    let mut app = complete.merge(rest).merge(dashboard(&state));
+    // Served over HTTPS (Fly terminates TLS): browsers must never fall back to HTTP.
+    if state.dashboard.public_base_url.scheme() == "https" {
+        app = app.layer(SetResponseHeaderLayer::overriding(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static(HSTS),
+        ));
+    }
+    app
         // Method and path only: no query (OAuth codes), headers (bearer, cookies) or bodies.
         .layer(TraceLayer::new_for_http().make_span_with(
             |req: &Request<Body>| tracing::info_span!("http", method = %req.method(), path = %req.uri().path()),

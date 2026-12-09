@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatBytes, relativeTime, shortId } from "./format";
+import { formatBytes, httpsLink, relativeTime, shortId } from "./format";
 
 describe("relativeTime", () => {
   const now = Date.parse("2026-12-09T12:00:00Z");
@@ -25,5 +25,18 @@ describe("formatBytes", () => {
 describe("shortId", () => {
   it("keeps the first 8 characters", () => {
     expect(shortId("0f8e2c1a-1111-2222-3333-444455556666")).toBe("0f8e2c1a");
+  });
+});
+
+describe("httpsLink", () => {
+  it("allows only https URLs", () => {
+    expect(httpsLink("https://github.com/o/r/issues/1")).toBe("https://github.com/o/r/issues/1");
+    expect(httpsLink("HTTPS://github.com/x")).toBe("HTTPS://github.com/x");
+    expect(httpsLink("javascript:alert(1)")).toBeNull();
+    expect(httpsLink(" https://x")).toBeNull();
+    expect(httpsLink("http://github.com/x")).toBeNull();
+    expect(httpsLink("data:text/html,x")).toBeNull();
+    expect(httpsLink(null)).toBeNull();
+    expect(httpsLink("")).toBeNull();
   });
 });

@@ -122,5 +122,9 @@ export interface LogPage {
   file: string | null;
   total: number;
   offset: number;
+  /** Where the next page starts; null at the end of the file. */
+  next_offset: number | null;
+  /** The page stopped early at the server's byte budget. */
+  truncated: boolean;
   lines: LogLine[];
 }

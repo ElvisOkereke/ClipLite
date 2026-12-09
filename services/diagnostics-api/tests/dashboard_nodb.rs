@@ -224,3 +224,20 @@ async fn static_dashboard_serves_pages_and_public_assets() {
     assert_eq!(get("/assets/../index.html", None).await.0, StatusCode::NOT_FOUND);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn hsts_only_when_the_public_url_is_https() {
+    let d = dash_app(lazy_pool(), &[OWNER], OWNER, None);
+    for uri in ["/login", "/api/me", "/healthz"] {
+        let (_, _, h) = send(&d.t.router, dreq("GET", uri, None, None)).await;
+        assert_eq!(h["strict-transport-security"], "max-age=31536000", "{uri}");
+    }
+    let plain = app_custom(lazy_pool(), |s| {
+        s.dashboard = std::sync::Arc::new(Dashboard {
+            public_base_url: url::Url::parse("http://localhost:5174").unwrap(),
+            ..Dashboard::disabled()
+        });
+    });
+    let (_, _, h) = send(&plain.router, dreq("GET", "/login", None, None)).await;
+    assert!(h.get("strict-transport-security").is_none());
+}

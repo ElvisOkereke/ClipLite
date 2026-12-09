@@ -26,3 +26,8 @@ export function dateTime(iso: string | null | undefined): string {
   const t = Date.parse(iso);
   return Number.isNaN(t) ? "—" : new Date(t).toISOString().replace("T", " ").slice(0, 19) + " UTC";
 }
+
+/** `url` when it is an https link (safe to put in an href), otherwise null. */
+export function httpsLink(url: string | null | undefined): string | null {
+  return url && /^https:\/\//i.test(url) ? url : null;
+}

@@ -210,6 +210,8 @@ async fn log_viewer_unzips_server_side_and_pages(db: PgPool) {
     assert_eq!(v["file"], "logs/app.log");
     assert_eq!(v["total"], 7);
     assert_eq!(v["lines"].as_array().unwrap().len(), 7);
+    assert_eq!(v["next_offset"], Value::Null);
+    assert_eq!(v["truncated"], false);
     assert_eq!(v["lines"][2], json!({ "n": 3, "ts": "2026-12-09T10:00:03Z", "level": "WARN", "msg": "line 3" }));
 
     let (_, v, _) = get(&d, &format!("/api/reports/{r2}/logs?file=logs/app.log&offset=5&limit=10")).await;
@@ -238,4 +240,38 @@ async fn log_viewer_refuses_oversized_bundles(db: PgPool) {
     d.t.storage.insert(&key, vec![0u8; (cliplite_diagnostics_api::MAX_BUNDLE_BYTES + 1) as usize]);
     let (st, v, _) = get(&d, &format!("/api/reports/{r1}/logs")).await;
     assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn log_viewer_pages_a_newline_bomb_within_budget(db: PgPool) {
+    let d = dash_app(db, &[OWNER], OWNER, None);
+    let i = Install::new();
+    let m = manifest(&i.id);
+    let mut bm = m.clone();
+    bm.install_id = String::new();
+    // 3 million empty lines: a few KB compressed.
+    let bomb = "\n".repeat(3_000_000);
+    let bundle = zip(&[("manifest.json", &serde_json::to_vec(&bm).unwrap()), ("logs/app.log", bomb.as_bytes())]);
+    assert!(bundle.len() < 100_000);
+    let id = upload(&d, &i, &m, &bundle).await;
+
+    let resp = tower::ServiceExt::oneshot(
+        d.t.router.clone(),
+        dreq("GET", &format!("/api/reports/{id}/logs?limit=1000000"), Some(&cookie(&d)), None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = http_body_util::BodyExt::collect(resp.into_body()).await.unwrap().to_bytes();
+    assert!(body.len() <= cliplite_diagnostics_api::logs::PAGE_BYTE_BUDGET + 4096, "{} bytes", body.len());
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["total"], 3_000_000);
+    let n = v["lines"].as_array().unwrap().len();
+    assert!(n > 0 && n <= cliplite_diagnostics_api::logs::MAX_PAGE);
+    assert_eq!(v["next_offset"], n);
+
+    let (st, v, _) = get(&d, &format!("/api/reports/{id}/logs?offset=2999999")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["lines"].as_array().unwrap().len(), 1);
+    assert_eq!(v["next_offset"], Value::Null);
 }

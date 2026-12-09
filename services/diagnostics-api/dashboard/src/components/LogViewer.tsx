@@ -2,8 +2,8 @@ import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import { filterLogs, highlight, LEVELS, levelCounts, type LogLine, type MinLevel } from "../lib/logs";
 
-/** Lines fetched per request (the server caps a page at 5000). */
-const PAGE = 5000;
+/** Lines asked for per request; the server also stops a page at about 1.5 MB. */
+const PAGE = 20000;
 /** Most lines loaded per file. */
 const MAX_LINES = 20000;
 /** Most filtered lines rendered at once. */
@@ -36,10 +36,12 @@ export default function LogViewer({ reportId }: { reportId: string }) {
         setTotal(first.total);
         let acc = first.lines;
         setLines(acc);
-        while (live && acc.length < Math.min(first.total, MAX_LINES)) {
-          const next = await api.logs(reportId, first.file, acc.length, PAGE);
-          if (next.lines.length === 0) break;
-          acc = acc.concat(next.lines);
+        let next = first.next_offset;
+        while (live && next !== null && acc.length < MAX_LINES) {
+          const page = await api.logs(reportId, first.file, next, PAGE);
+          if (page.lines.length === 0) break;
+          acc = acc.concat(page.lines);
+          next = page.next_offset;
           if (live) setLines(acc);
         }
       } catch (e) {

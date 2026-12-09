@@ -445,7 +445,7 @@ pub async fn report_logs(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(q): Query<LogsQuery>,
-) -> AppResult<Json<Value>> {
+) -> AppResult<Json<logs::LogPage>> {
     let id = parse_report_id(&id)?;
     let key = bundle_key(&state, id).await?;
     let _permit = match tokio::time::timeout(state.scan_wait, state.scan_permits.clone().acquire_owned()).await {
@@ -458,26 +458,21 @@ pub async fn report_logs(
         .await
         .map_err(|e| AppError::internal("GET bundle for logs", format!("{e:#}")))?
         .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "bundle_expired", "the bundle is no longer stored"))?;
-    let entries = tokio::task::spawn_blocking(move || logs::read_viewable(&bytes))
-        .await
-        .map_err(|e| AppError::internal("read bundle", e))?
-        .map_err(|e| AppError::internal("read bundle", e))?;
-    let files: Vec<String> = entries.iter().map(|(n, _)| n.clone()).collect();
-    let chosen = match q.file.as_deref() {
-        Some(f) => entries.iter().find(|(n, _)| n == f).ok_or_else(|| AppError::not_found("log file"))?,
-        None => match entries.first() {
-            Some(e) => e,
-            None => {
-                return Ok(Json(
-                    serde_json::json!({ "files": files, "file": null, "total": 0, "offset": 0, "lines": [] }),
-                ))
-            }
-        },
-    };
-    let page = logs::page(&chosen.0, &chosen.1, q.offset.unwrap_or(0), q.limit.unwrap_or(logs::DEFAULT_PAGE));
-    let mut v = serde_json::to_value(page).expect("serialize log page");
-    v["files"] = serde_json::to_value(files).expect("serialize names");
-    Ok(Json(v))
+    // Only the requested file is decompressed, and only one page of it is parsed (see
+    // `logs::page` for the line and byte budgets); the page is serialized directly.
+    let (offset, limit) = (q.offset.unwrap_or(0), q.limit.unwrap_or(logs::DEFAULT_PAGE));
+    let file = q.file;
+    let page = tokio::task::spawn_blocking(move || -> AppResult<logs::LogPage> {
+        let v = logs::read_viewable(&bytes, file.as_deref()).map_err(|e| AppError::internal("read bundle", e))?;
+        match (v.chosen, file) {
+            (Some((name, text)), _) => Ok(logs::page(v.files, &name, &text, offset, limit)),
+            (None, Some(_)) => Err(AppError::not_found("log file")),
+            (None, None) => Ok(logs::LogPage::empty(v.files)),
+        }
+    })
+    .await
+    .map_err(|e| AppError::internal("read bundle", e))??;
+    Ok(Json(page))
 }
 
 #[cfg(test)]
