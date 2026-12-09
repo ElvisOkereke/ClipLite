@@ -49,7 +49,6 @@ fn health(n: u64) -> Vec<HealthSample> {
 fn ctx(out_dir: PathBuf, logs: Vec<(String, String)>) -> ReportCtx {
     ReportCtx {
         out_dir,
-        install_id: String::new(),
         app_version: "1.0.0".into(),
         git_sha: "unknown".into(),
         system: system(),
@@ -174,6 +173,7 @@ fn report_scrubs_everything() {
     assert!(manifest.settings["output_dir"].as_str().unwrap().contains("<home>"));
     assert_eq!(manifest.settings["mic_device"], "<mic-1>");
     assert_eq!(manifest.health.len(), 300);
+    assert_eq!(manifest.install_id, "", "the install id travels in the upload request, never in the zip");
     assert!(manifest.settings.get("mic_device_id").is_none());
     assert_eq!(manifest.clip_timing.as_ref().map(|t| t.frames), Some(3570));
     // Fingerprint inputs filled in.

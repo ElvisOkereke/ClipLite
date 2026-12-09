@@ -1,5 +1,5 @@
 use super::*;
-use crate::diagnostics::client::{HttpRequest, HttpResponse, Method, Transport};
+use crate::diagnostics::client::{put_timeout, HttpRequest, HttpResponse, Method, Transport, TransportError};
 use crate::diagnostics::identity;
 use cliplite_diag::{
     CreateReportResponse, FingerprintInputs, FpsBucket, GpuVendor, ReportManifest, SeenAgainRequest, SystemInfo, Trigger,
@@ -20,7 +20,7 @@ fn tmp_root(tag: &str) -> PathBuf {
     d
 }
 
-type Responder = Box<dyn Fn(&HttpRequest) -> Result<HttpResponse, String> + Send + Sync>;
+type Responder = Box<dyn Fn(&HttpRequest) -> Result<HttpResponse, TransportError> + Send + Sync>;
 
 /// Records every request; answers with `respond` (a working server by default).
 struct Fake {
@@ -32,7 +32,7 @@ impl Fake {
     fn ok() -> Fake {
         Fake { log: Mutex::new(Vec::new()), respond: Mutex::new(Box::new(server_ok)) }
     }
-    fn set(&self, r: impl Fn(&HttpRequest) -> Result<HttpResponse, String> + Send + Sync + 'static) {
+    fn set(&self, r: impl Fn(&HttpRequest) -> Result<HttpResponse, TransportError> + Send + Sync + 'static) {
         *self.respond.lock().unwrap() = Box::new(r);
     }
     fn take(&self) -> Vec<HttpRequest> {
@@ -41,18 +41,18 @@ impl Fake {
 }
 
 impl Transport for Fake {
-    fn send(&self, req: HttpRequest) -> Result<HttpResponse, String> {
+    fn send(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
         let out = (self.respond.lock().unwrap())(&req);
         self.log.lock().unwrap().push(req);
         out
     }
 }
 
-fn resp(status: u16, body: &str) -> Result<HttpResponse, String> {
+fn resp(status: u16, body: &str) -> Result<HttpResponse, TransportError> {
     Ok(HttpResponse { status, retry_after: None, body: body.as_bytes().to_vec() })
 }
 
-fn server_ok(req: &HttpRequest) -> Result<HttpResponse, String> {
+fn server_ok(req: &HttpRequest) -> Result<HttpResponse, TransportError> {
     match req.method {
         Method::Post if req.url == format!("{BASE}/v1/reports") => {
             let mut upload_headers = BTreeMap::new();
@@ -76,8 +76,8 @@ fn req_len(req: &HttpRequest) -> u64 {
     v["bundle_bytes"].as_u64().unwrap()
 }
 
-fn net_down(_: &HttpRequest) -> Result<HttpResponse, String> {
-    Err("connection refused".into())
+fn net_down(_: &HttpRequest) -> Result<HttpResponse, TransportError> {
+    Err(TransportError::Unreachable("connection refused".into()))
 }
 
 fn manifest(fp_detail: &str, app_version: &str) -> ReportManifest {
@@ -171,19 +171,20 @@ fn queue_caps_and_backoff() {
     fake.set(net_down);
     let mut now = T0 + 100;
     let mut waits = Vec::new();
-    for _ in 0..9 {
+    for _ in 0..12 {
         let s = q.process(&fake, &cfg, now);
         assert_eq!(s.retry, 1, "the pass stops at the first network failure");
         assert_eq!(fake.take().len(), 1);
-        let next = q.items()[0].1.next_try;
+        let next = q.not_before();
         waits.push(next - now);
         // Nothing is tried before next_try.
         q.process(&fake, &cfg, next - 1);
         assert!(fake.take().is_empty());
         now = next;
     }
-    assert_eq!(waits, [60, 120, 240, 480, 960, 1920, 3600, 3600, 3600]);
+    assert_eq!(waits, [60, 120, 240, 480, 960, 1920, 3600, 3600, 3600, 3600, 3600, 3600]);
     assert_eq!(q.items().len(), 20, "the queue stays within its caps while offline");
+    assert!(q.items().iter().all(|(_, s)| s.attempts == 0), "an unreachable server never counts toward the attempt cap");
     assert_eq!(backoff_s(1), 60);
     assert_eq!(backoff_s(40), 3600);
 
@@ -222,6 +223,8 @@ fn upload_flow_sends_bearer_hash_and_upload_headers() {
     assert_eq!(reqs[1].url, "https://bucket.example/put/rep-1");
     assert!(reqs[1].headers.contains(&("x-signed-length".to_string(), size.to_string())), "{:?}", reqs[1].headers);
     assert_eq!(reqs[1].body.len() as u64, size);
+    assert_eq!(reqs[1].timeout, Some(put_timeout(size)), "the PUT's timeout scales with its size");
+    assert_eq!(reqs[0].timeout, None, "API calls use the client's 10 s timeout");
     assert!(bearer_of(&reqs[1]).is_none(), "the secret never goes to the bucket");
     assert_eq!(reqs[2].url, format!("{BASE}/v1/reports/rep-1/complete"));
     assert_eq!(bearer_of(&reqs[2]).as_deref(), Some(want.as_str()));
@@ -297,7 +300,7 @@ fn delete_rotates_and_clears_queue() {
         let p = write_report(&q, n, &manifest(&format!("e{n}"), "1.0.0"), 0);
         q.enqueue(&p, false, T0).unwrap();
     }
-    assert_eq!(q.delete_my_data(&fake, BASE), DeleteOutcome::Deleted);
+    assert_eq!(q.delete_my_data(&fake, BASE, T0), DeleteOutcome::Deleted);
     let reqs = fake.take();
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].method, Method::Delete);
@@ -314,7 +317,7 @@ fn delete_rotates_and_clears_queue() {
     let p = write_report(&q, 9, &manifest("x", "1.0.0"), 0);
     q.enqueue(&p, false, T0).unwrap();
     fake.set(net_down);
-    assert_eq!(q.delete_my_data(&fake, BASE), DeleteOutcome::Queued);
+    assert_eq!(q.delete_my_data(&fake, BASE, T0), DeleteOutcome::Queued);
     fake.take();
     assert!(q.items().is_empty());
     let off = UploadConfig { consent: false, endpoint: BASE.into() };
@@ -456,4 +459,193 @@ fn previews_are_promoted_only_from_the_preview_folder() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].0, dest);
     assert!(items[0].1.manual);
+}
+
+/// 500 for requests whose body mentions `marker` (create of that report), else a working server.
+fn fail_marked(marker: &'static str) -> impl Fn(&HttpRequest) -> Result<HttpResponse, TransportError> + Send + Sync {
+    move |req| {
+        if req.method == Method::Post && String::from_utf8_lossy(&req.body).contains(marker) {
+            resp(500, "")
+        } else {
+            server_ok(req)
+        }
+    }
+}
+
+#[test]
+fn http_failure_backs_off_that_item_and_continues() {
+    let root = tmp_root("item backoff");
+    let q = Queue::new(&root);
+    let cfg = consented(&root);
+    let fake = Fake::ok();
+    for (n, marker) in [(1u32, "stuck-report"), (2, "fine-report")] {
+        let p = write_report(&q, n, &manifest(marker, "1.0.0"), 0);
+        q.enqueue(&p, false, T0 + n as u64).unwrap();
+    }
+    fake.set(fail_marked("stuck-report"));
+    let s = q.process(&fake, &cfg, T0 + 10);
+    assert_eq!((s.sent, s.retry), (1, 1), "the later report is not blocked");
+    let items = q.items();
+    assert_eq!(items.len(), 1);
+    assert_eq!((items[0].1.attempts, items[0].1.next_try), (1, T0 + 10 + 60));
+    assert_eq!(q.not_before(), 0, "an HTTP failure does not pause the whole queue");
+}
+
+#[test]
+fn report_dropped_after_attempt_cap() {
+    let root = tmp_root("attempt cap");
+    let q = Queue::new(&root);
+    let cfg = consented(&root);
+    let fake = Fake::ok();
+    fake.set(fail_marked("always-500"));
+    let p = write_report(&q, 1, &manifest("always-500", "1.0.0"), 0);
+    q.enqueue(&p, false, T0).unwrap();
+    let mut now = T0;
+    for attempt in 1..=MAX_ATTEMPTS {
+        let s = q.process(&fake, &cfg, now);
+        if attempt < MAX_ATTEMPTS {
+            assert_eq!(s.retry, 1, "attempt {attempt}");
+            now = q.items()[0].1.next_try;
+        } else {
+            assert_eq!(s.dropped, 1, "dropped at attempt {attempt}");
+        }
+    }
+    assert_eq!(MAX_ATTEMPTS, 10);
+    assert!(q.items().is_empty());
+}
+
+#[test]
+fn delete_during_upload_sends_no_complete() {
+    let root = tmp_root("delete mid upload");
+    let q = Queue::new(&root);
+    let cfg = consented(&root);
+    let old = identity::load(&root).unwrap();
+    let p = write_report(&q, 1, &manifest("mid", "1.0.0"), 0);
+    q.enqueue(&p, false, T0).unwrap();
+    let fake = Fake::ok();
+    let q2 = q.clone();
+    fake.set(move |req| {
+        if req.method == Method::Put {
+            // The user presses Delete my data while the bundle uploads.
+            assert_eq!(q2.delete_my_data(&Fake::ok(), BASE, T0), DeleteOutcome::Deleted);
+        }
+        server_ok(req)
+    });
+    let s = q.process(&fake, &cfg, T0);
+    assert_eq!(s, PassSummary::default());
+    let reqs = fake.take();
+    assert_eq!(reqs.iter().map(|r| r.method).collect::<Vec<_>>(), [Method::Post, Method::Put], "no complete for the old id");
+    assert_eq!(q.last_sent(), None, "nothing written back");
+    assert!(q.items().is_empty());
+    assert!(!q.reports_dir().join("sent.json").exists(), "no ledger entry");
+    assert_ne!(identity::load(&root).unwrap().install_id, old.install_id);
+}
+
+#[test]
+fn stale_build_is_dropped_after_clear() {
+    let root = tmp_root("stale build");
+    let q = Queue::new(&root);
+    let gen = q.generation();
+    // Diagnostics turned off while the report was being built.
+    q.clear();
+    let p = write_report(&q, 1, &manifest("late", "1.0.0"), 0);
+    assert!(!q.enqueue_built(&p, gen, T0).unwrap());
+    assert!(!p.exists(), "the zip is removed");
+    assert!(q.items().is_empty());
+    // Unchanged generation: queued.
+    let p = write_report(&q, 2, &manifest("ok", "1.0.0"), 0);
+    assert!(q.enqueue_built(&p, q.generation(), T0).unwrap());
+    assert_eq!(q.items().len(), 1);
+}
+
+fn files_containing(dir: &Path, needle: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else { return out };
+    for p in rd.flatten().map(|e| e.path()) {
+        if p.is_dir() {
+            out.extend(files_containing(&p, needle));
+        } else if String::from_utf8_lossy(&std::fs::read(&p).unwrap_or_default()).contains(needle) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+#[test]
+fn pending_delete_backs_off_and_keeps_secrets_out_of_reports() {
+    let root = tmp_root("pending delete");
+    let q = Queue::new(&root);
+    consented(&root);
+    let old = identity::load(&root).unwrap();
+    let p = write_report(&q, 1, &manifest("x", "1.0.0"), 0);
+    q.enqueue(&p, false, T0).unwrap();
+    let fake = Fake::ok();
+    fake.set(net_down);
+    assert_eq!(q.delete_my_data(&fake, BASE, T0), DeleteOutcome::Queued);
+    fake.take();
+    assert!(files_containing(&q.reports_dir(), &old.install_secret).is_empty(), "the reports folder may be shared");
+    assert!(!files_containing(&root, &old.install_secret).is_empty(), "the delete is remembered");
+
+    let off = UploadConfig { consent: false, endpoint: BASE.into() };
+    let mut now = T0;
+    let mut waits = Vec::new();
+    for _ in 0..4 {
+        let next = q.next_delete_try().expect("a delete is pending");
+        waits.push(next - now);
+        q.process(&fake, &off, next - 1);
+        assert!(fake.take().is_empty(), "no retry before its backoff");
+        q.process(&fake, &off, next);
+        assert_eq!(fake.take().len(), 1);
+        now = next;
+    }
+    assert_eq!(waits, [60, 120, 240, 480]);
+    fake.set(server_ok);
+    q.process(&fake, &off, q.next_delete_try().unwrap());
+    assert_eq!(fake.take()[0].url, format!("{BASE}/v1/installs/{}", old.install_id));
+    assert_eq!(q.next_delete_try(), None);
+}
+
+#[test]
+fn unparsable_sidecar_is_readopted() {
+    let root = tmp_root("bad sidecar");
+    let q = Queue::new(&root);
+    let cfg = consented(&root);
+    let p = write_report(&q, 1, &manifest("e", "1.0.0"), 0);
+    std::fs::write(p.with_extension("json"), b"{ not json").unwrap();
+    let fake = Fake::ok();
+    assert_eq!(q.process(&fake, &cfg, T0).sent, 1);
+    assert!(q.items().is_empty());
+}
+
+#[test]
+fn delete_and_consent_off_clear_previews() {
+    let root = tmp_root("previews cleared");
+    let q = Queue::new(&root);
+    consented(&root);
+    for clear_with_delete in [false, true] {
+        std::fs::create_dir_all(q.preview_dir()).unwrap();
+        let preview = q.preview_dir().join("report-1-x.zip");
+        std::fs::write(&preview, b"zip").unwrap();
+        if clear_with_delete {
+            q.delete_my_data(&Fake::ok(), BASE, T0);
+        } else {
+            q.clear();
+        }
+        assert!(!preview.exists(), "delete={clear_with_delete}");
+    }
+}
+
+#[test]
+fn identity_created_by_pass_when_consented() {
+    let root = tmp_root("identity retry");
+    let q = Queue::new(&root);
+    let p = write_report(&q, 1, &manifest("e", "1.0.0"), 0);
+    q.enqueue(&p, false, T0).unwrap();
+    let fake = Fake::ok();
+    let off = UploadConfig { consent: false, endpoint: BASE.into() };
+    q.process(&fake, &off, T0);
+    assert!(identity::load(&root).is_none(), "never created without consent");
+    let on = UploadConfig { consent: true, endpoint: BASE.into() };
+    assert_eq!(q.process(&fake, &on, T0).sent, 1);
+    assert!(identity::load(&root).is_some());
 }

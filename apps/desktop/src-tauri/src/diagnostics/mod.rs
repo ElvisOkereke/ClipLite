@@ -198,6 +198,8 @@ fn spawn_report(app: &AppHandle, trigger: Trigger, error: Option<String>, previo
         return;
     }
     let app = app.clone();
+    // Turning diagnostics off (or deleting data) from here on discards this report.
+    let generation = queue().generation();
     let spawned = std::thread::Builder::new().name("diag-report".into()).spawn(move || {
         let _one_at_a_time = BUILD.lock().unwrap_or_else(|e| e.into_inner());
         let kind = trigger.kind;
@@ -207,13 +209,9 @@ fn spawn_report(app: &AppHandle, trigger: Trigger, error: Option<String>, previo
             Ok(path) => {
                 crash::mark_reported(&app_dir(), &records);
                 log::info!("diagnostics: {kind:?} report written to {}", path.display());
-                // Turned off while building: discard.
-                if !queue::should_build(crate::commands::settings_of(&app).diagnostics_consent, false) {
-                    let _ = std::fs::remove_file(&path);
-                    return;
-                }
-                match queue().enqueue(&path, false, crash::unix_now()) {
-                    Ok(()) => wake_uploader(),
+                match queue().enqueue_built(&path, generation, crash::unix_now()) {
+                    Ok(true) => wake_uploader(),
+                    Ok(false) => log::info!("diagnostics: diagnostics turned off while building; report discarded"),
                     Err(e) => log::warn!("diagnostics: report not queued: {e:#}"),
                 }
             }
@@ -345,7 +343,6 @@ fn gather(app: &AppHandle, error: Option<String>, records: &[PathBuf], previous_
 
     report::ReportCtx {
         out_dir: pending_dir(),
-        install_id: identity::load(&app_dir()).map(|i| i.install_id).unwrap_or_default(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         git_sha: option_env!("CLIPLITE_GIT_SHA").unwrap_or("unknown").to_string(),
         system,

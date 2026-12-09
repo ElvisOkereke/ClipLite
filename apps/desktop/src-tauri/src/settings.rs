@@ -56,6 +56,15 @@ pub struct Settings {
     pub diagnostics_endpoint: String,
 }
 
+impl Settings {
+    /// Fields only Rust changes (diagnostics consent and endpoint): a settings
+    /// form saved from an older copy must not overwrite them.
+    pub fn keep_owned_from(&mut self, current: &Settings) {
+        self.diagnostics_consent = current.diagnostics_consent;
+        self.diagnostics_endpoint = current.diagnostics_endpoint.clone();
+    }
+}
+
 /// The build's diagnostics endpoint (`CLIPLITE_DIAG_URL` at compile time; empty = none).
 pub fn default_diag_endpoint() -> String {
     option_env!("CLIPLITE_DIAG_URL").unwrap_or("").trim().to_string()
@@ -367,6 +376,21 @@ mod tests {
         let back: Settings = serde_json::from_value(serde_json::to_value(&on).unwrap()).unwrap();
         assert_eq!(back.diagnostics_consent, Some(false));
         assert_eq!(back.diagnostics_endpoint, "https://custom.example/x");
+    }
+
+    #[test]
+    fn form_save_keeps_rust_owned_diagnostics_fields() {
+        let current = Settings {
+            diagnostics_consent: Some(false),
+            diagnostics_endpoint: "https://custom.example".into(),
+            ..Settings::default()
+        };
+        // A form copy taken while consent was still on.
+        let mut incoming = Settings { diagnostics_consent: Some(true), default_fps: 60, ..Settings::default() };
+        incoming.keep_owned_from(&current);
+        assert_eq!(incoming.diagnostics_consent, Some(false));
+        assert_eq!(incoming.diagnostics_endpoint, "https://custom.example");
+        assert_eq!(incoming.default_fps, 60, "form fields are kept");
     }
 
     /// `asset_dirs()[0]` is `app_dir()/thumbnails`; other tests may set

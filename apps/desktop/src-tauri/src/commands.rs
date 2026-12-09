@@ -1041,14 +1041,13 @@ pub fn get_settings(state: State<'_, SettingsState>) -> Settings {
 #[tauri::command]
 pub fn save_settings(app: AppHandle, mut settings: Settings, state: State<'_, SettingsState>) -> Result<(), String> {
     settings.settings_version = SETTINGS_VERSION;
-    {
-        // Owned by the diagnostics commands: a form copy never overwrites them.
-        let cur = state.0.lock().unwrap();
-        settings.diagnostics_consent = cur.diagnostics_consent;
-        settings.diagnostics_endpoint = cur.diagnostics_endpoint.clone();
-    }
-    settings.save().map_err(|e| e.to_string())?;
-    let old = std::mem::replace(&mut *state.0.lock().unwrap(), settings.clone());
+    // One lock for merge, save and replace: a consent change in between can't be undone.
+    let old = {
+        let mut cur = state.0.lock().unwrap();
+        settings.keep_owned_from(&cur);
+        settings.save().map_err(|e| e.to_string())?;
+        std::mem::replace(&mut *cur, settings.clone())
+    };
     if old.asset_dirs() != settings.asset_dirs() {
         crate::allow_asset_dirs(&app, &settings);
     }
@@ -1199,8 +1198,8 @@ async fn off_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -
 }
 
 #[tauri::command]
-pub fn diagnostics_status(app: AppHandle) -> DiagnosticsStatus {
-    diagnostics_status_of(&app)
+pub async fn diagnostics_status(app: AppHandle) -> Result<DiagnosticsStatus, String> {
+    off_thread(move || diagnostics_status_of(&app)).await
 }
 
 /// Turn automatic diagnostics on (creates the install identity) or off
@@ -1265,13 +1264,14 @@ pub fn open_reports_folder() -> Result<(), String> {
 pub async fn delete_my_data(app: AppHandle) -> Result<diagnostics::queue::DeleteOutcome, String> {
     store_consent(&app, Some(false))?;
     let endpoint = settings_of(&app).diagnostics_endpoint;
+    let now = diagnostics::crash::unix_now();
     let outcome = off_thread(move || {
         let q = diagnostics::queue();
         match diagnostics::client::HttpTransport::new() {
-            Ok(t) => q.delete_my_data(&t, &endpoint),
+            Ok(t) => q.delete_my_data(&t, &endpoint, now),
             Err(e) => {
                 log::warn!("diagnostics: HTTP client unavailable, delete queued: {e:#}");
-                q.delete_my_data(&diagnostics::client::Offline, &endpoint)
+                q.delete_my_data(&diagnostics::client::Offline, &endpoint, now)
             }
         }
     })

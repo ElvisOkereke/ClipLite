@@ -14,10 +14,17 @@ use sha2::{Digest, Sha256};
 
 pub const IDENTITY_FILE: &str = "diag_identity.json";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
     pub install_id: String,
     pub install_secret: String,
+}
+
+/// Never prints the secret (logs and panics stay safe to share).
+impl std::fmt::Debug for Identity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Identity").field("install_id", &self.install_id).field("install_secret", &"<redacted>").finish()
+    }
 }
 
 impl Identity {
@@ -85,6 +92,9 @@ mod tests {
         // sha256("abc")
         let abc = Identity { install_id: "x".into(), install_secret: "abc".into() };
         assert_eq!(abc.secret_hash(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        // Debug output never shows the secret.
+        let shown = format!("{b:?}");
+        assert!(shown.contains(&b.install_id) && !shown.contains(&b.install_secret), "{shown}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -106,7 +106,7 @@ export function DiagnosticsSection({ onConsentChange }: Props) {
           {status && !status.upload_enabled ? " · Sending isn't set up in this build" : ""}
         </p>
 
-        <label className="form-label" htmlFor="set-diag-note">Send a report now</label>
+        <label className="form-label" htmlFor="set-diag-note">Note for the report</label>
         <div className="form-row">
           <input id="set-diag-note" type="text" style={{ flex: 1 }} maxLength={500} value={note}
             placeholder="What happened? (optional)" onChange={e => setNote(e.target.value)} />

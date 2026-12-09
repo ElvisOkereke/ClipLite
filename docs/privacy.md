@@ -2,7 +2,7 @@
 
 ClipLite can send a diagnostics report when something goes wrong, so problems get found and fixed without you having to describe them. This page explains what is sent, why, how long it is kept, and how to turn it off or delete it.
 
-Diagnostics are **off until you say yes**. ClipLite asks once, on the first launch after this feature arrived. If you choose **Not now** or close the question, nothing is collected or sent.
+Diagnostics are **off until you say yes**. ClipLite asks once, on the first launch after this feature arrived. If you choose **Not now** or close the question, no reports are made or sent. ClipLite still keeps its own logs and crash records on your PC, as it always has; they never leave it unless you send a report yourself.
 
 ## When a report is made
 
@@ -24,7 +24,7 @@ A report is a zip file of at most 5 MB:
 - **System info:** Windows version, CPU, amount of memory, graphics cards (model and driver version), displays (resolution, refresh rate, scaling), and which video encoder and capture method ClipLite used.
 - **ClipLite settings,** with folder paths cleaned (see below).
 - **Capture health:** frames per second, stalls and buffer length for the last 5 minutes.
-- **Logs:** ClipLite's own logs since it started, cleaned, at most 3 MB.
+- **Logs:** ClipLite's own logs since it started, cleaned, at most 3 MB. After ClipLite closed unexpectedly, the last 256 KB of the previous session's log (`previous_session.log`) too.
 - **Clip timing,** when the problem is about the last saved clip: a summary of frame timing (no video).
 - **Crash details** when ClipLite crashed.
 - Your **note**, if you wrote one.
@@ -38,6 +38,8 @@ A report is a zip file of at most 5 MB:
 - Your name, your Windows user name or your PC's name.
 
 Before a report leaves your PC, ClipLite replaces your user name, home folder (including the short `C:\Users\NAME~1` form), PC name and audio device names with placeholders like `<user>`, `<home>`, `<machine>` and `<mic-1>`. Email addresses and IP addresses are masked too. The server checks every report again for anything that looks like a user folder, an email or an IP address and removes it.
+
+Like any internet service, the server sees your IP address when a report arrives. It uses it only to limit abuse (rate limits) and does not store it with reports.
 
 ## Why
 
@@ -53,7 +55,7 @@ Only to find and fix problems in ClipLite: to see which hardware, drivers and se
 
 ## Turning it off
 
-Untick **Send diagnostics automatically** in **Settings → Diagnostics**. Nothing more is sent, and reports waiting on your PC are deleted.
+Untick **Send diagnostics automatically** in **Settings → Diagnostics**. No more reports are made or sent, and reports waiting on your PC are deleted. A report that is already uploading at that moment may still finish.
 
 ## Deleting your data
 

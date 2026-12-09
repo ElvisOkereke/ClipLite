@@ -6,8 +6,9 @@
 //! `Authorization: Bearer <install_secret>`; the bucket PUT never does.
 //!
 //! All I/O goes through [`Transport`] so the queue logic is tested with a fake.
-//! The real [`HttpTransport`] is blocking with 10 s timeouts and only ever runs
-//! on the diagnostics uploader thread or a blocking task, never the UI thread.
+//! The real [`HttpTransport`] is blocking (10 s connect timeout, 10 s per API
+//! call, [`put_timeout`] for the bundle) and only ever runs on the diagnostics
+//! uploader thread or a dedicated command thread, never the UI thread.
 use std::time::Duration;
 
 use cliplite_diag::{
@@ -17,10 +18,17 @@ use cliplite_diag::{
 
 use super::identity::Identity;
 
-/// Connect and whole-request timeout.
+/// Connect timeout, and the whole-request timeout of API calls.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
+/// Slowest upload speed the bundle PUT allows for (bytes per second).
+pub const MIN_UPLOAD_BYTES_PER_S: u64 = 64 * 1024;
 /// Wait after a `429` without `retry_after_s`.
 pub const DEFAULT_RETRY_AFTER_S: u32 = 60;
+
+/// The bundle PUT's whole-request timeout: 10 s plus the time at 64 KB/s.
+pub fn put_timeout(bytes: u64) -> Duration {
+    TIMEOUT + Duration::from_secs(bytes / MIN_UPLOAD_BYTES_PER_S)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
@@ -35,6 +43,8 @@ pub struct HttpRequest {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// Whole-request timeout; `None` = the client's 10 s.
+    pub timeout: Option<Duration>,
 }
 
 #[derive(Debug, Clone)]
@@ -45,23 +55,47 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
-/// Sends one request; `Err` is a network failure (no response).
+/// A request that got no HTTP response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportError {
+    /// Could not connect (DNS, refused, connect timeout): the server is unreachable.
+    Unreachable(String),
+    /// Connected, then failed (timeout mid-transfer, reset, unreadable body).
+    Failed(String),
+}
+
+/// Sends one request.
 pub trait Transport: Send + Sync {
-    fn send(&self, req: HttpRequest) -> Result<HttpResponse, String>;
+    fn send(&self, req: HttpRequest) -> Result<HttpResponse, TransportError>;
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientError {
-    /// No response, a timeout, a 5xx, a failed bucket PUT or an unreadable body.
+    /// The server could not be reached at all.
+    Unreachable(String),
+    /// A failure of this request: mid-transfer timeout, 5xx, failed bucket PUT, unreadable body.
     Retryable(String),
+    /// Stopped between steps (Delete my data or consent off): write nothing back.
+    Cancelled,
     /// A non-2xx API response.
     Api { status: u16, error: Option<ApiError>, retry_after_s: Option<u32> },
+}
+
+impl From<TransportError> for ClientError {
+    fn from(e: TransportError) -> Self {
+        match e {
+            TransportError::Unreachable(m) => ClientError::Unreachable(m),
+            TransportError::Failed(m) => ClientError::Retryable(m),
+        }
+    }
 }
 
 /// What the queue does after a failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Disposition {
-    /// Back off and try again later.
+    /// The server is unreachable: the whole queue backs off.
+    Unreachable,
+    /// Back off this report and try again later; go on with the next.
     Retry,
     /// Drop the report, never retry (`400`, `404`, `413`, other 4xx).
     Drop,
@@ -71,12 +105,16 @@ pub enum Disposition {
     InstallGone,
     /// `429`: wait this many seconds.
     RateLimited(u32),
+    /// Cancelled mid-flow: stop, write nothing.
+    Cancelled,
 }
 
 impl ClientError {
     pub fn disposition(&self) -> Disposition {
         match self {
+            ClientError::Unreachable(_) => Disposition::Unreachable,
             ClientError::Retryable(_) => Disposition::Retry,
+            ClientError::Cancelled => Disposition::Cancelled,
             ClientError::Api { status, error, retry_after_s } => match *status {
                 401 => Disposition::AuthRejected,
                 410 => Disposition::InstallGone,
@@ -93,16 +131,30 @@ impl ClientError {
 impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            ClientError::Unreachable(m) => write!(f, "unreachable: {m}"),
             ClientError::Retryable(m) => write!(f, "{m}"),
+            ClientError::Cancelled => write!(f, "cancelled"),
             ClientError::Api { status, error: Some(e), .. } => write!(f, "HTTP {status} {}: {}", e.code, e.message),
             ClientError::Api { status, .. } => write!(f, "HTTP {status}"),
         }
     }
 }
 
-/// Is uploading configured at all? (An empty endpoint disables it.)
+/// Is uploading configured? Needs an `https://` endpoint; plain `http://` only
+/// for `localhost` / `127.0.0.1` (development). Empty disables uploading.
 pub fn upload_enabled(endpoint: &str) -> bool {
-    !endpoint.trim().is_empty()
+    let e = endpoint.trim().to_ascii_lowercase();
+    if let Some(rest) = e.strip_prefix("https://") {
+        return !rest.is_empty() && !rest.starts_with('/');
+    }
+    if let Some(rest) = e.strip_prefix("http://") {
+        for host in ["localhost", "127.0.0.1"] {
+            if let Some(after) = rest.strip_prefix(host) {
+                return after.is_empty() || after.starts_with(':') || after.starts_with('/');
+            }
+        }
+    }
+    false
 }
 
 /// The API for one install identity at one endpoint.
@@ -126,8 +178,9 @@ impl<'a> ApiClient<'a> {
                 ("Content-Type".to_string(), "application/json".to_string()),
             ],
             body,
+            timeout: None,
         };
-        let resp = self.transport.send(req).map_err(ClientError::Retryable)?;
+        let resp = self.transport.send(req)?;
         if (200..300).contains(&resp.status) {
             return Ok(resp.body);
         }
@@ -158,8 +211,9 @@ impl<'a> ApiClient<'a> {
     /// PUT the bundle to the presigned URL with the server's headers (no bearer).
     pub fn put(&self, created: &CreateReportResponse, bundle: Vec<u8>) -> Result<(), ClientError> {
         let headers: Vec<(String, String)> = created.upload_headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        let req = HttpRequest { method: Method::Put, url: created.upload_url.clone(), headers, body: bundle };
-        let resp = self.transport.send(req).map_err(ClientError::Retryable)?;
+        let timeout = Some(put_timeout(bundle.len() as u64));
+        let req = HttpRequest { method: Method::Put, url: created.upload_url.clone(), headers, body: bundle, timeout };
+        let resp = self.transport.send(req)?;
         match resp.status {
             200..=299 => Ok(()),
             // The bucket refused the size: retrying cannot help.
@@ -173,10 +227,16 @@ impl<'a> ApiClient<'a> {
         self.api(Method::Post, &complete_path(report_id), Self::json(&cliplite_diag::CompleteRequest {})?).map(|_| ())
     }
 
-    /// The full flow; returns the server's report id.
-    pub fn upload(&self, manifest: &ReportManifest, bundle: Vec<u8>) -> Result<String, ClientError> {
+    /// The full flow; returns the server's report id. `cancelled` is checked
+    /// before each step, so a Delete my data mid-upload never completes the
+    /// old install's report.
+    pub fn upload(&self, manifest: &ReportManifest, bundle: Vec<u8>, cancelled: &dyn Fn() -> bool) -> Result<String, ClientError> {
+        let check = || if cancelled() { Err(ClientError::Cancelled) } else { Ok(()) };
+        check()?;
         let created = self.create(manifest, bundle.len() as u64)?;
+        check()?;
         self.put(&created, bundle)?;
+        check()?;
         self.complete(&created.report_id)?;
         Ok(created.report_id)
     }
@@ -200,14 +260,14 @@ impl<'a> ApiClient<'a> {
 pub struct Offline;
 
 impl Transport for Offline {
-    fn send(&self, _: HttpRequest) -> Result<HttpResponse, String> {
-        Err("offline".into())
+    fn send(&self, _: HttpRequest) -> Result<HttpResponse, TransportError> {
+        Err(TransportError::Unreachable("offline".into()))
     }
 }
 
 /// The real transport: `reqwest`'s blocking client (Windows TLS via SChannel),
-/// 10 s timeouts. Must not be used on the UI thread or inside an async task
-/// (blocking client); the uploader thread and `spawn_blocking` are fine.
+/// no redirects, 10 s connect timeout, 10 s per request unless the request sets
+/// its own. Must not be used on the UI thread or inside an async task.
 pub struct HttpTransport {
     client: reqwest::blocking::Client,
 }
@@ -217,14 +277,25 @@ impl HttpTransport {
         let client = reqwest::blocking::Client::builder()
             .timeout(TIMEOUT)
             .connect_timeout(TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("ClipLite/", env!("CARGO_PKG_VERSION")))
             .build()?;
         Ok(HttpTransport { client })
     }
 }
 
+fn transport_error(e: reqwest::Error) -> TransportError {
+    let connect = e.is_connect();
+    let msg = e.without_url().to_string();
+    if connect {
+        TransportError::Unreachable(msg)
+    } else {
+        TransportError::Failed(msg)
+    }
+}
+
 impl Transport for HttpTransport {
-    fn send(&self, req: HttpRequest) -> Result<HttpResponse, String> {
+    fn send(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
         let method = match req.method {
             Method::Post => reqwest::Method::POST,
             Method::Put => reqwest::Method::PUT,
@@ -234,14 +305,17 @@ impl Transport for HttpTransport {
         for (k, v) in &req.headers {
             b = b.header(k, v);
         }
-        let resp = b.body(req.body).send().map_err(|e| e.without_url().to_string())?;
+        if let Some(t) = req.timeout {
+            b = b.timeout(t);
+        }
+        let resp = b.body(req.body).send().map_err(transport_error)?;
         let status = resp.status().as_u16();
         let retry_after = resp
             .headers()
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u32>().ok());
-        let body = resp.bytes().map_err(|e| e.without_url().to_string())?.to_vec();
+        let body = resp.bytes().map_err(transport_error)?.to_vec();
         Ok(HttpResponse { status, retry_after, body })
     }
 }
@@ -267,5 +341,34 @@ mod tests {
         assert_eq!(api(429, None, Some(30)).disposition(), Disposition::RateLimited(30), "Retry-After header");
         assert_eq!(api(429, None, None).disposition(), Disposition::RateLimited(DEFAULT_RETRY_AFTER_S));
         assert!(upload_enabled("https://x") && !upload_enabled(" "));
+    }
+
+    #[test]
+    fn upload_requires_https_except_local_dev() {
+        for ok in ["https://diag.example", " https://diag.example/ ", "HTTPS://diag.example", "http://localhost",
+                   "http://localhost:8080", "http://127.0.0.1:3000/", "http://localhost/api"] {
+            assert!(upload_enabled(ok), "{ok}");
+        }
+        for bad in ["", "   ", "http://diag.example", "http://localhost.evil.example", "http://127.0.0.1.evil.example",
+                    "ftp://diag.example", "diag.example", "https://"] {
+            assert!(!upload_enabled(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn put_timeout_scales_with_size() {
+        assert_eq!(put_timeout(0), TIMEOUT);
+        assert_eq!(put_timeout(64 * 1024), TIMEOUT + Duration::from_secs(1));
+        // A full 5 MB bundle gets 10 s + 80 s: enough at 64 KB/s.
+        assert_eq!(put_timeout(5 * 1024 * 1024), Duration::from_secs(90));
+    }
+
+    #[test]
+    fn transport_failures_split_unreachable_from_the_rest() {
+        let unreachable = ClientError::from(TransportError::Unreachable("dns".into()));
+        assert_eq!(unreachable.disposition(), Disposition::Unreachable);
+        let other = ClientError::from(TransportError::Failed("timed out mid-upload".into()));
+        assert_eq!(other.disposition(), Disposition::Retry);
+        assert_eq!(api(503, None, None).disposition(), Disposition::Retry);
     }
 }

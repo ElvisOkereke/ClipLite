@@ -2,23 +2,29 @@
 //! each with a JSON sidecar `{fingerprint, app_version, attempts, next_try, ...}`.
 //!
 //! - **Caps:** at most 20 reports or 50 MB; the oldest are dropped first.
-//! - **Backoff:** a failed attempt waits 1 min, doubling up to 1 h. While the
-//!   server is unreachable the whole pass waits (one request per attempt).
+//! - **Backoff:** 1 min doubling up to 1 h. An unreachable server (no
+//!   connection at all) pauses the whole queue and never counts against a
+//!   report. Any other failure backs off only that report, the pass goes on,
+//!   and the report is dropped after 10 such attempts.
 //! - **De-dup:** `reports/sent.json` maps `fingerprint|app_version` to the last
 //!   full send. Within 24 h an automatic report becomes a `seen-again` ping
 //!   (one per key and pass, with the count). Manual reports are always sent.
 //! - **Consent:** automatic reports are sent only with consent; a manual report
-//!   the user confirmed is sent regardless. An empty endpoint sends nothing.
+//!   the user confirmed is sent regardless. Uploading needs an `https://`
+//!   endpoint ([`upload_enabled`]).
 //! - **Errors** (see `cliplite_diag::api`): 400/404/413 drop the report, 401
 //!   stops uploading until the identity rotates, 410 rotates the identity and
 //!   drops the queue, 429 waits `retry_after_s`.
-//! - **Delete my data:** clears the queue and ledger, rotates the identity and
-//!   deletes on the server with the old secret, or remembers the delete and
-//!   retries it on later passes (consent is not needed for that).
+//! - **Delete my data:** remembers the old identity for deletion, then clears
+//!   the queue, previews and ledger, rotates the identity and deletes on the
+//!   server; failed deletes are retried with backoff (no consent needed).
+//!   Pending deletes (they hold secrets) live next to `diag_identity.json`,
+//!   never in the shareable `reports/` folder.
 //!
-//! Network calls never run under the queue lock; a [`Queue::clear`] or delete
-//! during a pass bumps a generation counter, so a pass in flight stops and
-//! never writes back.
+//! Network calls never run under the queue lock. [`Queue::clear`] and a delete
+//! bump a generation counter: an upload in flight stops before its next step
+//! and writes nothing back, and a report built meanwhile is discarded
+//! ([`Queue::enqueue_built`]).
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -38,8 +44,12 @@ pub const MAX_QUEUE_BYTES: u64 = 50 * 1024 * 1024;
 pub const BACKOFF_MIN_S: u64 = 60;
 pub const BACKOFF_MAX_S: u64 = 3600;
 pub const DEDUP_WINDOW_S: u64 = 24 * 3600;
+/// A report failing this many times (server reachable) is dropped.
+pub const MAX_ATTEMPTS: u32 = 10;
 /// Manual-report previews kept in `reports/preview/`.
 pub const MAX_PREVIEWS: usize = 3;
+/// Identities whose server data still has to be deleted (next to the identity file).
+pub const PENDING_DELETES_FILE: &str = "diag_pending_deletes.json";
 
 /// May a report be built? Automatic reports need consent; a manual report
 /// is built as a preview and only sent after the user confirms.
@@ -57,6 +67,7 @@ pub fn backoff_s(attempts: u32) -> u64 {
 pub struct Sidecar {
     pub fingerprint: String,
     pub app_version: String,
+    /// Failures with the server reachable (dropped at [`MAX_ATTEMPTS`]).
     pub attempts: u32,
     /// Unix s; 0 = now.
     pub next_try: u64,
@@ -106,19 +117,28 @@ pub enum DeleteOutcome {
     NothingToDelete,
 }
 
+/// `reports/upload_state.json` (no secrets: the reports folder may be shared).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct UploadState {
     #[serde(default)]
     last_sent: Option<u64>,
-    /// No request before this (unix s): backoff or `429`.
+    /// No request before this (unix s): unreachable server or `429`.
     #[serde(default)]
     not_before: u64,
+    /// Consecutive passes that could not reach the server.
+    #[serde(default)]
+    offline_attempts: u32,
     /// The install id the server refused with `401`.
     #[serde(default)]
     auth_blocked_install: Option<String>,
-    /// Identities whose server data still has to be deleted.
-    #[serde(default)]
-    pending_deletes: Vec<Identity>,
+}
+
+/// An identity whose server data still has to be deleted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingDelete {
+    identity: Identity,
+    attempts: u32,
+    next_try: u64,
 }
 
 #[derive(Clone)]
@@ -135,7 +155,7 @@ enum Flow {
 }
 
 impl Queue {
-    /// `root` is `app_dir()` (identity file, `reports/`).
+    /// `root` is `app_dir()` (identity files, `reports/`).
     pub fn new(root: &Path) -> Queue {
         Queue::with_limits(root, QueueLimits::default())
     }
@@ -168,11 +188,17 @@ impl Queue {
         self.reports_dir().join("sent.json")
     }
 
+    fn deletes_path(&self) -> PathBuf {
+        self.root.join(PENDING_DELETES_FILE)
+    }
+
     fn guard(&self) -> MutexGuard<'_, ()> {
         self.lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn generation(&self) -> u64 {
+    /// Bumped by [`Queue::clear`], deletes and a `410`. Take it before building
+    /// a report and pass it to [`Queue::enqueue_built`].
+    pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
     }
 
@@ -190,6 +216,26 @@ impl Queue {
         let mut s = self.load_state();
         f(&mut s);
         self.save_state(&s);
+    }
+
+    fn load_deletes(&self) -> Vec<PendingDelete> {
+        read_json(&self.deletes_path()).unwrap_or_default()
+    }
+
+    fn save_deletes(&self, d: &[PendingDelete]) {
+        if d.is_empty() {
+            let _ = std::fs::remove_file(self.deletes_path());
+        } else {
+            write_json(&self.deletes_path(), &d);
+        }
+    }
+
+    fn update_delete(&self, install_id: &str, f: impl FnOnce(&mut Vec<PendingDelete>, usize)) {
+        let mut d = self.load_deletes();
+        if let Some(i) = d.iter().position(|p| p.identity.install_id == install_id) {
+            f(&mut d, i);
+            self.save_deletes(&d);
+        }
     }
 
     fn load_ledger(&self) -> BTreeMap<String, u64> {
@@ -220,14 +266,36 @@ impl Queue {
             .collect()
     }
 
+    fn empty_dir(dir: &Path) {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for p in rd.flatten().map(|e| e.path()) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
     // ── Queue ────────────────────────────────────────────────────────────────
 
-    /// Queue a report zip that is already in `pending/` (written by `report::build`).
+    /// Queue a report zip that is already in `pending/`.
     pub fn enqueue(&self, zip: &Path, manual: bool, now: u64) -> anyhow::Result<()> {
         let _g = self.guard();
         self.enqueue_locked(zip, manual, now)?;
         self.enforce_caps_locked();
         Ok(())
+    }
+
+    /// Queue an automatic report built since `generation` was taken. If the
+    /// queue was cleared meanwhile (diagnostics turned off, data deleted), the
+    /// zip is removed instead; returns whether it was queued.
+    pub fn enqueue_built(&self, zip: &Path, generation: u64, now: u64) -> anyhow::Result<bool> {
+        let _g = self.guard();
+        if self.generation() != generation {
+            Self::remove_item(zip);
+            return Ok(false);
+        }
+        self.enqueue_locked(zip, false, now)?;
+        self.enforce_caps_locked();
+        Ok(true)
     }
 
     fn enqueue_locked(&self, zip: &Path, manual: bool, now: u64) -> anyhow::Result<()> {
@@ -240,11 +308,11 @@ impl Queue {
             manual,
             queued_at: now,
         };
-        std::fs::write(sidecar_path(zip), serde_json::to_vec_pretty(&side)?).context("write report sidecar")?;
-        Ok(())
+        try_write_json(&sidecar_path(zip), &side).context("write report sidecar")
     }
 
-    /// Queued reports, oldest first.
+    /// Queued reports, oldest first (a zip without a readable sidecar is not
+    /// an item yet: the next pass adopts it).
     pub fn items(&self) -> Vec<(PathBuf, Sidecar)> {
         let mut v: Vec<(PathBuf, Sidecar)> = Self::zips_in(&self.pending_dir())
             .into_iter()
@@ -274,11 +342,12 @@ impl Queue {
         dropped
     }
 
-    /// Zips without a sidecar (e.g. a crash mid-enqueue) are queued as
-    /// automatic reports; unreadable ones and stray sidecars are removed.
+    /// Zips without a readable sidecar (a crash mid-enqueue, a corrupt file)
+    /// are queued as automatic reports; unreadable zips and stray sidecars
+    /// are removed.
     fn adopt_orphans(&self, now: u64) {
         for zip in Self::zips_in(&self.pending_dir()) {
-            if sidecar_path(&zip).exists() {
+            if read_json::<Sidecar>(&sidecar_path(&zip)).is_some() {
                 continue;
             }
             if let Err(e) = self.enqueue_locked(&zip, false, now) {
@@ -295,7 +364,8 @@ impl Queue {
         }
     }
 
-    /// Remove every queued report (consent turned off). A pass in flight stops.
+    /// Remove every queued report and preview (consent turned off). An upload
+    /// in flight stops and a report being built is discarded.
     pub fn clear(&self) {
         let _g = self.guard();
         self.clear_locked();
@@ -303,16 +373,25 @@ impl Queue {
 
     fn clear_locked(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
-        if let Ok(rd) = std::fs::read_dir(self.pending_dir()) {
-            for p in rd.flatten().map(|e| e.path()) {
-                let _ = std::fs::remove_file(p);
-            }
-        }
+        Self::empty_dir(&self.pending_dir());
+        Self::empty_dir(&self.preview_dir());
     }
 
     /// When a report was last sent (unix s).
     pub fn last_sent(&self) -> Option<u64> {
         self.load_state().last_sent
+    }
+
+    /// No request before this (unix s; 0 = none): unreachable server or `429`.
+    #[cfg(test)]
+    pub fn not_before(&self) -> u64 {
+        self.load_state().not_before
+    }
+
+    /// When the next pending server delete is due (`None` = none pending).
+    #[cfg(test)]
+    pub fn next_delete_try(&self) -> Option<u64> {
+        self.load_deletes().iter().map(|d| d.next_try).min()
     }
 
     // ── Manual previews ─────────────────────────────────────────────────────
@@ -358,26 +437,36 @@ impl Queue {
         if state.not_before > now {
             return sum;
         }
-        if let Flow::Stop = self.retry_deletes(t, &cfg.endpoint, &state.pending_deletes, now) {
-            return sum;
-        }
+        self.retry_deletes(t, &cfg.endpoint, now);
         {
             let _g = self.guard();
             self.adopt_orphans(now);
             sum.dropped += self.enforce_caps_locked();
         }
-        let Some(id) = identity::load(&self.root) else { return sum };
+        let id = match identity::load(&self.root) {
+            Some(id) => id,
+            // Consent is on but creating the identity failed back then: try again.
+            None if cfg.consent => match identity::load_or_create(&self.root) {
+                Ok(id) => id,
+                Err(e) => {
+                    log::warn!("diagnostics: identity not created: {e:#}");
+                    return sum;
+                }
+            },
+            None => return sum,
+        };
         if state.auth_blocked_install.as_deref() == Some(id.install_id.as_str()) {
             return sum;
         }
         let client = ApiClient::new(t, &cfg.endpoint, &id);
+        let cancelled = || self.generation() != gen;
         let due: Vec<(PathBuf, Sidecar)> =
             self.items().into_iter().filter(|(_, s)| (cfg.consent || s.manual) && s.next_try <= now).collect();
 
         // Within the de-dup window: one seen-again per key, counting reports.
         let mut seen: BTreeMap<(String, String), Vec<PathBuf>> = BTreeMap::new();
         for (zip, side) in due {
-            if self.generation() != gen {
+            if cancelled() {
                 return sum;
             }
             let key = ledger_key(&side);
@@ -395,17 +484,21 @@ impl Queue {
                     continue;
                 }
             };
+            // The zip carries no install id; the request names the current one.
             manifest.install_id = id.install_id.clone();
-            match client.upload(&manifest, bytes) {
+            match client.upload(&manifest, bytes, &cancelled) {
                 Ok(report_id) => {
                     let _g = self.guard();
-                    if self.generation() != gen {
+                    if cancelled() {
                         return sum;
                     }
                     log::info!("diagnostics: report {} sent as {report_id}", file_name(&zip));
                     Self::remove_item(&zip);
                     self.record_sent(&key, now);
-                    self.update_state(|s| s.last_sent = Some(now));
+                    self.update_state(|s| {
+                        s.last_sent = Some(now);
+                        s.offline_attempts = 0;
+                    });
                     sum.sent += 1;
                 }
                 Err(e) => {
@@ -416,17 +509,20 @@ impl Queue {
             }
         }
         for ((fingerprint, app_version), zips) in seen {
-            if self.generation() != gen {
+            if cancelled() {
                 return sum;
             }
             match client.seen_again(&fingerprint, &app_version, zips.len() as u32) {
                 Ok(()) => {
                     let _g = self.guard();
-                    if self.generation() != gen {
+                    if cancelled() {
                         return sum;
                     }
                     zips.iter().for_each(|z| Self::remove_item(z));
-                    self.update_state(|s| s.last_sent = Some(now));
+                    self.update_state(|s| {
+                        s.last_sent = Some(now);
+                        s.offline_attempts = 0;
+                    });
                     sum.seen_again += 1;
                 }
                 Err(e) => {
@@ -446,21 +542,33 @@ impl Queue {
         }
         let names: Vec<String> = zips.iter().map(|z| file_name(z)).collect();
         match e.disposition() {
-            Disposition::Retry => {
-                log::info!("diagnostics: upload failed, will retry ({}): {e}", names.join(", "));
-                let mut wait_until = now + BACKOFF_MIN_S;
-                for z in zips {
-                    if let Some(mut s) = read_json::<Sidecar>(&sidecar_path(z)) {
-                        s.attempts = s.attempts.saturating_add(1);
-                        s.next_try = now + backoff_s(s.attempts);
-                        wait_until = wait_until.max(s.next_try);
-                        write_json(&sidecar_path(z), &s);
-                    }
-                }
-                // The server is unreachable: the whole queue waits.
-                self.update_state(|s| s.not_before = wait_until);
+            Disposition::Cancelled => Flow::Stop,
+            Disposition::Unreachable => {
+                // The whole queue waits; reports keep their attempt counts.
+                let mut st = self.load_state();
+                st.offline_attempts = st.offline_attempts.saturating_add(1);
+                st.not_before = now + backoff_s(st.offline_attempts);
+                log::info!("diagnostics: server unreachable, next try in {} s: {e}", st.not_before - now);
+                self.save_state(&st);
                 sum.retry += 1;
                 Flow::Stop
+            }
+            Disposition::Retry => {
+                for z in zips {
+                    let Some(mut s) = read_json::<Sidecar>(&sidecar_path(z)) else { continue };
+                    s.attempts = s.attempts.saturating_add(1);
+                    if s.attempts >= MAX_ATTEMPTS {
+                        log::warn!("diagnostics: {} failed {} times, dropped: {e}", file_name(z), s.attempts);
+                        Self::remove_item(z);
+                        sum.dropped += 1;
+                    } else {
+                        s.next_try = now + backoff_s(s.attempts);
+                        log::info!("diagnostics: {} failed (attempt {}), will retry: {e}", file_name(z), s.attempts);
+                        write_json(&sidecar_path(z), &s);
+                        sum.retry += 1;
+                    }
+                }
+                Flow::Continue
             }
             Disposition::Drop => {
                 log::warn!("diagnostics: report rejected, dropped ({}): {e}", names.join(", "));
@@ -491,46 +599,51 @@ impl Queue {
         }
     }
 
-    /// Delete server data for identities whose delete did not get through.
-    fn retry_deletes(&self, t: &dyn Transport, endpoint: &str, pending: &[Identity], now: u64) -> Flow {
-        for old in pending {
-            match delete_outcome(ApiClient::new(t, endpoint, old).delete_install()) {
-                Ok(()) => {
-                    let _g = self.guard();
-                    self.update_state(|s| s.pending_deletes.retain(|i| i != old));
-                    log::info!("diagnostics: queued delete done");
-                }
-                Err(wait) => {
-                    let _g = self.guard();
-                    self.update_state(|s| s.not_before = now + wait);
-                    return Flow::Stop;
-                }
-            }
+    /// Retry due server deletes; each failure backs off that delete (1 min doubling to 1 h).
+    fn retry_deletes(&self, t: &dyn Transport, endpoint: &str, now: u64) {
+        let due: Vec<PendingDelete> = self.load_deletes().into_iter().filter(|d| d.next_try <= now).collect();
+        for d in due {
+            let result = delete_outcome(ApiClient::new(t, endpoint, &d.identity).delete_install());
+            self.record_delete_result(&d.identity, result, now);
         }
-        Flow::Continue
     }
 
-    /// "Delete my data": clear the queue, ledger and send state, rotate the
-    /// identity, then delete on the server with the old secret (queued for
-    /// later passes when that fails). Blocking (network).
-    pub fn delete_my_data(&self, t: &dyn Transport, endpoint: &str) -> DeleteOutcome {
+    fn record_delete_result(&self, old: &Identity, result: Result<(), Option<u64>>, now: u64) {
+        let _g = self.guard();
+        match result {
+            Ok(()) => {
+                self.update_delete(&old.install_id, |d, i| {
+                    d.remove(i);
+                });
+                log::info!("diagnostics: server data deleted");
+            }
+            Err(wait) => self.update_delete(&old.install_id, |d, i| {
+                d[i].attempts = d[i].attempts.saturating_add(1);
+                d[i].next_try = now + wait.unwrap_or_else(|| backoff_s(d[i].attempts));
+            }),
+        }
+    }
+
+    /// "Delete my data": remember the old identity for deletion, clear the
+    /// queue, previews, ledger and send state, rotate the identity, then delete
+    /// on the server with the old secret (retried on later passes when that
+    /// fails). Blocking (network).
+    pub fn delete_my_data(&self, t: &dyn Transport, endpoint: &str, now: u64) -> DeleteOutcome {
         let old = {
             let _g = self.guard();
             self.clear_locked();
             let _ = std::fs::remove_file(self.ledger_path());
             let old = identity::load(&self.root);
-            let mut state = self.load_state();
-            state.last_sent = None;
-            state.not_before = 0;
-            state.auth_blocked_install = None;
             if let Some(old) = &old {
+                // Persisted before rotating, so a crash in between still deletes later.
+                let mut d = self.load_deletes();
+                d.push(PendingDelete { identity: old.clone(), attempts: 0, next_try: 0 });
+                self.save_deletes(&d);
                 if let Err(e) = identity::rotate(&self.root) {
                     log::warn!("diagnostics: identity not rotated: {e:#}");
                 }
-                // Remembered before the request, so a crash mid-way still deletes later.
-                state.pending_deletes.push(old.clone());
             }
-            self.save_state(&state);
+            self.save_state(&UploadState::default());
             old
         };
         let Some(old) = old else { return DeleteOutcome::NothingToDelete };
@@ -538,20 +651,20 @@ impl Queue {
             return DeleteOutcome::Queued;
         }
         let result = delete_outcome(ApiClient::new(t, endpoint, &old).delete_install());
-        let _g = self.guard();
-        match result {
-            Ok(()) => {
-                self.update_state(|s| s.pending_deletes.retain(|i| *i != old));
-                DeleteOutcome::Deleted
-            }
-            Err(_) => DeleteOutcome::Queued,
+        let done = result.is_ok();
+        self.record_delete_result(&old, result, now);
+        if done {
+            DeleteOutcome::Deleted
+        } else {
+            DeleteOutcome::Queued
         }
     }
 }
 
 /// A delete result: done (including "nothing there": 404, 410, or 401 for a
-/// secret the server never registered), or the seconds to wait before retrying.
-fn delete_outcome(r: Result<(), ClientError>) -> Result<(), u64> {
+/// secret the server never registered), or retry later (`Some(s)` after a `429`,
+/// `None` = normal backoff).
+fn delete_outcome(r: Result<(), ClientError>) -> Result<(), Option<u64>> {
     match r {
         Ok(()) => Ok(()),
         Err(e) => match e.disposition() {
@@ -559,11 +672,11 @@ fn delete_outcome(r: Result<(), ClientError>) -> Result<(), u64> {
                 log::info!("diagnostics: nothing to delete on the server: {e}");
                 Ok(())
             }
-            Disposition::Retry => {
+            Disposition::RateLimited(s) => Err(Some(s as u64)),
+            Disposition::Unreachable | Disposition::Retry | Disposition::Cancelled => {
                 log::info!("diagnostics: delete failed, will retry: {e}");
-                Err(BACKOFF_MIN_S)
+                Err(None)
             }
-            Disposition::RateLimited(s) => Err(s as u64),
         },
     }
 }
@@ -594,18 +707,20 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
-/// Write via a temp file and rename; failures are logged (diagnostics never fail the app).
+/// Write via a temp file and rename (never a half-written file).
+fn try_write_json<T: Serialize>(path: &Path, v: &T) -> anyhow::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(v)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// [`try_write_json`], failures logged (diagnostics never fail the app).
 fn write_json<T: Serialize>(path: &Path, v: &T) {
-    let write = || -> anyhow::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(v)?)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
-    };
-    if let Err(e) = write() {
+    if let Err(e) = try_write_json(path, v) {
         log::warn!("diagnostics: cannot write {}: {e:#}", path.display());
     }
 }

@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { open as openUrl } from "@tauri-apps/plugin-shell";
 import { PRIVACY_URL } from "../diagnostics";
@@ -10,11 +11,14 @@ interface Props {
 
 /** One-time diagnostics consent, shown when the user never answered. */
 export function ConsentModal({ open, onAnswer }: Props) {
+  // Initial focus on Not now: Enter must never turn diagnostics on by accident.
+  const notNow = useRef<HTMLButtonElement>(null);
   return (
     <Dialog.Root open={open} onOpenChange={o => { if (!o) onAnswer(false); }}>
       <Dialog.Portal>
         <Dialog.Overlay className="sheet-overlay confirm-overlay" />
-        <Dialog.Content className="confirm consent">
+        <Dialog.Content className="confirm consent"
+          onOpenAutoFocus={e => { e.preventDefault(); notNow.current?.focus(); }}>
           <Dialog.Title className="confirm-title">Help fix problems automatically?</Dialog.Title>
           <Dialog.Description asChild>
             <div className="confirm-text">
@@ -38,8 +42,8 @@ export function ConsentModal({ open, onAnswer }: Props) {
             </div>
           </Dialog.Description>
           <div className="confirm-actions">
-            <button type="button" className="btn" onClick={() => onAnswer(false)}>Not now</button>
-            <button type="button" className="btn btn-primary" autoFocus onClick={() => onAnswer(true)}>Turn on</button>
+            <button type="button" className="btn" ref={notNow} onClick={() => onAnswer(false)}>Not now</button>
+            <button type="button" className="btn btn-primary" onClick={() => onAnswer(true)}>Turn on</button>
           </div>
         </Dialog.Content>
       </Dialog.Portal>

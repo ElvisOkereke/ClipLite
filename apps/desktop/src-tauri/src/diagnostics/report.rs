@@ -52,8 +52,6 @@ impl Default for Limits {
 pub struct ReportCtx {
     /// Where the zip goes (`app_dir()/reports/pending`).
     pub out_dir: PathBuf,
-    /// Empty until the install has an id (diagnostics consent).
-    pub install_id: String,
     pub app_version: String,
     pub git_sha: String,
     pub system: SystemInfo,
@@ -112,7 +110,8 @@ pub fn build(trigger: Trigger, ctx: &ReportCtx) -> anyhow::Result<PathBuf> {
     let manifest = ReportManifest {
         schema_version: SCHEMA_VERSION,
         report_local_id: local_id.clone(),
-        install_id: ctx.install_id.clone(),
+        // Never in the zip: the upload request names the install (it may rotate).
+        install_id: String::new(),
         app_version: ctx.app_version.clone(),
         git_sha: ctx.git_sha.clone(),
         created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
