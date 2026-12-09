@@ -188,18 +188,17 @@ fn fire_event(app: &AppHandle, ev: DiagEvent) -> Option<Trigger> {
 /// Build a report for `trigger` on a background thread and queue it (errors
 /// are logged). Nothing is built without diagnostics consent.
 fn spawn_report(app: &AppHandle, trigger: Trigger, error: Option<String>, previous_tail: bool) {
-    let consent = crate::commands::settings_of(app).diagnostics_consent;
-    if !queue::should_build(consent, false) {
+    // The generation is taken before consent is read: turning diagnostics off
+    // (or deleting data) from then on discards this report.
+    let Some(generation) = queue().build_ticket(|| crate::commands::settings_of(app).diagnostics_consent) else {
         log::info!("diagnostics: {:?} trigger, no report (diagnostics are off)", trigger.kind);
         if trigger.kind == TriggerKind::Crash {
             // Not reported later either: crashes from before consent stay local.
             crash::mark_reported(&app_dir(), &crash::pending_records(&app_dir()));
         }
         return;
-    }
+    };
     let app = app.clone();
-    // Turning diagnostics off (or deleting data) from here on discards this report.
-    let generation = queue().generation();
     let spawned = std::thread::Builder::new().name("diag-report".into()).spawn(move || {
         let _one_at_a_time = BUILD.lock().unwrap_or_else(|e| e.into_inner());
         let kind = trigger.kind;

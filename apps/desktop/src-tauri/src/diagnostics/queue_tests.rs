@@ -224,7 +224,7 @@ fn upload_flow_sends_bearer_hash_and_upload_headers() {
     assert!(reqs[1].headers.contains(&("x-signed-length".to_string(), size.to_string())), "{:?}", reqs[1].headers);
     assert_eq!(reqs[1].body.len() as u64, size);
     assert_eq!(reqs[1].timeout, Some(put_timeout(size)), "the PUT's timeout scales with its size");
-    assert_eq!(reqs[0].timeout, None, "API calls use the client's 10 s timeout");
+    assert_eq!(reqs[0].timeout, None, "API calls use the client's 20 s timeout");
     assert!(bearer_of(&reqs[1]).is_none(), "the secret never goes to the bucket");
     assert_eq!(reqs[2].url, format!("{BASE}/v1/reports/rep-1/complete"));
     assert_eq!(bearer_of(&reqs[2]).as_deref(), Some(want.as_str()));
@@ -648,4 +648,24 @@ fn identity_created_by_pass_when_consented() {
     let on = UploadConfig { consent: true, endpoint: BASE.into() };
     assert_eq!(q.process(&fake, &on, T0).sent, 1);
     assert!(identity::load(&root).is_some());
+}
+
+#[test]
+fn build_ticket_takes_generation_before_consent() {
+    let root = tmp_root("ticket");
+    let q = Queue::new(&root);
+    assert_eq!(q.build_ticket(|| None), None);
+    assert_eq!(q.build_ticket(|| Some(false)), None);
+    assert_eq!(q.build_ticket(|| Some(true)), Some(q.generation()));
+    // Consent turned off right after it was read as on: the clear bumps the
+    // generation, so the build that follows is discarded.
+    let q2 = q.clone();
+    let ticket = q.build_ticket(|| {
+        q2.clear();
+        Some(true)
+    });
+    let ticket = ticket.expect("consent was on when read");
+    let p = write_report(&q, 1, &manifest("raced", "1.0.0"), 0);
+    assert!(!q.enqueue_built(&p, ticket, T0).unwrap());
+    assert!(q.items().is_empty());
 }

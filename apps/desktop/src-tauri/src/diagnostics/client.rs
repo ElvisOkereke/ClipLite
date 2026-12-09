@@ -6,7 +6,7 @@
 //! `Authorization: Bearer <install_secret>`; the bucket PUT never does.
 //!
 //! All I/O goes through [`Transport`] so the queue logic is tested with a fake.
-//! The real [`HttpTransport`] is blocking (10 s connect timeout, 10 s per API
+//! The real [`HttpTransport`] is blocking (10 s connect timeout, 20 s per API
 //! call, [`put_timeout`] for the bundle) and only ever runs on the diagnostics
 //! uploader thread or a dedicated command thread, never the UI thread.
 use std::time::Duration;
@@ -18,8 +18,11 @@ use cliplite_diag::{
 
 use super::identity::Identity;
 
-/// Connect timeout, and the whole-request timeout of API calls.
+/// Connect timeout (and the base of the bundle PUT's timeout).
 pub const TIMEOUT: Duration = Duration::from_secs(10);
+/// Whole-request timeout of API calls; longer than [`TIMEOUT`], so a server
+/// that accepts connections but never answers is told apart from a slow connect.
+pub const API_TIMEOUT: Duration = Duration::from_secs(20);
 /// Slowest upload speed the bundle PUT allows for (bytes per second).
 pub const MIN_UPLOAD_BYTES_PER_S: u64 = 64 * 1024;
 /// Wait after a `429` without `retry_after_s`.
@@ -43,7 +46,7 @@ pub struct HttpRequest {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
-    /// Whole-request timeout; `None` = the client's 10 s.
+    /// Whole-request timeout; `None` = the client's [`API_TIMEOUT`].
     pub timeout: Option<Duration>,
 }
 
@@ -142,19 +145,36 @@ impl std::fmt::Display for ClientError {
 
 /// Is uploading configured? Needs an `https://` endpoint; plain `http://` only
 /// for `localhost` / `127.0.0.1` (development). Empty disables uploading.
+/// No credentials in the URL (`user:pw@host`): they would hide the real host.
 pub fn upload_enabled(endpoint: &str) -> bool {
-    let e = endpoint.trim().to_ascii_lowercase();
-    if let Some(rest) = e.strip_prefix("https://") {
-        return !rest.is_empty() && !rest.starts_with('/');
+    let Ok(url) = reqwest::Url::parse(endpoint.trim()) else { return false };
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
     }
-    if let Some(rest) = e.strip_prefix("http://") {
-        for host in ["localhost", "127.0.0.1"] {
-            if let Some(after) = rest.strip_prefix(host) {
-                return after.is_empty() || after.starts_with(':') || after.starts_with('/');
-            }
-        }
+    match (url.scheme(), url.host_str()) {
+        ("https", Some(host)) => !host.is_empty(),
+        ("http", Some(host)) => host == "localhost" || host == "127.0.0.1",
+        _ => false,
     }
-    false
+}
+
+/// How a request without an HTTP response failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorKind {
+    Unreachable,
+    Failed,
+}
+
+/// Classify a transport error: connect failures, and API calls that time out
+/// before any response, mean the server is unreachable. A bundle PUT timing out
+/// (`upload`) is a slow upload of that report; errors after a response arrived
+/// (reading the body) are failures of that request.
+pub fn classify_error(is_connect: bool, is_timeout: bool, response_received: bool, upload: bool) -> ErrorKind {
+    if is_connect || (is_timeout && !response_received && !upload) {
+        ErrorKind::Unreachable
+    } else {
+        ErrorKind::Failed
+    }
 }
 
 /// The API for one install identity at one endpoint.
@@ -275,7 +295,7 @@ pub struct HttpTransport {
 impl HttpTransport {
     pub fn new() -> anyhow::Result<Self> {
         let client = reqwest::blocking::Client::builder()
-            .timeout(TIMEOUT)
+            .timeout(API_TIMEOUT)
             .connect_timeout(TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("ClipLite/", env!("CARGO_PKG_VERSION")))
@@ -284,13 +304,12 @@ impl HttpTransport {
     }
 }
 
-fn transport_error(e: reqwest::Error) -> TransportError {
-    let connect = e.is_connect();
+fn transport_error(e: reqwest::Error, response_received: bool, upload: bool) -> TransportError {
+    let kind = classify_error(e.is_connect(), e.is_timeout(), response_received, upload);
     let msg = e.without_url().to_string();
-    if connect {
-        TransportError::Unreachable(msg)
-    } else {
-        TransportError::Failed(msg)
+    match kind {
+        ErrorKind::Unreachable => TransportError::Unreachable(msg),
+        ErrorKind::Failed => TransportError::Failed(msg),
     }
 }
 
@@ -308,14 +327,15 @@ impl Transport for HttpTransport {
         if let Some(t) = req.timeout {
             b = b.timeout(t);
         }
-        let resp = b.body(req.body).send().map_err(transport_error)?;
+        let upload = req.method == Method::Put;
+        let resp = b.body(req.body).send().map_err(|e| transport_error(e, false, upload))?;
         let status = resp.status().as_u16();
         let retry_after = resp
             .headers()
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u32>().ok());
-        let body = resp.bytes().map_err(transport_error)?.to_vec();
+        let body = resp.bytes().map_err(|e| transport_error(e, true, upload))?.to_vec();
         Ok(HttpResponse { status, retry_after, body })
     }
 }
@@ -353,6 +373,29 @@ mod tests {
                     "ftp://diag.example", "diag.example", "https://"] {
             assert!(!upload_enabled(bad), "{bad}");
         }
+        // Userinfo tricks: the real host is evil.example.
+        for bad in ["http://localhost:1@evil.example", "http://localhost@evil.example", "http://127.0.0.1:80@evil.example/x",
+                    "http://user:pw@localhost", "http://user@127.0.0.1:3000", "https://user:pw@diag.example"] {
+            assert!(!upload_enabled(bad), "{bad}");
+        }
+        assert!(upload_enabled("http://LOCALHOST:8080/v1"));
+    }
+
+    #[test]
+    fn timeout_before_any_response_means_unreachable() {
+        use ErrorKind::*;
+        // Connect failures: unreachable.
+        assert_eq!(classify_error(true, false, false, false), Unreachable);
+        assert_eq!(classify_error(true, true, false, true), Unreachable);
+        // A hanging API call (connected, nothing back within 20 s): unreachable.
+        assert_eq!(classify_error(false, true, false, false), Unreachable);
+        // A bundle PUT timing out is a slow upload of that report, not a dead server.
+        assert_eq!(classify_error(false, true, false, true), Failed);
+        // Anything after a response arrived, or a non-timeout error: that request failed.
+        assert_eq!(classify_error(false, true, true, false), Failed);
+        assert_eq!(classify_error(false, false, false, false), Failed);
+        assert!(API_TIMEOUT > TIMEOUT, "the API total timeout must exceed the connect timeout");
+        assert_eq!(API_TIMEOUT, Duration::from_secs(20));
     }
 
     #[test]
