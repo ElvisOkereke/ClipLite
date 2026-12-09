@@ -37,6 +37,17 @@ pub async fn lock_install(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Opt
     Ok(r.map(row))
 }
 
+/// Share-locks the install row (`FOR SHARE`): it cannot be deleted until the transaction
+/// ends, while other readers still get through.
+pub async fn share_lock_install(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Option<InstallRow>> {
+    let r =
+        sqlx::query("SELECT id, secret_hash, deleted_at IS NOT NULL AS deleted FROM installs WHERE id = $1 FOR SHARE")
+            .bind(id)
+            .fetch_optional(conn)
+            .await?;
+    Ok(r.map(row))
+}
+
 /// Registers the install with `secret_hash` if it is new, then locks and verifies it:
 /// deleted → 410, other hash → 401.
 pub async fn register_or_verify(conn: &mut PgConnection, id: Uuid, secret_hash: &str) -> AppResult<InstallRow> {

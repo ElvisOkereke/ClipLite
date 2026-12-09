@@ -1,12 +1,15 @@
 //! Bearer install secrets and client addresses.
 
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::request::Parts;
 use axum::http::HeaderMap;
 use sha2::{Digest, Sha256};
+
+use crate::ratelimit::ip_key;
+use crate::AppState;
 
 /// The secret from `Authorization: Bearer <secret>`, if well-formed.
 pub fn bearer_secret(headers: &HeaderMap) -> Option<&str> {
@@ -40,29 +43,38 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// The client address for per-IP limits: Fly's proxy sets (and overwrites) `Fly-Client-IP`;
-/// without it, the TCP peer address.
-pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
-    let fly = headers
-        .get("fly-client-ip")
+/// The per-IP limiter key ([`crate::ratelimit::ip_key`]) of the client.
+///
+/// `Fly-Client-IP` is trusted only when the TCP peer is Fly's proxy on the private
+/// network (`fdaa::/16`), or when `trust_header` is set (`TRUST_FLY_CLIENT_IP=true`).
+/// Otherwise anyone could pick their own key by sending the header.
+pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>, trust_header: bool) -> String {
+    let from_fly = peer.is_some_and(|p| is_fly_private(p.ip()));
+    let header = (trust_header || from_fly)
+        .then(|| headers.get("fly-client-ip"))
+        .flatten()
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<std::net::IpAddr>().ok());
-    match (fly, peer) {
-        (Some(ip), _) => ip.to_string(),
-        (None, Some(p)) => p.ip().to_string(),
-        (None, None) => "unknown".to_string(),
+        .and_then(|v| v.trim().parse::<IpAddr>().ok());
+    match header.or(peer.map(|p| p.ip())) {
+        Some(ip) => ip_key(ip),
+        None => "unknown".to_string(),
     }
+}
+
+/// Fly's 6PN private network, `fdaa::/16`.
+fn is_fly_private(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(v6) if v6.segments()[0] == 0xfdaa)
 }
 
 /// Extractor for [`client_ip`].
 pub struct ClientIp(pub String);
 
-impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
+impl FromRequestParts<AppState> for ClientIp {
     type Rejection = Infallible;
 
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Infallible> {
         let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
-        Ok(ClientIp(client_ip(&parts.headers, peer)))
+        Ok(ClientIp(client_ip(&parts.headers, peer, state.trust_fly_client_ip)))
     }
 }
 
@@ -106,11 +118,26 @@ mod tests {
     }
 
     #[test]
-    fn client_ip_prefers_fly_header() {
-        let peer: SocketAddr = "10.0.0.1:5000".parse().unwrap();
-        assert_eq!(client_ip(&h(&[("fly-client-ip", "203.0.113.9")]), Some(peer)), "203.0.113.9");
-        assert_eq!(client_ip(&h(&[]), Some(peer)), "10.0.0.1");
-        assert_eq!(client_ip(&h(&[("fly-client-ip", "garbage")]), Some(peer)), "10.0.0.1");
-        assert_eq!(client_ip(&h(&[]), None), "unknown");
+    fn fly_header_is_ignored_from_an_untrusted_peer() {
+        let peer: SocketAddr = "198.51.100.7:5000".parse().unwrap();
+        assert_eq!(client_ip(&h(&[("fly-client-ip", "203.0.113.9")]), Some(peer), false), "198.51.100.7");
+        assert_eq!(client_ip(&h(&[("fly-client-ip", "203.0.113.9")]), None, false), "unknown");
+        assert_eq!(client_ip(&h(&[]), None, false), "unknown");
+    }
+
+    #[test]
+    fn fly_header_is_trusted_from_the_fly_private_network() {
+        let fly_proxy: SocketAddr = "[fdaa:0:1:a7b:1::2]:5000".parse().unwrap();
+        assert_eq!(client_ip(&h(&[("fly-client-ip", "203.0.113.9")]), Some(fly_proxy), false), "203.0.113.9");
+        assert_eq!(client_ip(&h(&[("fly-client-ip", "garbage")]), Some(fly_proxy), false), "fdaa:0:1:a7b::/64");
+        let not_fly: SocketAddr = "[fdab::1]:5000".parse().unwrap();
+        assert_eq!(client_ip(&h(&[("fly-client-ip", "203.0.113.9")]), Some(not_fly), false), "fdab::/64");
+    }
+
+    #[test]
+    fn fly_header_is_trusted_with_the_env_flag() {
+        let peer: SocketAddr = "198.51.100.7:5000".parse().unwrap();
+        assert_eq!(client_ip(&h(&[("fly-client-ip", "203.0.113.9")]), Some(peer), true), "203.0.113.9");
+        assert_eq!(client_ip(&h(&[("fly-client-ip", "2001:db8:1:2::9")]), None, true), "2001:db8:1:2::/64");
     }
 }

@@ -61,6 +61,11 @@ Untick **Send diagnostics automatically** in **Settings → Diagnostics**. No mo
 
 **Settings → Diagnostics → Delete my data** deletes everything the server holds for your install, deletes reports waiting on your PC, turns diagnostics off, and gives your install a new random id. If you're offline at that moment, ClipLite deletes the server data as soon as it can reach the server again.
 
+Two small things remain after a delete:
+
+- The server keeps the old random install id and a one-way hash of its secret, marked as deleted, so that late requests from the old install (for example a report that was still uploading) are refused instead of being stored again. Neither is personal data: both are random and say nothing about you or your PC.
+- Report files are removed right away in normal operation, but if storage cleanup fails at that moment, a file can stay in private storage for up to about 25 hours until the hourly cleanup removes it.
+
 ## Questions
 
 Open an issue on GitHub: <https://github.com/ElvisOkereke/ClipLite/issues>. Please don't paste a report into a public issue.

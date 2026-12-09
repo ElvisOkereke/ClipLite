@@ -75,6 +75,17 @@ impl S3Storage {
     }
 }
 
+/// A `Last-Modified` header; missing or unparsable means the epoch, so the reaper
+/// treats the object as old rather than forever new.
+fn http_date(v: Option<&str>) -> DateTime<Utc> {
+    v.and_then(|v| DateTime::parse_from_rfc2822(v).ok()).map_or(DateTime::<Utc>::UNIX_EPOCH, |d| d.with_timezone(&Utc))
+}
+
+/// A ListObjectsV2 `LastModified`; same fallback as [`http_date`].
+fn list_date(v: Option<&str>) -> DateTime<Utc> {
+    v.and_then(|v| DateTime::parse_from_rfc3339(v).ok()).map_or(DateTime::<Utc>::UNIX_EPOCH, |d| d.with_timezone(&Utc))
+}
+
 fn status_error(what: &str, status: reqwest::StatusCode) -> anyhow::Error {
     anyhow!("{what}: bucket returned HTTP {status}")
 }
@@ -105,12 +116,7 @@ impl Storage for S3Storage {
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.parse().ok())
                     .context("HEAD object: no content-length")?;
-                let last_modified = h
-                    .get(reqwest::header::LAST_MODIFIED)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| DateTime::parse_from_rfc2822(v).ok())
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(Utc::now);
+                let last_modified = http_date(h.get(reqwest::header::LAST_MODIFIED).and_then(|v| v.to_str().ok()));
                 Ok(Some(ObjectInfo { key: key.to_string(), size, last_modified }))
             }
             reqwest::StatusCode::NOT_FOUND => Ok(None),
@@ -174,12 +180,7 @@ impl Storage for S3Storage {
             let parsed = rusty_s3::actions::ListObjectsV2::parse_response(&text)
                 .map_err(|e| anyhow!("LIST objects: unreadable response: {e}"))?;
             for c in parsed.contents {
-                let last_modified = c
-                    .last_modified
-                    .as_deref()
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(Utc::now);
+                let last_modified = list_date(c.last_modified.as_deref());
                 out.push(ObjectInfo { key: c.key, size: c.size.unwrap_or(0), last_modified });
             }
             match parsed.next_continuation_token {
@@ -314,6 +315,17 @@ impl Storage for MemoryStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unparsable_dates_fall_back_to_the_epoch() {
+        // So the reaper treats such objects as old and can collect them.
+        assert_eq!(http_date(None), DateTime::<Utc>::UNIX_EPOCH);
+        assert_eq!(http_date(Some("yesterday-ish")), DateTime::<Utc>::UNIX_EPOCH);
+        assert_eq!(list_date(Some("not a date")), DateTime::<Utc>::UNIX_EPOCH);
+        assert_eq!(list_date(None), DateTime::<Utc>::UNIX_EPOCH);
+        assert_eq!(http_date(Some("Wed, 09 Dec 2026 12:00:00 GMT")).to_rfc3339(), "2026-12-09T12:00:00+00:00");
+        assert_eq!(list_date(Some("2026-12-09T12:00:00.000Z")).to_rfc3339(), "2026-12-09T12:00:00+00:00");
+    }
 
     fn s3() -> S3Storage {
         S3Storage::new(

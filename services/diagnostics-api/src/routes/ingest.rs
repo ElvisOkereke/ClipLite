@@ -16,7 +16,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::auth::{bearer_secret, constant_time_eq, is_valid_hash, secret_hash, ClientIp};
-use crate::db::{find_install, is_deleted_secret, lock_install, register_or_verify, verify};
+use crate::db::{find_install, is_deleted_secret, lock_install, register_or_verify, share_lock_install, verify};
 use crate::error::{AppError, AppResult};
 use crate::grouping::{is_valid_fingerprint, refresh_counts, server_fingerprint, title, upsert_group};
 use crate::{bundle, AppState, MAX_BUNDLE_BYTES, MAX_MANIFEST_BYTES, UPLOAD_URL_EXPIRY};
@@ -25,7 +25,9 @@ use crate::{bundle, AppState, MAX_BUNDLE_BYTES, MAX_MANIFEST_BYTES, UPLOAD_URL_E
 const MAX_CREATE_BODY: usize = MAX_MANIFEST_BYTES + 4 * 1024;
 const MAX_SEEN_AGAIN_BODY: usize = 4 * 1024;
 const MAX_SHORT_FIELD: usize = 64;
-const MAX_SEEN_COUNT: u32 = 10_000;
+/// Most occurrences one seen-again may report, and most stored per (install,
+/// fingerprint, app version).
+const MAX_SEEN_COUNT: u32 = 1000;
 
 fn limit_ip(state: &AppState, ip: &str) -> AppResult<()> {
     state.limiter.per_ip.check(&ip.to_string()).map_err(AppError::rate_limited)
@@ -33,6 +35,10 @@ fn limit_ip(state: &AppState, ip: &str) -> AppResult<()> {
 
 fn limit_install(state: &AppState, id: Uuid) -> AppResult<()> {
     state.limiter.per_install.check(&id).map_err(AppError::rate_limited)
+}
+
+fn limit_global_create(state: &AppState) -> AppResult<()> {
+    state.limiter.global_create.check(&()).map_err(AppError::rate_limited)
 }
 
 /// The SHA-256 of the bearer secret; the secret itself goes no further.
@@ -48,9 +54,13 @@ fn invalid(message: impl Into<String>) -> AppError {
     AppError::bad_request("invalid_request", message)
 }
 
-fn short_field(name: &str, v: &str) -> AppResult<()> {
-    if v.trim().is_empty() || v.len() > MAX_SHORT_FIELD {
-        return Err(invalid(format!("{name} must be 1-{MAX_SHORT_FIELD} bytes")));
+/// `app_version` / `git_sha`: 1-64 characters from `[A-Za-z0-9._+-]`.
+fn version_field(name: &str, v: &str) -> AppResult<()> {
+    let ok = !v.is_empty()
+        && v.len() <= MAX_SHORT_FIELD
+        && v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'));
+    if !ok {
+        return Err(invalid(format!("{name} must be 1-{MAX_SHORT_FIELD} characters from [A-Za-z0-9._+-]")));
     }
     Ok(())
 }
@@ -110,9 +120,9 @@ pub async fn create_report(
     }
     let m = &req.manifest;
     let install_id = parse_install_id(&m.install_id)?;
-    short_field("app_version", &m.app_version)?;
-    short_field("git_sha", &m.git_sha)?;
-    limit_install(&state, install_id)?;
+    version_field("app_version", &m.app_version)?;
+    version_field("git_sha", &m.git_sha)?;
+    limit_global_create(&state)?;
 
     // Never trust a client fingerprint: computed here from the inputs.
     let (fp_version, fingerprint) = server_fingerprint(&m.fingerprint_inputs);
@@ -129,6 +139,9 @@ pub async fn create_report(
     let key = upload_key(install_id, report_id);
     let mut tx = state.db.begin().await?;
     register_or_verify(&mut tx, install_id, &hash).await?;
+    // Only after the secret is verified, so a stranger cannot spend this install's budget
+    // (on 429 the transaction rolls back, including a first registration).
+    limit_install(&state, install_id)?;
     let group_id = upsert_group(&mut tx, fp_version, &fingerprint, &title(&title_inputs)).await?;
     sqlx::query(
         "INSERT INTO reports (id, install_id, group_id, app_version, git_sha, trigger, manifest, object_key,
@@ -159,16 +172,11 @@ pub async fn create_report(
     }))
 }
 
-/// Drops a pending report that can never complete, with its object.
-async fn discard(state: &AppState, report_id: Uuid, key: &str) -> AppResult<()> {
-    sqlx::query("DELETE FROM reports WHERE id = $1 AND state = 'pending'").bind(report_id).execute(&state.db).await?;
-    if let Err(e) = state.storage.delete(key).await {
-        tracing::warn!(report = %report_id, "could not delete a rejected upload (the reaper will): {e:#}");
-    }
-    Ok(())
-}
-
 /// `POST /v1/reports/{id}/complete`
+///
+/// Runs under a scan slot ([`AppState::scan_permits`]) and holds the report row lock
+/// (`FOR UPDATE`, after a share lock on the install, the same order as delete) from the
+/// state check to the final update, so a second complete waits and then sees `complete`.
 pub async fn complete_report(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
@@ -179,37 +187,74 @@ pub async fn complete_report(
     let hash = bearer_hash(&headers)?;
     let report_id = Uuid::parse_str(&id).map_err(|_| AppError::not_found("report"))?;
 
-    let mut conn = state.db.acquire().await?;
-    let row = sqlx::query("SELECT install_id, state, object_key, bundle_bytes FROM reports WHERE id = $1")
+    let install_id: Uuid = {
+        let mut conn = state.db.acquire().await?;
+        let install: Option<Uuid> = sqlx::query_scalar("SELECT install_id FROM reports WHERE id = $1")
+            .bind(report_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        let Some(install_id) = install else {
+            // A late complete after "Delete my data" is told the install is gone.
+            return Err(if is_deleted_secret(&mut conn, &hash).await? {
+                AppError::gone()
+            } else {
+                AppError::not_found("report")
+            });
+        };
+        verify(find_install(&mut conn, install_id).await?, &hash)?;
+        install_id
+    };
+    limit_install(&state, install_id)?;
+
+    let _permit = match tokio::time::timeout(state.scan_wait, state.scan_permits.clone().acquire_owned()).await {
+        Ok(Ok(p)) => p,
+        _ => {
+            let mut e = AppError::rate_limited(30);
+            e.code = "busy";
+            e.message = "busy scanning other reports, try again later".into();
+            return Err(e);
+        }
+    };
+
+    let mut tx = state.db.begin().await?;
+    verify(share_lock_install(&mut tx, install_id).await?, &hash)?;
+    let row = sqlx::query("SELECT state, object_key, bundle_bytes FROM reports WHERE id = $1 FOR UPDATE")
         .bind(report_id)
-        .fetch_optional(&mut *conn)
+        .fetch_optional(&mut *tx)
         .await?;
     let Some(row) = row else {
-        // A late complete after "Delete my data" is told the install is gone.
-        return Err(if is_deleted_secret(&mut conn, &hash).await? {
-            AppError::gone()
-        } else {
-            AppError::not_found("report")
-        });
+        return Err(AppError::not_found("report"));
     };
-    let install_id: Uuid = row.get("install_id");
-    verify(find_install(&mut conn, install_id).await?, &hash)?;
-    drop(conn);
-    limit_install(&state, install_id)?;
     if row.get::<String, _>("state") != "pending" {
         return Ok(StatusCode::OK);
     }
     let key: String = row.get("object_key");
     let expected = row.get::<i64, _>("bundle_bytes") as u64;
 
+    // Drops a pending report that can never complete, with its object.
+    async fn discard(
+        state: &AppState,
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        report_id: Uuid,
+        key: &str,
+        err: AppError,
+    ) -> AppResult<StatusCode> {
+        sqlx::query("DELETE FROM reports WHERE id = $1").bind(report_id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        if let Err(e) = state.storage.delete(key).await {
+            tracing::warn!(report = %report_id, "could not delete a rejected upload (the reaper will): {e:#}");
+        }
+        Err(err)
+    }
+    let missing = || AppError::bad_request("upload_missing", "no uploaded bundle for this report");
+
     let head = state.storage.head(&key).await.map_err(|e| AppError::internal("HEAD upload", format!("{e:#}")))?;
     let Some(head) = head else {
-        discard(&state, report_id, &key).await?;
-        return Err(AppError::bad_request("upload_missing", "no uploaded bundle for this report"));
+        return discard(&state, tx, report_id, &key, missing()).await;
     };
     if head.size != expected {
-        discard(&state, report_id, &key).await?;
-        return Err(AppError::bad_request("size_mismatch", "uploaded bundle size does not match bundle_bytes"));
+        let e = AppError::bad_request("size_mismatch", "uploaded bundle size does not match bundle_bytes");
+        return discard(&state, tx, report_id, &key, e).await;
     }
     let bytes = state
         .storage
@@ -217,8 +262,7 @@ pub async fn complete_report(
         .await
         .map_err(|e| AppError::internal("GET upload", format!("{e:#}")))?;
     let Some(bytes) = bytes else {
-        discard(&state, report_id, &key).await?;
-        return Err(AppError::bad_request("upload_missing", "no uploaded bundle for this report"));
+        return discard(&state, tx, report_id, &key, missing()).await;
     };
     let cleaned = tokio::task::spawn_blocking(move || bundle::clean(&bytes))
         .await
@@ -226,13 +270,12 @@ pub async fn complete_report(
     let cleaned = match cleaned {
         Ok(c) => c,
         Err(e) => {
-            discard(&state, report_id, &key).await?;
-            return Err(AppError::bad_request("invalid_bundle", e.to_string()));
+            return discard(&state, tx, report_id, &key, AppError::bad_request("invalid_bundle", e.to_string())).await
         }
     };
 
-    // Only a scanned copy is kept, under a key the client was never given a URL for
-    // (a still-valid upload URL could otherwise replace it after this check).
+    // Only the rebuilt, scanned copy is kept, under a key the client was never given a
+    // URL for (a still-valid upload URL could otherwise replace it after this check).
     let final_key = bundle_key(install_id, report_id);
     state
         .storage
@@ -240,36 +283,21 @@ pub async fn complete_report(
         .await
         .map_err(|e| AppError::internal("PUT bundle", format!("{e:#}")))?;
     let new_state = if cleaned.redactions > 0 { "redacted" } else { "complete" };
-
-    let mut tx = state.db.begin().await?;
-    let live = match lock_install(&mut tx, install_id).await? {
-        Some(i) => !i.deleted,
-        None => false,
-    };
-    let group_id: Option<i64> = if live {
-        sqlx::query_scalar(
-            "UPDATE reports SET state = $2, server_redacted = server_redacted OR $3, object_key = $4,
-                    completed_at = now()
-             WHERE id = $1 AND state = 'pending'
-             RETURNING group_id",
-        )
-        .bind(report_id)
-        .bind(new_state)
-        .bind(cleaned.redactions > 0)
-        .bind(&final_key)
-        .fetch_optional(&mut *tx)
-        .await?
-    } else {
-        None
-    };
-    let Some(group_id) = group_id else {
-        // Deleted (or reaped) meanwhile: keep nothing.
-        tx.rollback().await?;
-        let _ = state.storage.delete(&final_key).await;
-        let _ = state.storage.delete(&key).await;
-        return Err(if live { AppError::not_found("report") } else { AppError::gone() });
-    };
+    let group_id: i64 = sqlx::query_scalar(
+        "UPDATE reports SET state = $2, server_redacted = server_redacted OR $3, object_key = $4,
+                completed_at = now()
+         WHERE id = $1
+         RETURNING group_id",
+    )
+    .bind(report_id)
+    .bind(new_state)
+    .bind(cleaned.redactions > 0)
+    .bind(&final_key)
+    .fetch_one(&mut *tx)
+    .await?;
     refresh_counts(&mut tx, group_id).await?;
+    // If the commit fails, the bundle under `final_key` has no completed row and the
+    // reaper removes it.
     tx.commit().await?;
 
     if let Err(e) = state.storage.delete(&key).await {
@@ -294,7 +322,7 @@ pub async fn seen_again(
     if !is_valid_fingerprint(&req.fingerprint) {
         return Err(AppError::bad_request("invalid_fingerprint", "fingerprint must be v<n>:<sha256 hex>"));
     }
-    short_field("app_version", &req.app_version)?;
+    version_field("app_version", &req.app_version)?;
     if req.count == 0 || req.count > MAX_SEEN_COUNT {
         return Err(invalid(format!("count must be 1-{MAX_SEEN_COUNT}")));
     }
@@ -306,22 +334,32 @@ pub async fn seen_again(
 
     let mut tx = state.db.begin().await?;
     verify(lock_install(&mut tx, install_id).await?, &hash)?;
+    // Only for a group this install has a completed report in: nobody can inflate a
+    // group they never reported (404 makes the client drop the ping).
+    let groups: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT g.id FROM groups g JOIN reports r ON r.group_id = g.id
+         WHERE g.fingerprint = $1 AND r.install_id = $2 AND r.state <> 'pending'",
+    )
+    .bind(&req.fingerprint)
+    .bind(install_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    if groups.is_empty() {
+        return Err(AppError::not_found("report group for this install"));
+    }
     sqlx::query(
         "INSERT INTO report_seen (install_id, fingerprint, app_version, count, last_seen)
-         VALUES ($1, $2, $3, $4, now())
+         VALUES ($1, $2, $3, LEAST($4, $5), now())
          ON CONFLICT (install_id, fingerprint, app_version)
-         DO UPDATE SET count = report_seen.count + EXCLUDED.count, last_seen = now()",
+         DO UPDATE SET count = LEAST(report_seen.count + EXCLUDED.count, $5), last_seen = now()",
     )
     .bind(install_id)
     .bind(&req.fingerprint)
     .bind(&req.app_version)
     .bind(i64::from(req.count))
+    .bind(i64::from(MAX_SEEN_COUNT))
     .execute(&mut *tx)
     .await?;
-    let groups: Vec<i64> = sqlx::query_scalar("SELECT id FROM groups WHERE fingerprint = $1")
-        .bind(&req.fingerprint)
-        .fetch_all(&mut *tx)
-        .await?;
     for g in groups {
         refresh_counts(&mut tx, g).await?;
     }

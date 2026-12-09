@@ -1,6 +1,6 @@
 //! Configuration from the environment. Every variable is required except
-//! `DASHBOARD_GITHUB_USER_IDS` (empty or unset means nobody may use the dashboard) and
-//! `PORT` (default 8080). Startup fails with a list of every missing or invalid variable.
+//! `DASHBOARD_GITHUB_USER_IDS` (empty or unset means nobody may use the dashboard),
+//! `PORT` (default 8080) and `TRUST_FLY_CLIENT_IP` (default false). Startup fails with a list of every missing or invalid variable.
 
 use std::fmt;
 
@@ -33,6 +33,8 @@ pub struct Config {
     /// Numeric GitHub user ids allowed into the dashboard; empty = everyone rejected.
     pub dashboard_github_user_ids: Vec<u64>,
     pub port: u16,
+    /// Trust `Fly-Client-IP` from any peer (default off: only from Fly's `fdaa::/16`).
+    pub trust_fly_client_ip: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +113,14 @@ impl Config {
                 0
             }),
         };
+        let trust_fly_client_ip = match get("TRUST_FLY_CLIENT_IP").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            None | Some("") | Some("false") | Some("0") => false,
+            Some("true") | Some("1") => true,
+            Some(_) => {
+                problems.push("TRUST_FLY_CLIENT_IP must be true or false".into());
+                false
+            }
+        };
         if !problems.is_empty() {
             return Err(ConfigError(problems));
         }
@@ -126,6 +136,7 @@ impl Config {
             github_client_secret,
             dashboard_github_user_ids,
             port,
+            trust_fly_client_ip,
         })
     }
 }
@@ -145,6 +156,7 @@ impl fmt::Debug for Config {
             .field("github_client_secret", &"<redacted>")
             .field("dashboard_github_user_ids", &self.dashboard_github_user_ids)
             .field("port", &self.port)
+            .field("trust_fly_client_ip", &self.trust_fly_client_ip)
             .finish()
     }
 }
@@ -179,6 +191,18 @@ mod tests {
         assert_eq!(c.r2_bucket, "cliplite-diagnostics");
         assert_eq!(c.dashboard_github_user_ids, vec![123, 456]);
         assert_eq!(c.port, 8080);
+        assert!(!c.trust_fly_client_ip, "off by default");
+    }
+
+    #[test]
+    fn trust_fly_client_ip_flag() {
+        let mut m = full();
+        m.insert("TRUST_FLY_CLIENT_IP", "true".into());
+        assert!(load(&m).unwrap().trust_fly_client_ip);
+        m.insert("TRUST_FLY_CLIENT_IP", "false".into());
+        assert!(!load(&m).unwrap().trust_fly_client_ip);
+        m.insert("TRUST_FLY_CLIENT_IP", "yes please".into());
+        assert!(load(&m).unwrap_err().to_string().contains("TRUST_FLY_CLIENT_IP"));
     }
 
     #[test]

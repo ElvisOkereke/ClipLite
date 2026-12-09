@@ -40,7 +40,8 @@ async fn run(cfg: Config) -> anyhow::Result<()> {
     sqlx::migrate!("./migrations").run(&db).await.context("run migrations")?;
     let storage =
         S3Storage::new(cfg.r2_endpoint.clone(), &cfg.r2_bucket, &cfg.r2_access_key_id, &cfg.r2_secret_access_key)?;
-    let state = AppState::new(db, Arc::new(storage));
+    let mut state = AppState::new(db, Arc::new(storage));
+    state.trust_fly_client_ip = cfg.trust_fly_client_ip;
     reaper::spawn(state.clone(), Duration::from_secs(3600));
 
     let addr = SocketAddr::from(([0, 0, 0, 0], cfg.port));

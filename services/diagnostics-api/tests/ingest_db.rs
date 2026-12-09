@@ -34,6 +34,19 @@ async fn full_upload(t: &TestApp, i: &Install, bundle: &[u8]) -> String {
     id
 }
 
+/// Like `full_upload`, with a custom manifest (another fingerprint).
+async fn full_upload_manifest(t: &TestApp, i: &Install, m: &cliplite_diag::ReportManifest) -> String {
+    let bundle = clean_bundle(m);
+    let body = create_body(m, bundle.len() as u64, &i.hash());
+    let (st, v, _) = send(&t.router, req("POST", PATH_REPORTS, Some(&i.secret), Some(body))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let id = v["report_id"].as_str().unwrap().to_string();
+    t.storage.upload_presigned(v["upload_url"].as_str().unwrap(), &bundle).unwrap();
+    let (st, v, _) = send(&t.router, req("POST", &complete_path(&id), Some(&i.secret), Some(json!({})))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    id
+}
+
 fn seen_body(i: &Install, fp: &str, n: u32) -> Value {
     json!({ "install_id": i.id, "fingerprint": fp, "app_version": "1.4.0", "count": n })
 }
@@ -161,7 +174,8 @@ async fn complete_happy_path_moves_the_bundle_and_counts(db: PgPool) {
     let key: String = row.get("object_key");
     assert_eq!(key, format!("reports/{}/{}.zip", i.id, id));
     assert_eq!(t.storage.keys(), vec![key.clone()], "the client-writable upload key is gone");
-    assert_eq!(t.storage.get_bytes(&key).unwrap().as_ref(), bundle.as_slice());
+    // A rebuilt copy with the same content.
+    assert_eq!(unzip(&t.storage.get_bytes(&key).unwrap()), unzip(&bundle));
     // A repeated complete is idempotent.
     let (st, _, _) = send(&t.router, req("POST", &complete_path(&id), Some(&i.secret), Some(json!({})))).await;
     assert_eq!(st, StatusCode::OK);
@@ -489,4 +503,135 @@ async fn logs_never_contain_the_secret_or_presigned_urls(db: PgPool) {
     assert!(!logs.contains(&"c".repeat(64)), "wrong secret logged");
     assert!(!logs.contains(&url), "presigned URL logged");
     assert!(!logs.to_lowercase().contains("signature"), "signature logged");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn seen_again_for_a_foreign_fingerprint_404_and_changes_nothing(db: PgPool) {
+    let t = app(db.clone());
+    let (a, b) = (Install::new(), Install::new());
+    full_upload(&t, &a, &clean_bundle(&manifest(&a.id))).await;
+    let mut mb = manifest(&b.id);
+    mb.fingerprint_inputs.trigger = cliplite_diag::TriggerKind::Crash;
+    full_upload_manifest(&t, &b, &mb).await;
+    let before: Vec<(i64, i64)> =
+        sqlx::query_as("SELECT report_count, install_count FROM groups ORDER BY id").fetch_all(&db).await.unwrap();
+    // b never reported a's fingerprint.
+    let (st, _, _) = send(
+        &t.router,
+        req("POST", PATH_SEEN_AGAIN, Some(&b.secret), Some(seen_body(&b, &fingerprint(&inputs()), 500))),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(count(&db, "SELECT count(*) FROM report_seen").await, 0);
+    let after: Vec<(i64, i64)> =
+        sqlx::query_as("SELECT report_count, install_count FROM groups ORDER BY id").fetch_all(&db).await.unwrap();
+    assert_eq!(before, after);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn seen_again_for_an_unknown_fingerprint_404(db: PgPool) {
+    let t = app(db.clone());
+    let i = Install::new();
+    full_upload(&t, &i, &clean_bundle(&manifest(&i.id))).await;
+    let unknown = format!("v1:{}", "ab".repeat(32));
+    let (st, _, _) =
+        send(&t.router, req("POST", PATH_SEEN_AGAIN, Some(&i.secret), Some(seen_body(&i, &unknown, 1)))).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(count(&db, "SELECT count(*) FROM report_seen").await, 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn seen_again_needs_a_completed_report(db: PgPool) {
+    let t = app(db.clone());
+    let i = Install::new();
+    create(&t, &i, 100).await; // pending only
+    let (st, _, _) =
+        send(&t.router, req("POST", PATH_SEEN_AGAIN, Some(&i.secret), Some(seen_body(&i, &fingerprint(&inputs()), 1))))
+            .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(count(&db, "SELECT count(*) FROM report_seen").await, 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn seen_again_count_is_capped_at_1000(db: PgPool) {
+    let t = app(db.clone());
+    let i = Install::new();
+    full_upload(&t, &i, &clean_bundle(&manifest(&i.id))).await;
+    let fp = fingerprint(&inputs());
+    for _ in 0..3 {
+        let (st, _, _) =
+            send(&t.router, req("POST", PATH_SEEN_AGAIN, Some(&i.secret), Some(seen_body(&i, &fp, 1000)))).await;
+        assert!(st.is_success());
+    }
+    assert_eq!(count(&db, "SELECT count FROM report_seen").await, 1000);
+    assert_eq!(group_counts(&db).await, (1001, 1));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn wrong_bearer_does_not_spend_the_victims_budget(db: PgPool) {
+    let t = app_with_limits(db.clone(), 3, 1000);
+    let victim = Install::new();
+    create(&t, &victim, 100).await;
+    let impostor = Install { id: victim.id.clone(), secret: "e".repeat(64) };
+    for _ in 0..5 {
+        let body = create_body(&manifest(&victim.id), 100, &impostor.hash());
+        let (st, _, _) = send(&t.router, req("POST", PATH_REPORTS, Some(&impostor.secret), Some(body))).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+    create(&t, &victim, 100).await;
+    create(&t, &victim, 100).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn global_create_ceiling_429(db: PgPool) {
+    let t = app_custom(db.clone(), |s| {
+        s.limiter = std::sync::Arc::new(cliplite_diagnostics_api::RateLimiter::with_global(1000, 1000, 2));
+    });
+    create(&t, &Install::new(), 100).await;
+    create(&t, &Install::new(), 100).await;
+    let i = Install::new();
+    let body = create_body(&manifest(&i.id), 100, &i.hash());
+    let (st, v, h) = send(&t.router, req("POST", PATH_REPORTS, Some(&i.secret), Some(body))).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    assert!(h.contains_key("retry-after"));
+    assert_eq!(count(&db, "SELECT count(*) FROM reports").await, 2);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn concurrent_completes_keep_the_bundle(db: PgPool) {
+    let t = app(db.clone());
+    let i = Install::new();
+    let bundle = clean_bundle(&manifest(&i.id));
+    let (id, url, _) = create(&t, &i, bundle.len() as u64).await;
+    t.storage.upload_presigned(&url, &bundle).unwrap();
+    let path = complete_path(&id);
+    let (a, b) = tokio::join!(
+        send(&t.router, req("POST", &path, Some(&i.secret), Some(json!({})))),
+        send(&t.router, req("POST", &path, Some(&i.secret), Some(json!({})))),
+    );
+    assert_eq!((a.0, b.0), (StatusCode::OK, StatusCode::OK), "{} {}", a.1, b.1);
+    let key = format!("reports/{}/{}.zip", i.id, id);
+    assert_eq!(t.storage.keys(), vec![key.clone()]);
+    assert_eq!(unzip(&t.storage.get_bytes(&key).unwrap()), unzip(&bundle));
+    let state: String = sqlx::query_scalar("SELECT state FROM reports").fetch_one(&db).await.unwrap();
+    assert_eq!(state, "complete");
+    assert_eq!(group_counts(&db).await, (1, 1));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn complete_is_refused_while_every_scan_slot_is_busy(db: PgPool) {
+    let t = app_custom(db.clone(), |s| {
+        s.scan_permits = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        s.scan_wait = std::time::Duration::from_millis(50);
+    });
+    let i = Install::new();
+    let bundle = clean_bundle(&manifest(&i.id));
+    let (id, url, _) = create(&t, &i, bundle.len() as u64).await;
+    t.storage.upload_presigned(&url, &bundle).unwrap();
+    let (st, v, h) = send(&t.router, req("POST", &complete_path(&id), Some(&i.secret), Some(json!({})))).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    assert_eq!(v["code"], "busy");
+    assert!(h.contains_key("retry-after"));
+    let state: String = sqlx::query_scalar("SELECT state FROM reports").fetch_one(&db).await.unwrap();
+    assert_eq!(state, "pending");
 }
