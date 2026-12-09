@@ -7,7 +7,7 @@
 //!
 //! All I/O goes through [`Transport`] so the queue logic is tested with a fake.
 //! The real [`HttpTransport`] is blocking (10 s connect timeout, 20 s per API
-//! call, [`put_timeout`] for the bundle) and only ever runs on the diagnostics
+//! call, 65 s for complete, [`put_timeout`] for the bundle) and only ever runs on the diagnostics
 //! uploader thread or a dedicated command thread, never the UI thread.
 use std::time::Duration;
 
@@ -23,10 +23,18 @@ pub const TIMEOUT: Duration = Duration::from_secs(10);
 /// Whole-request timeout of API calls; longer than [`TIMEOUT`], so a server
 /// that accepts connections but never answers is told apart from a slow connect.
 pub const API_TIMEOUT: Duration = Duration::from_secs(20);
+/// Whole-request timeout of `complete`: the server may wait up to 10 s for a scan
+/// slot, then download and scan a bundle of up to 5 MB.
+pub const COMPLETE_TIMEOUT: Duration = Duration::from_secs(65);
 /// Slowest upload speed the bundle PUT allows for (bytes per second).
 pub const MIN_UPLOAD_BYTES_PER_S: u64 = 64 * 1024;
 /// Wait after a `429` without `retry_after_s`.
 pub const DEFAULT_RETRY_AFTER_S: u32 = 60;
+
+/// The whole-request timeout of the API call to `path`: `None` = [`API_TIMEOUT`].
+pub fn timeout_for(path: &str) -> Option<Duration> {
+    (path.starts_with(PATH_REPORTS) && path.ends_with("/complete")).then_some(COMPLETE_TIMEOUT)
+}
 
 /// The bundle PUT's whole-request timeout: 10 s plus the time at 64 KB/s.
 pub fn put_timeout(bytes: u64) -> Duration {
@@ -198,7 +206,7 @@ impl<'a> ApiClient<'a> {
                 ("Content-Type".to_string(), "application/json".to_string()),
             ],
             body,
-            timeout: None,
+            timeout: timeout_for(path),
         };
         let resp = self.transport.send(req)?;
         if (200..300).contains(&resp.status) {
@@ -249,13 +257,21 @@ impl<'a> ApiClient<'a> {
 
     /// The full flow; returns the server's report id. `cancelled` is checked
     /// before each step, so a Delete my data mid-upload never completes the
-    /// old install's report.
-    pub fn upload(&self, manifest: &ReportManifest, bundle: Vec<u8>, cancelled: &dyn Fn() -> bool) -> Result<String, ClientError> {
+    /// old install's report. `uploaded` is told the created report once its
+    /// bundle is in the bucket, so a failed complete can be retried alone.
+    pub fn upload(
+        &self,
+        manifest: &ReportManifest,
+        bundle: Vec<u8>,
+        cancelled: &dyn Fn() -> bool,
+        uploaded: &mut dyn FnMut(&CreateReportResponse),
+    ) -> Result<String, ClientError> {
         let check = || if cancelled() { Err(ClientError::Cancelled) } else { Ok(()) };
         check()?;
         let created = self.create(manifest, bundle.len() as u64)?;
         check()?;
         self.put(&created, bundle)?;
+        uploaded(&created);
         check()?;
         self.complete(&created.report_id)?;
         Ok(created.report_id)
@@ -413,5 +429,29 @@ mod tests {
         let other = ClientError::from(TransportError::Failed("timed out mid-upload".into()));
         assert_eq!(other.disposition(), Disposition::Retry);
         assert_eq!(api(503, None, None).disposition(), Disposition::Retry);
+    }
+
+    struct Recorder(std::sync::Mutex<Vec<HttpRequest>>);
+
+    impl Transport for Recorder {
+        fn send(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
+            self.0.lock().unwrap().push(req);
+            Ok(HttpResponse { status: 200, retry_after: None, body: b"{}".to_vec() })
+        }
+    }
+
+    #[test]
+    fn complete_gets_its_own_longer_timeout() {
+        let t = Recorder(std::sync::Mutex::new(Vec::new()));
+        let id = Identity { install_id: "i".into(), install_secret: "s".into() };
+        let c = ApiClient::new(&t, "https://diag.example", &id);
+        c.complete("rep-1").unwrap();
+        c.seen_again("v1:aa", "1.0.0", 1).unwrap();
+        let reqs = t.0.lock().unwrap();
+        assert_eq!(reqs[0].timeout, Some(COMPLETE_TIMEOUT));
+        assert_eq!(reqs[1].timeout, None, "other API calls keep API_TIMEOUT");
+        assert_eq!(COMPLETE_TIMEOUT, Duration::from_secs(65));
+        assert_eq!(timeout_for(&complete_path("x")), Some(COMPLETE_TIMEOUT));
+        assert_eq!(timeout_for(PATH_REPORTS), None);
     }
 }

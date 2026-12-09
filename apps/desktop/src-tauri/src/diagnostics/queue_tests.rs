@@ -669,3 +669,122 @@ fn build_ticket_takes_generation_before_consent() {
     assert!(!q.enqueue_built(&p, ticket, T0).unwrap());
     assert!(q.items().is_empty());
 }
+
+fn is_complete(req: &HttpRequest) -> bool {
+    req.method == Method::Post && req.url.ends_with("/complete")
+}
+
+fn is_create(req: &HttpRequest) -> bool {
+    req.method == Method::Post && req.url == format!("{BASE}/v1/reports")
+}
+
+/// `status` for every complete, a working server otherwise.
+fn complete_answers(status: u16) -> impl Fn(&HttpRequest) -> Result<HttpResponse, TransportError> + Send + Sync {
+    move |req| {
+        if is_complete(req) {
+            resp(status, r#"{"code":"x","message":"m","retry_after_s":60}"#)
+        } else {
+            server_ok(req)
+        }
+    }
+}
+
+#[test]
+fn complete_429_then_retry_completes_without_re_uploading() {
+    let root = tmp_root("complete 429");
+    let q = Queue::new(&root);
+    let cfg = consented(&root);
+    let fake = Fake::ok();
+    let p = write_report(&q, 1, &manifest("complete-429", "1.0.0"), 0);
+    q.enqueue(&p, false, T0).unwrap();
+    fake.set(complete_answers(429));
+    let s = q.process(&fake, &cfg, T0);
+    assert_eq!(s.sent, 0);
+    let first = fake.take();
+    assert_eq!(first.iter().filter(|r| is_create(r)).count(), 1);
+    assert_eq!(first.iter().filter(|r| r.method == Method::Put).count(), 1);
+    let side = &q.items()[0].1;
+    assert_eq!(side.report_id.as_deref(), Some("rep-1"), "the created report id is kept");
+
+    // The next attempt (after retry_after) only completes.
+    fake.set(server_ok);
+    let s = q.process(&fake, &cfg, T0 + 60);
+    assert_eq!(s.sent, 1);
+    let second = fake.take();
+    assert_eq!(second.len(), 1, "{:?}", second.iter().map(|r| &r.url).collect::<Vec<_>>());
+    assert!(is_complete(&second[0]));
+    assert!(second[0].url.contains("rep-1"));
+    assert!(q.items().is_empty());
+}
+
+/// Queue report `n` and make a pass whose complete gets 429: it keeps a stored report id.
+fn queue_with_stored_id(q: &Queue, fake: &Fake, cfg: &UploadConfig, n: u32) {
+    let p = write_report(q, n, &manifest(&format!("stored {n}"), "1.0.0"), 0);
+    q.enqueue(&p, false, T0).unwrap();
+    fake.set(complete_answers(429));
+    q.process(fake, cfg, T0);
+    fake.take();
+    assert!(q.items()[0].1.report_id.is_some());
+}
+
+#[test]
+fn stale_or_unknown_report_id_falls_back_to_a_fresh_create() {
+    // The server no longer has the report (404) or its upload (400): a fresh create in the same pass.
+    for status in [404u16, 400] {
+        let root = tmp_root(&format!("complete fallback {status}"));
+        let q = Queue::new(&root);
+        let cfg = consented(&root);
+        let fake = Fake::ok();
+        queue_with_stored_id(&q, &fake, &cfg, 1);
+        let completes = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let c = completes.clone();
+        fake.set(move |req| {
+            if is_complete(req) && c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                resp(status, r#"{"code":"x","message":"m"}"#)
+            } else {
+                server_ok(req)
+            }
+        });
+        let s = q.process(&fake, &cfg, T0 + 60);
+        let reqs = fake.take();
+        assert_eq!(s.sent, 1, "{status}");
+        let kinds: Vec<&str> = reqs
+            .iter()
+            .map(|r| if is_complete(r) { "complete" } else if is_create(r) { "create" } else { "put" })
+            .collect();
+        assert_eq!(kinds, ["complete", "create", "put", "complete"], "{status}");
+        assert!(q.items().is_empty());
+    }
+
+    // Past the 10-minute upload window the stored id is not used.
+    let root = tmp_root("complete expired");
+    let q = Queue::new(&root);
+    let cfg = consented(&root);
+    let fake = Fake::ok();
+    queue_with_stored_id(&q, &fake, &cfg, 1);
+    fake.set(server_ok);
+    assert_eq!(q.process(&fake, &cfg, T0 + 601).sent, 1);
+    let reqs = fake.take();
+    assert!(is_create(&reqs[0]), "expired id: a fresh create first");
+}
+
+#[test]
+fn repeated_429s_are_capped_per_report() {
+    let root = tmp_root("429 cap");
+    let q = Queue::new(&root);
+    let cfg = consented(&root);
+    let fake = Fake::ok();
+    fake.set(|_| resp(429, r#"{"code":"rate","message":"slow down","retry_after_s":60}"#));
+    let p = write_report(&q, 1, &manifest("always-429", "1.0.0"), 0);
+    q.enqueue(&p, false, T0).unwrap();
+    let mut now = T0;
+    let mut passes = 0;
+    while !q.items().is_empty() {
+        passes += 1;
+        assert!(passes <= MAX_RATE_LIMITED, "never dropped");
+        q.process(&fake, &cfg, now);
+        now = q.not_before();
+    }
+    assert_eq!(passes, MAX_RATE_LIMITED);
+    assert_eq!(MAX_RATE_LIMITED, 10);
+}

@@ -14,7 +14,10 @@
 //!   endpoint ([`upload_enabled`]).
 //! - **Errors** (see `cliplite_diag::api`): 400/404/413 drop the report, 401
 //!   stops uploading until the identity rotates, 410 rotates the identity and
-//!   drops the queue, 429 waits `retry_after_s`.
+//!   drops the queue, 429 waits `retry_after_s` (a report is dropped after 10
+//!   of them). A report whose bundle is uploaded keeps its server report id:
+//!   within the 10-minute upload window the next attempt only completes it,
+//!   falling back to a fresh create when the server answers 400/404.
 //! - **Delete my data:** remembers the old identity for deletion, then clears
 //!   the queue, previews and ledger, rotates the identity and deletes on the
 //!   server; failed deletes are retried with backoff (no consent needed).
@@ -46,6 +49,8 @@ pub const BACKOFF_MAX_S: u64 = 3600;
 pub const DEDUP_WINDOW_S: u64 = 24 * 3600;
 /// A report failing this many times (server reachable) is dropped.
 pub const MAX_ATTEMPTS: u32 = 10;
+/// A report rate limited (`429`) this many times is dropped.
+pub const MAX_RATE_LIMITED: u32 = 10;
 /// Manual-report previews kept in `reports/preview/`.
 pub const MAX_PREVIEWS: usize = 3;
 /// Identities whose server data still has to be deleted (next to the identity file).
@@ -77,6 +82,23 @@ pub struct Sidecar {
     /// Unix s when queued (oldest first).
     #[serde(default)]
     pub queued_at: u64,
+    /// A server report whose bundle is uploaded but not yet completed: the
+    /// next attempt only completes it (until [`Sidecar::report_expires`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_id: Option<String>,
+    /// Unix s when `report_id`'s upload window ends.
+    #[serde(default)]
+    pub report_expires: u64,
+    /// `429` answers for this report (dropped at [`MAX_RATE_LIMITED`]).
+    #[serde(default)]
+    pub rate_limited: u32,
+}
+
+impl Sidecar {
+    /// The uploaded report to complete, while its upload window lasts.
+    pub fn live_report(&self, now: u64) -> Option<&str> {
+        self.report_id.as_deref().filter(|_| now < self.report_expires)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,6 +337,9 @@ impl Queue {
             next_try: 0,
             manual,
             queued_at: now,
+            report_id: None,
+            report_expires: 0,
+            rate_limited: 0,
         };
         try_write_json(&sidecar_path(zip), &side).context("write report sidecar")
     }
@@ -478,7 +503,7 @@ impl Queue {
                 return sum;
             }
             let key = ledger_key(&side);
-            if !side.manual && self.recently_sent(&key, now) {
+            if !side.manual && side.live_report(now).is_none() && self.recently_sent(&key, now) {
                 seen.entry((side.fingerprint.clone(), side.app_version.clone())).or_default().push(zip);
                 continue;
             }
@@ -494,7 +519,7 @@ impl Queue {
             };
             // The zip carries no install id; the request names the current one.
             manifest.install_id = id.install_id.clone();
-            match client.upload(&manifest, bytes, &cancelled) {
+            match self.send_item(&client, &zip, &side, manifest, bytes, &cancelled, now) {
                 Ok(report_id) => {
                     let _g = self.guard();
                     if cancelled() {
@@ -541,6 +566,52 @@ impl Queue {
             }
         }
         sum
+    }
+
+    /// Completes the item's uploaded report if it has a live one; when the
+    /// server no longer knows it (`400`/`404`), or there is none, a full upload
+    /// (whose report id is kept in the sidecar once the bundle is in the bucket).
+    #[allow(clippy::too_many_arguments)]
+    fn send_item(
+        &self,
+        client: &ApiClient<'_>,
+        zip: &Path,
+        side: &Sidecar,
+        manifest: ReportManifest,
+        bytes: Vec<u8>,
+        cancelled: &dyn Fn() -> bool,
+        now: u64,
+    ) -> Result<String, ClientError> {
+        if let Some(report_id) = side.live_report(now) {
+            if cancelled() {
+                return Err(ClientError::Cancelled);
+            }
+            match client.complete(report_id) {
+                Ok(()) => return Ok(report_id.to_string()),
+                Err(ClientError::Api { status: 400 | 404, .. }) => {
+                    log::info!("diagnostics: {} is unknown to the server, uploading again", file_name(zip));
+                    self.remember_report(zip, None, 0, cancelled);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let mut uploaded = |c: &cliplite_diag::CreateReportResponse| {
+            self.remember_report(zip, Some(c.report_id.clone()), now + u64::from(c.expires_in_s), cancelled);
+        };
+        client.upload(&manifest, bytes, cancelled, &mut uploaded)
+    }
+
+    /// Stores (or clears) the item's uploaded report id; never recreates a
+    /// sidecar that is gone, nor writes after the queue was cleared.
+    fn remember_report(&self, zip: &Path, report_id: Option<String>, expires: u64, cancelled: &dyn Fn() -> bool) {
+        let _g = self.guard();
+        if cancelled() {
+            return;
+        }
+        let Some(mut s) = read_json::<Sidecar>(&sidecar_path(zip)) else { return };
+        s.report_id = report_id;
+        s.report_expires = expires;
+        write_json(&sidecar_path(zip), &s);
     }
 
     fn on_failure(&self, e: &ClientError, zips: &[PathBuf], id: &Identity, gen: u64, now: u64, sum: &mut PassSummary) -> Flow {
@@ -602,6 +673,18 @@ impl Queue {
             Disposition::RateLimited(secs) => {
                 log::info!("diagnostics: rate limited, waiting {secs} s");
                 self.update_state(|s| s.not_before = now + secs as u64);
+                // Bounded: a report that keeps hitting 429 is dropped eventually.
+                for z in zips {
+                    let Some(mut s) = read_json::<Sidecar>(&sidecar_path(z)) else { continue };
+                    s.rate_limited = s.rate_limited.saturating_add(1);
+                    if s.rate_limited >= MAX_RATE_LIMITED {
+                        log::warn!("diagnostics: {} rate limited {} times, dropped", file_name(z), s.rate_limited);
+                        Self::remove_item(z);
+                        sum.dropped += 1;
+                    } else {
+                        write_json(&sidecar_path(z), &s);
+                    }
+                }
                 Flow::Stop
             }
         }
