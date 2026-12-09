@@ -3,11 +3,15 @@ import type { Settings } from "./types";
 /** The privacy notice (docs/privacy.md). */
 export const PRIVACY_URL = "https://github.com/ElvisOkereke/ClipLite/blob/main/docs/privacy.md";
 
-/** Show the one-time consent screen? Only once the real settings loaded, and
+/** Show the one-time consent screen? Only once the real settings loaded, only
+ *  when this build can send reports (`available`; null = not known yet), and
  *  only when the user never answered (a missing field counts as never asked). */
-export function consentNeeded(settings: Settings, loaded: boolean): boolean {
-  return loaded && (settings.diagnostics_consent ?? null) === null;
+export function consentNeeded(settings: Settings, loaded: boolean, available: boolean | null): boolean {
+  return loaded && available === true && (settings.diagnostics_consent ?? null) === null;
 }
+
+/** Shown in Settings → Diagnostics when this build has no diagnostics server. */
+export const NO_UPLOAD_TEXT = "This build can't send reports";
 
 /** "Last sent: …" for Settings → Diagnostics (`lastSent` in unix seconds). */
 export function lastSentText(lastSent: number | null, now: Date = new Date()): string {

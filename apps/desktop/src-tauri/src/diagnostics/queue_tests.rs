@@ -654,15 +654,15 @@ fn identity_created_by_pass_when_consented() {
 fn build_ticket_takes_generation_before_consent() {
     let root = tmp_root("ticket");
     let q = Queue::new(&root);
-    assert_eq!(q.build_ticket(|| None), None);
-    assert_eq!(q.build_ticket(|| Some(false)), None);
-    assert_eq!(q.build_ticket(|| Some(true)), Some(q.generation()));
+    let cfg = |consent: bool| UploadConfig { consent, endpoint: BASE.into() };
+    assert_eq!(q.build_ticket(|| cfg(false)), None);
+    assert_eq!(q.build_ticket(|| cfg(true)), Some(q.generation()));
     // Consent turned off right after it was read as on: the clear bumps the
     // generation, so the build that follows is discarded.
     let q2 = q.clone();
     let ticket = q.build_ticket(|| {
         q2.clear();
-        Some(true)
+        cfg(true)
     });
     let ticket = ticket.expect("consent was on when read");
     let p = write_report(&q, 1, &manifest("raced", "1.0.0"), 0);
@@ -787,4 +787,14 @@ fn repeated_429s_are_capped_per_report() {
     }
     assert_eq!(passes, MAX_RATE_LIMITED);
     assert_eq!(MAX_RATE_LIMITED, 10);
+}
+
+#[test]
+fn no_automatic_reports_in_a_build_that_cannot_send() {
+    let root = tmp_root("ticket no endpoint");
+    let q = Queue::new(&root);
+    for endpoint in ["", "   ", "http://diag.example"] {
+        let cfg = UploadConfig { consent: true, endpoint: endpoint.into() };
+        assert_eq!(q.build_ticket(|| cfg), None, "{endpoint:?}");
+    }
 }

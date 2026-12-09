@@ -7,7 +7,8 @@
 //! uploader thread ([`start_uploader`]).
 //!
 //! Consent gates building, not only sending: without `diagnostics_consent ==
-//! Some(true)` no automatic report is built at all. "Send a report now" builds
+//! Some(true)`, or in a build without a diagnostics endpoint, no automatic
+//! report is built at all. "Send a report now" builds
 //! a preview in `reports/preview/` and queues it only when the user confirms.
 pub mod client;
 pub mod crash;
@@ -190,8 +191,8 @@ fn fire_event(app: &AppHandle, ev: DiagEvent) -> Option<Trigger> {
 fn spawn_report(app: &AppHandle, trigger: Trigger, error: Option<String>, previous_tail: bool) {
     // The generation is taken before consent is read: turning diagnostics off
     // (or deleting data) from then on discards this report.
-    let Some(generation) = queue().build_ticket(|| crate::commands::settings_of(app).diagnostics_consent) else {
-        log::info!("diagnostics: {:?} trigger, no report (diagnostics are off)", trigger.kind);
+    let Some(generation) = queue().build_ticket(|| upload_config(&crate::commands::settings_of(app))) else {
+        log::info!("diagnostics: {:?} trigger, no report (diagnostics are off or this build can't send)", trigger.kind);
         if trigger.kind == TriggerKind::Crash {
             // Not reported later either: crashes from before consent stay local.
             crash::mark_reported(&app_dir(), &crash::pending_records(&app_dir()));
@@ -283,11 +284,7 @@ pub fn start_uploader(app: AppHandle) {
                 *woken = false;
             }
             wait = UPLOAD_INTERVAL;
-            let settings = crate::commands::settings_of(&app);
-            let cfg = UploadConfig {
-                consent: settings.diagnostics_consent == Some(true),
-                endpoint: settings.diagnostics_endpoint.clone(),
-            };
+            let cfg = upload_config(&crate::commands::settings_of(&app));
             if !queue::upload_enabled(&cfg.endpoint) {
                 continue;
             }
@@ -311,6 +308,11 @@ pub fn start_uploader(app: AppHandle) {
     if let Err(e) = spawned {
         log::warn!("diagnostics: uploader thread not started: {e}");
     }
+}
+
+/// What uploading may do under `settings`.
+fn upload_config(settings: &Settings) -> UploadConfig {
+    UploadConfig { consent: settings.diagnostics_consent == Some(true), endpoint: settings.diagnostics_endpoint.clone() }
 }
 
 /// The report context from current app state.

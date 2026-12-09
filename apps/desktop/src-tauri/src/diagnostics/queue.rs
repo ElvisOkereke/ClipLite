@@ -224,12 +224,14 @@ impl Queue {
         self.generation.load(Ordering::SeqCst)
     }
 
-    /// May an automatic report be built? Returns the generation to pass to
-    /// [`Queue::enqueue_built`]. The generation is taken before consent is
+    /// May an automatic report be built? Only with consent, and only in a
+    /// build that can send ([`upload_enabled`]). Returns the generation to pass
+    /// to [`Queue::enqueue_built`]. The generation is taken before consent is
     /// read, so turning diagnostics off at any point after discards the build.
-    pub fn build_ticket(&self, consent: impl FnOnce() -> Option<bool>) -> Option<u64> {
+    pub fn build_ticket(&self, read: impl FnOnce() -> UploadConfig) -> Option<u64> {
         let generation = self.generation();
-        should_build(consent(), false).then_some(generation)
+        let cfg = read();
+        (upload_enabled(&cfg.endpoint) && should_build(Some(cfg.consent), false)).then_some(generation)
     }
 
     // ── Files ────────────────────────────────────────────────────────────────

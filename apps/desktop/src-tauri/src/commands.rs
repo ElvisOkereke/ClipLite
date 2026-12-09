@@ -1157,8 +1157,9 @@ pub fn apply_hotkeys(app: AppHandle, state: State<'_, SettingsState>) -> Result<
 #[derive(Debug, Serialize)]
 pub struct DiagnosticsStatus {
     pub consent: Option<bool>,
-    /// False when this build has no diagnostics endpoint.
-    pub upload_enabled: bool,
+    /// False when this build has no diagnostics endpoint: no consent prompt,
+    /// no automatic reports, and "Send a report now" is unavailable.
+    pub upload_available: bool,
     /// Unix s of the last report or seen-again ping sent.
     pub last_sent: Option<u64>,
     /// Reports waiting to be sent.
@@ -1170,7 +1171,7 @@ fn diagnostics_status_of(app: &AppHandle) -> DiagnosticsStatus {
     let q = diagnostics::queue();
     DiagnosticsStatus {
         consent: s.diagnostics_consent,
-        upload_enabled: diagnostics::queue::upload_enabled(&s.diagnostics_endpoint),
+        upload_available: diagnostics::queue::upload_enabled(&s.diagnostics_endpoint),
         last_sent: q.last_sent(),
         pending: q.items().len(),
     }
@@ -1233,6 +1234,9 @@ pub struct ReportPreview {
 /// Nothing is sent until `confirm_send`.
 #[tauri::command]
 pub async fn send_report_now(app: AppHandle, note: Option<String>) -> Result<ReportPreview, String> {
+    if !diagnostics::queue::upload_enabled(&settings_of(&app).diagnostics_endpoint) {
+        return Err("This build can't send reports.".into());
+    }
     let path = off_thread(move || diagnostics::build_preview(&app, note)).await?.map_err(|e| format!("{e:#}"))?;
     let preview_path = path.to_string_lossy().into_owned();
     if let Err(e) = clip_files::reveal_in_explorer(&preview_path) {
@@ -1245,7 +1249,7 @@ pub async fn send_report_now(app: AppHandle, note: Option<String>) -> Result<Rep
 #[tauri::command]
 pub async fn confirm_send(app: AppHandle, path: String) -> Result<(), String> {
     if !diagnostics::queue::upload_enabled(&settings_of(&app).diagnostics_endpoint) {
-        return Err("Sending reports isn't set up in this build of ClipLite.".into());
+        return Err("This build can't send reports.".into());
     }
     off_thread(move || diagnostics::confirm_preview(std::path::Path::new(&path))).await?.map_err(|e| format!("{e:#}"))
 }

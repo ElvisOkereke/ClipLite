@@ -114,8 +114,8 @@ export interface Settings {
 /** Settings → Diagnostics state (diagnostics_status). */
 export interface DiagnosticsStatus {
   consent: boolean | null;
-  /** False when this build has no diagnostics server. */
-  upload_enabled: boolean;
+  /** False when this build has no diagnostics server (nothing is built or sent). */
+  upload_available: boolean;
   /** Unix seconds of the last report sent. */
   last_sent: number | null;
   pending: number;

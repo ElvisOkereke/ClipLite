@@ -6,7 +6,7 @@ import { useToast } from "../Toasts";
 import {
   confirmSend, deleteMyData, diagnosticsStatus, openReportsFolder, sendReportNow, setDiagnosticsConsent,
 } from "../../api";
-import { lastSentText, PRIVACY_URL } from "../../diagnostics";
+import { lastSentText, NO_UPLOAD_TEXT, PRIVACY_URL } from "../../diagnostics";
 import type { DiagnosticsStatus, Settings } from "../../types";
 
 /** Owned by the diagnostics commands, not the settings draft: the switch and
@@ -82,7 +82,7 @@ export function DiagnosticsSection({ onConsentChange }: Props) {
   };
 
   const on = status?.consent === true;
-  const canSend = status?.upload_enabled ?? false;
+  const canSend = status?.upload_available ?? false;
 
   return (
     <section className="settings-section" aria-labelledby="set-diag">
@@ -103,7 +103,6 @@ export function DiagnosticsSection({ onConsentChange }: Props) {
         <p className="form-hint" aria-live="polite">
           {status ? lastSentText(status.last_sent) : " "}
           {status && status.pending > 0 ? ` · ${status.pending} waiting to send` : ""}
-          {status && !status.upload_enabled ? " · Sending isn't set up in this build" : ""}
         </p>
 
         <label className="form-label" htmlFor="set-diag-note">Note for the report</label>
@@ -114,6 +113,7 @@ export function DiagnosticsSection({ onConsentChange }: Props) {
             Send a report now
           </button>
         </div>
+        {status && !canSend && <p className="form-hint">{NO_UPLOAD_TEXT}</p>}
 
         <div className="form-row">
           <button type="button" className="btn btn-sm" onClick={() => openReportsFolder().catch(fail("Could not open the folder"))}>

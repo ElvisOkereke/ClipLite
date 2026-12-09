@@ -11,7 +11,7 @@ import { ConsentModal } from "./components/ConsentModal";
 import { consentNeeded } from "./diagnostics";
 import { useCapture } from "./capture";
 
-import { getSettings, saveSettings, applyHotkeys, detectHwEncoder, applyCaptureSettings, setDiagnosticsConsent } from "./api";
+import { getSettings, saveSettings, applyHotkeys, detectHwEncoder, applyCaptureSettings, setDiagnosticsConsent, diagnosticsStatus } from "./api";
 import type { Settings, View } from "./types";
 import { captureChanged, CAPTURE_KEYS } from "./settingsDiff";
 import { firedMessage, elevatedNoticeText, hotkeysChanged, type HotkeyFiredEvent } from "./hotkeys";
@@ -60,6 +60,14 @@ function Shell() {
   const [settings,       setSettings]       = useState<Settings>(DEFAULT_SETTINGS);
   const [hwEncoder,      setHwEncoder]      = useState("h264_nvenc");
   const [settingsLoaded, setSettingsLoaded] = useState(false);
+  // Can this build send diagnostics? null until known; never asks for consent otherwise.
+  const [uploadAvailable, setUploadAvailable] = useState<boolean | null>(null);
+  useEffect(() => {
+    diagnosticsStatus().then(s => setUploadAvailable(s.upload_available)).catch(e => {
+      console.error(e);
+      setUploadAvailable(false);
+    });
+  }, []);
   // Unsaved edits in the settings form; closing the sheet asks before dropping them.
   const dirtyRef = useRef(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
@@ -205,7 +213,7 @@ function Shell() {
         onConsentChange={handleConsentChange}
       />
 
-      <ConsentModal open={consentNeeded(settings, settingsLoaded)} onAnswer={answerConsent} />
+      <ConsentModal open={consentNeeded(settings, settingsLoaded, uploadAvailable)} onAnswer={answerConsent} />
 
       <Dialog.Root open={confirmDiscard} onOpenChange={setConfirmDiscard}>
         <Dialog.Portal>

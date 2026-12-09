@@ -4,18 +4,22 @@ import { SAMPLE } from "./settingsFixture";
 
 describe("consentNeeded", () => {
   it("asks once settings loaded and consent was never given", () => {
-    expect(consentNeeded({ ...SAMPLE, diagnostics_consent: null }, true)).toBe(true);
+    expect(consentNeeded({ ...SAMPLE, diagnostics_consent: null }, true, true)).toBe(true);
   });
   it("never asks before settings loaded (the placeholder is not the user's answer)", () => {
-    expect(consentNeeded({ ...SAMPLE, diagnostics_consent: null }, false)).toBe(false);
+    expect(consentNeeded({ ...SAMPLE, diagnostics_consent: null }, false, true)).toBe(false);
   });
   it("does not ask again after Turn on or Not now", () => {
-    expect(consentNeeded({ ...SAMPLE, diagnostics_consent: true }, true)).toBe(false);
-    expect(consentNeeded({ ...SAMPLE, diagnostics_consent: false }, true)).toBe(false);
+    expect(consentNeeded({ ...SAMPLE, diagnostics_consent: true }, true, true)).toBe(false);
+    expect(consentNeeded({ ...SAMPLE, diagnostics_consent: false }, true, true)).toBe(false);
   });
   it("treats a missing field (older backend) as never asked", () => {
     const { diagnostics_consent: _, ...rest } = SAMPLE;
-    expect(consentNeeded(rest as typeof SAMPLE, true)).toBe(true);
+    expect(consentNeeded(rest as typeof SAMPLE, true, true)).toBe(true);
+  });
+  it("never asks when this build cannot send reports (or that is not known yet)", () => {
+    expect(consentNeeded({ ...SAMPLE, diagnostics_consent: null }, true, false)).toBe(false);
+    expect(consentNeeded({ ...SAMPLE, diagnostics_consent: null }, true, null)).toBe(false);
   });
 });
 
