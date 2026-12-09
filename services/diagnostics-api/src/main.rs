@@ -44,8 +44,8 @@ async fn run(cfg: Config) -> anyhow::Result<()> {
     state.trust_fly_client_ip = cfg.trust_fly_client_ip;
     reaper::spawn(state.clone(), Duration::from_secs(3600));
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], cfg.port));
-    let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("bind {addr}"))?;
+    let addr = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, cfg.port));
+    let listener = cliplite_diagnostics_api::dual_stack_listener(addr).with_context(|| format!("bind {addr}"))?;
     tracing::info!(%addr, "listening");
     axum::serve(listener, router(state).into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(shutdown())

@@ -5,7 +5,7 @@
 //!   for IPv4 addresses); every other text entry goes through `redact_leaks`.
 //! - Only regular files named like the desktop's layout are kept: `manifest.json`,
 //!   `system.json`, `settings.json`, `health.json`, `clip_timing.json`, `logs/*.log`,
-//!   `crash/*.json`. Names are normalised (`\` to `/`); `..`, absolute paths and drive
+//!   `crash/*.json`, where `*` is `[A-Za-z0-9._-]+`. Names are normalised (`\` to `/`); `..`, absolute paths and drive
 //!   letters are refused. Directories, symlinks and anything else are dropped.
 //! - Entry names are scanned too; duplicate names keep the first entry.
 //! - Entries that are not UTF-8 text are dropped: the bundle format has no binary
@@ -121,9 +121,10 @@ fn is_allowed(name: &str) -> bool {
         return true;
     }
     let in_dir = |dir: &str, ext: &str| {
-        name.strip_prefix(dir)
-            .and_then(|rest| rest.strip_suffix(ext))
-            .is_some_and(|stem| !stem.is_empty() && !stem.contains('/'))
+        name.strip_prefix(dir).and_then(|rest| rest.strip_suffix(ext)).is_some_and(|stem| {
+            // Plain ASCII only: no bidi controls, zero-width or look-alike characters.
+            !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        })
     };
     in_dir("logs/", ".log") || in_dir("crash/", ".json")
 }
@@ -221,6 +222,27 @@ mod tests {
         let want: Vec<(String, String)> =
             entries.iter().map(|(n, d)| (n.to_string(), String::from_utf8(d.to_vec()).unwrap())).collect();
         assert_eq!(out, want);
+    }
+
+    #[test]
+    fn log_and_crash_stems_are_plain_ascii() {
+        for bad in [
+            "logs/app\u{202e}gol.log",
+            "logs/a\u{200b}pp.log",
+            "logs/\u{e9}t\u{e9}.log",
+            "logs/a b.log",
+            "crash/x\u{2066}y.json",
+            "crash/a;b.json",
+        ] {
+            let z = zip(&[("manifest.json", MANIFEST.as_bytes()), (bad, b"hello")]);
+            let c = clean(&z).unwrap();
+            assert_eq!(c.redactions, 1, "{bad:?}");
+            assert_eq!(names(&c.bytes), vec!["manifest.json"], "{bad:?}");
+        }
+        for good in ["logs/previous_session.log", "logs/recorder-2026.12.09.log", "crash/1700000000_panic.json"] {
+            let z = zip(&[(good, b"{}")]);
+            assert_eq!(names(&clean(&z).unwrap().bytes), vec![good]);
+        }
     }
 
     #[test]
@@ -337,11 +359,13 @@ mod tests {
     }
 
     #[test]
-    fn leaky_entry_names_are_redacted() {
+    fn leaky_entry_names_are_dropped() {
+        // `@` is outside the stem charset, so an email in a name never survives.
         let z = zip(&[("logs/jane@example.com.log", b"fine\n")]);
         let c = clean(&z).unwrap();
         assert_eq!(c.redactions, 1);
-        assert!(!unzip(&c.bytes)[0].0.contains("jane@example.com"));
+        assert!(names(&c.bytes).is_empty());
+        assert!(!String::from_utf8_lossy(&c.bytes).contains("jane@example.com"));
     }
 
     #[test]

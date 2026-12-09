@@ -40,6 +40,15 @@ impl AppError {
             retry_after_s: Some(retry_after_s),
         }
     }
+    /// 429 `busy`: the server is occupied with this install or other reports.
+    pub fn busy() -> Self {
+        AppError {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: "busy",
+            message: "busy, try again later".into(),
+            retry_after_s: Some(30),
+        }
+    }
     /// A 500 that logs the cause (which must not contain secrets or presigned URLs)
     /// and tells the client nothing about internals.
     pub fn internal(context: &str, err: impl std::fmt::Display) -> Self {
@@ -48,8 +57,16 @@ impl AppError {
     }
 }
 
+/// Postgres `lock_not_available` (a `lock_timeout` expired).
+const LOCK_NOT_AVAILABLE: &str = "55P03";
+
 impl From<sqlx::Error> for AppError {
     fn from(e: sqlx::Error) -> Self {
+        if let sqlx::Error::Database(d) = &e {
+            if d.code().as_deref() == Some(LOCK_NOT_AVAILABLE) {
+                return AppError::busy();
+            }
+        }
         AppError::internal("database", e)
     }
 }

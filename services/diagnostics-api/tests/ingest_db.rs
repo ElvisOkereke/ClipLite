@@ -635,3 +635,63 @@ async fn complete_is_refused_while_every_scan_slot_is_busy(db: PgPool) {
     let state: String = sqlx::query_scalar("SELECT state FROM reports").fetch_one(&db).await.unwrap();
     assert_eq!(state, "pending");
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn failed_auth_does_not_spend_the_global_create_ceiling(db: PgPool) {
+    let t = app_custom(db.clone(), |s| {
+        s.limiter = std::sync::Arc::new(cliplite_diagnostics_api::RateLimiter::with_global(1000, 1000, 2));
+    });
+    let victim = Install::new();
+    create(&t, &victim, 100).await;
+    let impostor = Install { id: victim.id.clone(), secret: "d".repeat(64) };
+    for _ in 0..5 {
+        let body = create_body(&manifest(&victim.id), 100, &impostor.hash());
+        let (st, _, _) = send(&t.router, req("POST", PATH_REPORTS, Some(&impostor.secret), Some(body))).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+    create(&t, &Install::new(), 100).await;
+    let i = Install::new();
+    let body = create_body(&manifest(&i.id), 100, &i.hash());
+    let (st, _, _) = send(&t.router, req("POST", PATH_REPORTS, Some(&i.secret), Some(body))).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(count(&db, &format!("SELECT count(*) FROM installs WHERE id = '{}'", i.id)).await, 0, "rolled back");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn create_gives_up_on_a_locked_install_with_429_busy(db: PgPool) {
+    let t = app(db.clone());
+    let i = Install::new();
+    create(&t, &i, 100).await;
+    // A complete scanning a bundle holds this share lock.
+    let mut holder = db.begin().await.unwrap();
+    sqlx::query("SELECT id FROM installs WHERE id = $1::uuid FOR SHARE")
+        .bind(&i.id)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let body = create_body(&manifest(&i.id), 100, &i.hash());
+    let (st, v, h) = send(&t.router, req("POST", PATH_REPORTS, Some(&i.secret), Some(body))).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    assert_eq!(v["code"], "busy");
+    assert_eq!(v["retry_after_s"], 30);
+    assert!(h.contains_key("retry-after"));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    holder.rollback().await.unwrap();
+    assert_eq!(count(&db, "SELECT count(*) FROM reports").await, 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn seen_again_needs_a_completed_report_of_the_same_app_version(db: PgPool) {
+    let t = app(db.clone());
+    let i = Install::new();
+    full_upload(&t, &i, &clean_bundle(&manifest(&i.id))).await; // app_version 1.4.0
+    let fp = fingerprint(&inputs());
+    for v in ["1.5.0", "1.4.1", "0.0.1"] {
+        let body = json!({ "install_id": i.id, "fingerprint": fp, "app_version": v, "count": 1000 });
+        let (st, _, _) = send(&t.router, req("POST", PATH_SEEN_AGAIN, Some(&i.secret), Some(body))).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
+    }
+    assert_eq!(count(&db, "SELECT count(*) FROM report_seen").await, 0);
+    assert_eq!(group_counts(&db).await, (1, 1));
+}

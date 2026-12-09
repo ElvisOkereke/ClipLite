@@ -135,6 +135,12 @@ mod tests {
     }
 
     #[test]
+    fn ipv4_peers_on_a_dual_stack_socket_are_keyed_as_ipv4() {
+        let mapped: SocketAddr = "[::ffff:198.51.100.7]:5000".parse().unwrap();
+        assert_eq!(client_ip(&h(&[]), Some(mapped), false), "198.51.100.7");
+    }
+
+    #[test]
     fn fly_header_is_trusted_with_the_env_flag() {
         let peer: SocketAddr = "198.51.100.7:5000".parse().unwrap();
         assert_eq!(client_ip(&h(&[("fly-client-ip", "203.0.113.9")]), Some(peer), true), "203.0.113.9");

@@ -1,6 +1,13 @@
 //! Configuration from the environment. Every variable is required except
 //! `DASHBOARD_GITHUB_USER_IDS` (empty or unset means nobody may use the dashboard),
-//! `PORT` (default 8080) and `TRUST_FLY_CLIENT_IP` (default false). Startup fails with a list of every missing or invalid variable.
+//! `PORT` (default 8080) and `TRUST_FLY_CLIENT_IP`. Startup fails with a list of every
+//! missing or invalid variable.
+//!
+//! `TRUST_FLY_CLIENT_IP` decides whether the per-IP rate limit keys on the
+//! `Fly-Client-IP` header from any peer. Unset, it defaults to true on Fly (`FLY_APP_NAME`
+//! is set) and false elsewhere; an explicit `true`/`false` always wins. Without it the
+//! header is trusted only from Fly's private network (`fdaa::/16`). The server listens
+//! dual-stack on `[::]:PORT`, so IPv4 peers appear as IPv4 addresses too.
 
 use std::fmt;
 
@@ -33,7 +40,7 @@ pub struct Config {
     /// Numeric GitHub user ids allowed into the dashboard; empty = everyone rejected.
     pub dashboard_github_user_ids: Vec<u64>,
     pub port: u16,
-    /// Trust `Fly-Client-IP` from any peer (default off: only from Fly's `fdaa::/16`).
+    /// Trust `Fly-Client-IP` from any peer (see [`trust_fly_client_ip`]).
     pub trust_fly_client_ip: bool,
 }
 
@@ -113,14 +120,13 @@ impl Config {
                 0
             }),
         };
-        let trust_fly_client_ip = match get("TRUST_FLY_CLIENT_IP").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-            None | Some("") | Some("false") | Some("0") => false,
-            Some("true") | Some("1") => true,
-            Some(_) => {
-                problems.push("TRUST_FLY_CLIENT_IP must be true or false".into());
-                false
-            }
-        };
+        let trust_fly_client_ip =
+            trust_fly_client_ip(get("TRUST_FLY_CLIENT_IP").as_deref(), get("FLY_APP_NAME").as_deref()).unwrap_or_else(
+                |e| {
+                    problems.push(e);
+                    false
+                },
+            );
         if !problems.is_empty() {
             return Err(ConfigError(problems));
         }
@@ -138,6 +144,19 @@ impl Config {
             port,
             trust_fly_client_ip,
         })
+    }
+}
+
+/// Whether to trust `Fly-Client-IP` from any peer. An explicit `TRUST_FLY_CLIENT_IP`
+/// (`true`/`false`/`1`/`0`) always wins; otherwise it is on when running on Fly
+/// (`FLY_APP_NAME` is set by Fly), where only Fly's proxy can reach the app and it
+/// overwrites the header, and off elsewhere.
+pub fn trust_fly_client_ip(explicit: Option<&str>, fly_app_name: Option<&str>) -> Result<bool, String> {
+    match explicit.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("true") | Some("1") => Ok(true),
+        Some("false") | Some("0") => Ok(false),
+        None | Some("") => Ok(fly_app_name.is_some_and(|n| !n.trim().is_empty())),
+        Some(_) => Err("TRUST_FLY_CLIENT_IP must be true or false".into()),
     }
 }
 
@@ -192,6 +211,28 @@ mod tests {
         assert_eq!(c.dashboard_github_user_ids, vec![123, 456]);
         assert_eq!(c.port, 8080);
         assert!(!c.trust_fly_client_ip, "off by default");
+    }
+
+    #[test]
+    fn trust_default_depends_on_running_on_fly() {
+        assert_eq!(trust_fly_client_ip(None, None), Ok(false));
+        assert_eq!(trust_fly_client_ip(None, Some("")), Ok(false));
+        assert_eq!(trust_fly_client_ip(None, Some("cliplite-diag")), Ok(true));
+        assert_eq!(trust_fly_client_ip(Some(""), Some("cliplite-diag")), Ok(true));
+        // An explicit value always wins.
+        assert_eq!(trust_fly_client_ip(Some("false"), Some("cliplite-diag")), Ok(false));
+        assert_eq!(trust_fly_client_ip(Some("0"), Some("cliplite-diag")), Ok(false));
+        assert_eq!(trust_fly_client_ip(Some("TRUE"), None), Ok(true));
+        assert!(trust_fly_client_ip(Some("maybe"), Some("x")).is_err());
+    }
+
+    #[test]
+    fn on_fly_the_header_is_trusted_by_default() {
+        let mut m = full();
+        m.insert("FLY_APP_NAME", "cliplite-diag".into());
+        assert!(load(&m).unwrap().trust_fly_client_ip);
+        m.insert("TRUST_FLY_CLIENT_IP", "false".into());
+        assert!(!load(&m).unwrap().trust_fly_client_ip);
     }
 
     #[test]

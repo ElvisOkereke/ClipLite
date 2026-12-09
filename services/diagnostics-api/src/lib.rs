@@ -70,7 +70,40 @@ impl AppState {
     }
 }
 
+/// A listener on `addr` (normally `[::]:PORT`) with `IPV6_V6ONLY` off: IPv6 peers (Fly's
+/// proxy on `fdaa::/16`) and IPv4 peers (as IPv4-mapped addresses) both reach the app,
+/// with their real address as the peer.
+pub fn dual_stack_listener(addr: std::net::SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    use socket2::{Domain, Socket, Type};
+    let socket = Socket::new(Domain::IPV6, Type::STREAM, None)?;
+    socket.set_only_v6(false)?;
+    socket.set_reuse_address(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+    tokio::net::TcpListener::from_std(socket.into())
+}
+
 /// The full HTTP app (ingest routes plus `/healthz`).
 pub fn router(state: AppState) -> Router {
     routes::router(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn listener_accepts_ipv4_and_ipv6() {
+        let l = dual_stack_listener("[::]:0".parse().unwrap()).unwrap();
+        let port = l.local_addr().unwrap().port();
+        for target in [format!("127.0.0.1:{port}"), format!("[::1]:{port}")] {
+            let connect = tokio::net::TcpStream::connect(target.clone());
+            let (c, a) = tokio::join!(connect, l.accept());
+            c.unwrap();
+            let peer = a.unwrap().1.ip();
+            let key = ratelimit::ip_key(peer);
+            assert!(key == "127.0.0.1" || key == "::/64", "{target}: peer {peer} keyed {key}");
+        }
+    }
 }

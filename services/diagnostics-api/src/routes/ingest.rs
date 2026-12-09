@@ -25,6 +25,8 @@ use crate::{bundle, AppState, MAX_BUNDLE_BYTES, MAX_MANIFEST_BYTES, UPLOAD_URL_E
 const MAX_CREATE_BODY: usize = MAX_MANIFEST_BYTES + 4 * 1024;
 const MAX_SEEN_AGAIN_BODY: usize = 4 * 1024;
 const MAX_SHORT_FIELD: usize = 64;
+/// How long create waits for the install row lock before answering 429 `busy`.
+const CREATE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Most occurrences one seen-again may report, and most stored per (install,
 /// fingerprint, app version).
 const MAX_SEEN_COUNT: u32 = 1000;
@@ -122,7 +124,6 @@ pub async fn create_report(
     let install_id = parse_install_id(&m.install_id)?;
     version_field("app_version", &m.app_version)?;
     version_field("git_sha", &m.git_sha)?;
-    limit_global_create(&state)?;
 
     // Never trust a client fingerprint: computed here from the inputs.
     let (fp_version, fingerprint) = server_fingerprint(&m.fingerprint_inputs);
@@ -138,10 +139,13 @@ pub async fn create_report(
     let report_id = Uuid::new_v4();
     let key = upload_key(install_id, report_id);
     let mut tx = state.db.begin().await?;
+    // A complete may hold this install's share lock while it scans; don't wait long.
+    sqlx::query(&format!("SET LOCAL lock_timeout = '{}ms'", CREATE_LOCK_TIMEOUT.as_millis())).execute(&mut *tx).await?;
     register_or_verify(&mut tx, install_id, &hash).await?;
     // Only after the secret is verified, so a stranger cannot spend this install's budget
     // (on 429 the transaction rolls back, including a first registration).
     limit_install(&state, install_id)?;
+    limit_global_create(&state)?;
     let group_id = upsert_group(&mut tx, fp_version, &fingerprint, &title(&title_inputs)).await?;
     sqlx::query(
         "INSERT INTO reports (id, install_id, group_id, app_version, git_sha, trigger, manifest, object_key,
@@ -208,12 +212,7 @@ pub async fn complete_report(
 
     let _permit = match tokio::time::timeout(state.scan_wait, state.scan_permits.clone().acquire_owned()).await {
         Ok(Ok(p)) => p,
-        _ => {
-            let mut e = AppError::rate_limited(30);
-            e.code = "busy";
-            e.message = "busy scanning other reports, try again later".into();
-            return Err(e);
-        }
+        _ => return Err(AppError::busy()),
     };
 
     let mut tx = state.db.begin().await?;
@@ -334,14 +333,16 @@ pub async fn seen_again(
 
     let mut tx = state.db.begin().await?;
     verify(lock_install(&mut tx, install_id).await?, &hash)?;
-    // Only for a group this install has a completed report in: nobody can inflate a
-    // group they never reported (404 makes the client drop the ping).
+    // Only for a group this install has a completed report in, from the same app version:
+    // nobody can inflate a group they never reported, or multiply one report by varying
+    // app_version (404 makes the client drop the ping).
     let groups: Vec<i64> = sqlx::query_scalar(
         "SELECT DISTINCT g.id FROM groups g JOIN reports r ON r.group_id = g.id
-         WHERE g.fingerprint = $1 AND r.install_id = $2 AND r.state <> 'pending'",
+         WHERE g.fingerprint = $1 AND r.install_id = $2 AND r.app_version = $3 AND r.state <> 'pending'",
     )
     .bind(&req.fingerprint)
     .bind(install_id)
+    .bind(&req.app_version)
     .fetch_all(&mut *tx)
     .await?;
     if groups.is_empty() {
