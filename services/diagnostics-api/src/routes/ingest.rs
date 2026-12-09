@@ -18,7 +18,9 @@ use uuid::Uuid;
 use crate::auth::{bearer_secret, constant_time_eq, is_valid_hash, secret_hash, ClientIp};
 use crate::db::{find_install, is_deleted_secret, lock_install, register_or_verify, share_lock_install, verify};
 use crate::error::{AppError, AppResult};
-use crate::grouping::{clear_empty_titles, is_valid_fingerprint, refresh_counts, server_fingerprint, title, upsert_group};
+use crate::grouping::{
+    clear_empty_titles, is_valid_fingerprint, refresh_counts, server_fingerprint, title, upsert_group,
+};
 use crate::{bundle, AppState, MAX_BUNDLE_BYTES, MAX_MANIFEST_BYTES, UPLOAD_URL_EXPIRY};
 
 /// Create body: the manifest plus a little room for the other two fields.
