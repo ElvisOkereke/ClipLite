@@ -23,6 +23,8 @@ interface Props {
   audio: AudioDevices;
   /** Reports whether the form holds edits that weren't saved. */
   onDirtyChange: (dirty: boolean) => void;
+  /** Diagnostics consent changed (applied at once, outside the draft). */
+  onConsentChange: (consent: boolean | null) => void;
 }
 
 /** Right-hand settings panel. Edits stay in a draft while the sheet is open;
@@ -44,7 +46,7 @@ export function SettingsSheet({ open, onRequestClose, ...panel }: Props) {
   );
 }
 
-function SettingsPanel({ settings, onSave, ready, hwEncoder, recording, audio, onDirtyChange }: Omit<Props, "open" | "onRequestClose">) {
+function SettingsPanel({ settings, onSave, ready, hwEncoder, recording, audio, onDirtyChange, onConsentChange }: Omit<Props, "open" | "onRequestClose">) {
   const [draft, setDraft] = useState<Settings>({ ...settings });
   // What the form last matched on disk: its opening copy, then each saved draft.
   const [baseline, setBaseline] = useState<Settings>(draft);
@@ -76,7 +78,7 @@ function SettingsPanel({ settings, onSave, ready, hwEncoder, recording, audio, o
         <HotkeysSection hotkeys={draft.hotkeys} onChange={updateHotkey} refreshKey={appliedTick} />
         <OverlaySection s={draft} update={update} />
         <StorageSection s={draft} update={update} />
-        <DiagnosticsSection />
+        <DiagnosticsSection onConsentChange={onConsentChange} />
       </div>
       <div className="sheet-foot">
         <span className="sheet-foot-note" aria-live="polite">{dirty ? "Unsaved changes" : ""}</span>

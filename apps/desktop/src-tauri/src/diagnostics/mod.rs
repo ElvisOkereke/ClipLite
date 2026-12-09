@@ -3,9 +3,16 @@
 //! `app_dir()/reports/pending/`, and crash / unclean-shutdown detection.
 //!
 //! Never blocks the caller: the event hooks only update in-memory state under
-//! a short lock; reports are built on a background thread.
-//! Uploading (consent, queue, client) is a separate layer.
+//! a short lock; reports are built on a background thread and uploaded by the
+//! uploader thread ([`start_uploader`]).
+//!
+//! Consent gates building, not only sending: without `diagnostics_consent ==
+//! Some(true)` no automatic report is built at all. "Send a report now" builds
+//! a preview in `reports/preview/` and queues it only when the user confirms.
+pub mod client;
 pub mod crash;
+pub mod identity;
+pub mod queue;
 pub mod report;
 pub mod sysinfo;
 pub mod triggers;
@@ -13,13 +20,15 @@ pub mod triggers;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 use cliplite_diag::{AudioDevice, AudioKind, ClipTiming, HealthSample, KnownSecrets, Trigger, TriggerKind};
 use tauri::{AppHandle, Manager};
 
 use crate::recorder::RecorderState;
 use crate::settings::{app_dir, Settings};
+use queue::{Queue, UploadConfig};
 use triggers::{DiagEvent, TriggerEngine};
 
 /// A gap between health samples longer than this means a new engine run.
@@ -176,8 +185,18 @@ fn fire_event(app: &AppHandle, ev: DiagEvent) -> Option<Trigger> {
     d.engine.on_event(ev, now)
 }
 
-/// Build a report for `trigger` on a background thread (errors are logged).
+/// Build a report for `trigger` on a background thread and queue it (errors
+/// are logged). Nothing is built without diagnostics consent.
 fn spawn_report(app: &AppHandle, trigger: Trigger, error: Option<String>, previous_tail: bool) {
+    let consent = crate::commands::settings_of(app).diagnostics_consent;
+    if !queue::should_build(consent, false) {
+        log::info!("diagnostics: {:?} trigger, no report (diagnostics are off)", trigger.kind);
+        if trigger.kind == TriggerKind::Crash {
+            // Not reported later either: crashes from before consent stay local.
+            crash::mark_reported(&app_dir(), &crash::pending_records(&app_dir()));
+        }
+        return;
+    }
     let app = app.clone();
     let spawned = std::thread::Builder::new().name("diag-report".into()).spawn(move || {
         let _one_at_a_time = BUILD.lock().unwrap_or_else(|e| e.into_inner());
@@ -188,6 +207,15 @@ fn spawn_report(app: &AppHandle, trigger: Trigger, error: Option<String>, previo
             Ok(path) => {
                 crash::mark_reported(&app_dir(), &records);
                 log::info!("diagnostics: {kind:?} report written to {}", path.display());
+                // Turned off while building: discard.
+                if !queue::should_build(crate::commands::settings_of(&app).diagnostics_consent, false) {
+                    let _ = std::fs::remove_file(&path);
+                    return;
+                }
+                match queue().enqueue(&path, false, crash::unix_now()) {
+                    Ok(()) => wake_uploader(),
+                    Err(e) => log::warn!("diagnostics: report not queued: {e:#}"),
+                }
             }
             Err(e) => log::warn!("diagnostics: {kind:?} report not built: {e:#}"),
         }
@@ -197,9 +225,95 @@ fn spawn_report(app: &AppHandle, trigger: Trigger, error: Option<String>, previo
     }
 }
 
+/// "Send a report now": build a manual report (with the user's note) in
+/// `reports/preview/` for the user to look at. Blocking: call off the UI thread.
+/// Queued only by [`confirm_preview`].
+pub fn build_preview(app: &AppHandle, note: Option<String>) -> anyhow::Result<PathBuf> {
+    let _one_at_a_time = BUILD.lock().unwrap_or_else(|e| e.into_inner());
+    queue().prune_previews(queue::MAX_PREVIEWS.saturating_sub(1));
+    let mut ctx = gather(app, None, &[], false);
+    ctx.out_dir = queue().preview_dir();
+    ctx.note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    let trigger = Trigger { kind: TriggerKind::Manual, detail: "sent from Settings".into() };
+    report::build(trigger, &ctx)
+}
+
+/// The user confirmed a preview: queue it (the install identity is created
+/// now if there is none) and wake the uploader.
+pub fn confirm_preview(path: &std::path::Path) -> anyhow::Result<()> {
+    identity::load_or_create(queue().root())?;
+    queue().promote_preview(path, crash::unix_now())?;
+    wake_uploader();
+    Ok(())
+}
+
+/// The app's upload queue (`app_dir()/reports/`).
+pub fn queue() -> &'static Queue {
+    static QUEUE: OnceLock<Queue> = OnceLock::new();
+    QUEUE.get_or_init(|| Queue::new(&app_dir()))
+}
+
 /// Where pending reports go.
 pub fn pending_dir() -> PathBuf {
-    app_dir().join("reports").join("pending")
+    queue().pending_dir()
+}
+
+/// Uploader wake-up flag.
+static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+/// Passes run at least this often (backoff and `next_try` decide what is sent).
+const UPLOAD_INTERVAL: Duration = Duration::from_secs(60);
+/// First pass after launch: let startup finish first.
+const FIRST_PASS_DELAY: Duration = Duration::from_secs(20);
+
+/// Run an upload pass soon (a report was queued, consent turned on).
+pub fn wake_uploader() {
+    let (flag, cv) = &WAKE;
+    *flag.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    cv.notify_one();
+}
+
+/// The uploader thread: a pass every minute or when woken. All network I/O
+/// (blocking, 10 s timeouts) happens here; failures are only logged.
+pub fn start_uploader(app: AppHandle) {
+    let spawned = std::thread::Builder::new().name("diag-upload".into()).spawn(move || {
+        let mut transport: Option<client::HttpTransport> = None;
+        let mut wait = FIRST_PASS_DELAY;
+        loop {
+            {
+                let (flag, cv) = &WAKE;
+                let woken = flag.lock().unwrap_or_else(|e| e.into_inner());
+                let (mut woken, _) = cv.wait_timeout_while(woken, wait, |w| !*w).unwrap_or_else(|e| e.into_inner());
+                *woken = false;
+            }
+            wait = UPLOAD_INTERVAL;
+            let settings = crate::commands::settings_of(&app);
+            let cfg = UploadConfig {
+                consent: settings.diagnostics_consent == Some(true),
+                endpoint: settings.diagnostics_endpoint.clone(),
+            };
+            if !queue::upload_enabled(&cfg.endpoint) {
+                continue;
+            }
+            if transport.is_none() {
+                match client::HttpTransport::new() {
+                    Ok(t) => transport = Some(t),
+                    Err(e) => {
+                        log::warn!("diagnostics: HTTP client unavailable: {e:#}");
+                        continue;
+                    }
+                }
+            }
+            if let Some(t) = &transport {
+                let s = queue().process(t, &cfg, crash::unix_now());
+                if s != queue::PassSummary::default() {
+                    log::info!("diagnostics: upload pass: {s:?}");
+                }
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        log::warn!("diagnostics: uploader thread not started: {e}");
+    }
 }
 
 /// The report context from current app state.
@@ -231,7 +345,7 @@ fn gather(app: &AppHandle, error: Option<String>, records: &[PathBuf], previous_
 
     report::ReportCtx {
         out_dir: pending_dir(),
-        install_id: String::new(),
+        install_id: identity::load(&app_dir()).map(|i| i.install_id).unwrap_or_default(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         git_sha: option_env!("CLIPLITE_GIT_SHA").unwrap_or("unknown").to_string(),
         system,

@@ -1,0 +1,64 @@
+# ClipLite privacy notice: diagnostics
+
+ClipLite can send a diagnostics report when something goes wrong, so problems get found and fixed without you having to describe them. This page explains what is sent, why, how long it is kept, and how to turn it off or delete it.
+
+Diagnostics are **off until you say yes**. ClipLite asks once, on the first launch after this feature arrived. If you choose **Not now** or close the question, nothing is collected or sent.
+
+## When a report is made
+
+Only while diagnostics are on, and only when something goes wrong:
+
+- recording runs much slower than it should (below 80% of the target frame rate for 30 seconds)
+- recording stutters often (more than 10 stalls a minute)
+- the capture engine has to restart 3 or more times within 10 minutes
+- ClipLite crashes
+- saving a clip fails
+- the same action fails 3 or more times within 10 minutes
+
+You can also send one yourself from **Settings → Diagnostics → Send a report now**, with an optional note. ClipLite first opens the report in Explorer so you can look inside, and sends it only if you confirm. That works even when automatic diagnostics are off.
+
+## What a report contains
+
+A report is a zip file of at most 5 MB:
+
+- **System info:** Windows version, CPU, amount of memory, graphics cards (model and driver version), displays (resolution, refresh rate, scaling), and which video encoder and capture method ClipLite used.
+- **ClipLite settings,** with folder paths cleaned (see below).
+- **Capture health:** frames per second, stalls and buffer length for the last 5 minutes.
+- **Logs:** ClipLite's own logs since it started, cleaned, at most 3 MB.
+- **Clip timing,** when the problem is about the last saved clip: a summary of frame timing (no video).
+- **Crash details** when ClipLite crashed.
+- Your **note**, if you wrote one.
+- A random **install id**. It is not tied to you or your PC; it only groups reports from the same install so repeats are counted instead of re-sent.
+
+**Game and app names are included,** because many problems only happen with a certain game.
+
+## What is never sent
+
+- Video, screenshots or audio. Clips never leave your PC.
+- Your name, your Windows user name or your PC's name.
+
+Before a report leaves your PC, ClipLite replaces your user name, home folder (including the short `C:\Users\NAME~1` form), PC name and audio device names with placeholders like `<user>`, `<home>`, `<machine>` and `<mic-1>`. Email addresses and IP addresses are masked too. The server checks every report again for anything that looks like a user folder, an email or an IP address and removes it.
+
+## Why
+
+Only to find and fix problems in ClipLite: to see which hardware, drivers and settings a problem happens on, and whether a fix worked. Reports are not used for advertising, are not sold, and are not shared with anyone else.
+
+## How it is sent and kept
+
+- Reports go over an encrypted connection (HTTPS) to ClipLite's diagnostics server. The files are kept in private storage that only the developer can read after signing in.
+- If you're offline, reports wait on your PC (at most 20 reports or 50 MB, oldest dropped first) in the `reports` folder of ClipLite's data folder (`%USERPROFILE%\.cliplite\reports`). Use **Open reports folder** to see them.
+- If the same problem happens again within 24 hours, ClipLite only sends a small "seen again" count instead of another full report.
+
+**Retention:** report files are deleted after **90 days**. The summary data (the fields listed above, without logs) is deleted after **1 year**.
+
+## Turning it off
+
+Untick **Send diagnostics automatically** in **Settings → Diagnostics**. Nothing more is sent, and reports waiting on your PC are deleted.
+
+## Deleting your data
+
+**Settings → Diagnostics → Delete my data** deletes everything the server holds for your install, deletes reports waiting on your PC, turns diagnostics off, and gives your install a new random id. If you're offline at that moment, ClipLite deletes the server data as soon as it can reach the server again.
+
+## Questions
+
+Open an issue on GitHub: <https://github.com/ElvisOkereke/ClipLite/issues>. Please don't paste a report into a public issue.

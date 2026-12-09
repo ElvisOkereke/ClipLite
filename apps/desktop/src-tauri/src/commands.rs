@@ -1041,6 +1041,12 @@ pub fn get_settings(state: State<'_, SettingsState>) -> Settings {
 #[tauri::command]
 pub fn save_settings(app: AppHandle, mut settings: Settings, state: State<'_, SettingsState>) -> Result<(), String> {
     settings.settings_version = SETTINGS_VERSION;
+    {
+        // Owned by the diagnostics commands: a form copy never overwrites them.
+        let cur = state.0.lock().unwrap();
+        settings.diagnostics_consent = cur.diagnostics_consent;
+        settings.diagnostics_endpoint = cur.diagnostics_endpoint.clone();
+    }
     settings.save().map_err(|e| e.to_string())?;
     let old = std::mem::replace(&mut *state.0.lock().unwrap(), settings.clone());
     if old.asset_dirs() != settings.asset_dirs() {
@@ -1144,6 +1150,134 @@ pub fn apply_hotkeys(app: AppHandle, state: State<'_, SettingsState>) -> Result<
     let hotkeys = state.0.lock().unwrap().hotkeys.clone();
     crate::reregister_hotkeys(&app, &hotkeys);
     Ok(())
+}
+
+// ── Diagnostics ───────────────────────────────────────────────────────────────
+
+/// What Settings → Diagnostics shows.
+#[derive(Debug, Serialize)]
+pub struct DiagnosticsStatus {
+    pub consent: Option<bool>,
+    /// False when this build has no diagnostics endpoint.
+    pub upload_enabled: bool,
+    /// Unix s of the last report or seen-again ping sent.
+    pub last_sent: Option<u64>,
+    /// Reports waiting to be sent.
+    pub pending: usize,
+}
+
+fn diagnostics_status_of(app: &AppHandle) -> DiagnosticsStatus {
+    let s = settings_of(app);
+    let q = diagnostics::queue();
+    DiagnosticsStatus {
+        consent: s.diagnostics_consent,
+        upload_enabled: diagnostics::queue::upload_enabled(&s.diagnostics_endpoint),
+        last_sent: q.last_sent(),
+        pending: q.items().len(),
+    }
+}
+
+/// Store a consent change (memory and disk).
+fn store_consent(app: &AppHandle, consent: Option<bool>) -> Result<(), String> {
+    let state = app.state::<SettingsState>();
+    let mut s = state.0.lock().unwrap();
+    s.diagnostics_consent = consent;
+    s.save().map_err(|e| e.to_string())
+}
+
+/// Run blocking work (file and network I/O) on its own thread, never the UI
+/// thread or an async worker (the blocking HTTP client must not run there).
+async fn off_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("diag-command".into())
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .map_err(|e| e.to_string())?;
+    rx.await.map_err(|_| "diagnostics task failed".to_string())
+}
+
+#[tauri::command]
+pub fn diagnostics_status(app: AppHandle) -> DiagnosticsStatus {
+    diagnostics_status_of(&app)
+}
+
+/// Turn automatic diagnostics on (creates the install identity) or off
+/// (clears the queue: nothing already built is sent).
+#[tauri::command]
+pub async fn set_diagnostics_consent(app: AppHandle, on: bool) -> Result<DiagnosticsStatus, String> {
+    store_consent(&app, Some(on))?;
+    let app2 = app.clone();
+    off_thread(move || {
+        let q = diagnostics::queue();
+        if on {
+            if let Err(e) = diagnostics::identity::load_or_create(q.root()) {
+                log::warn!("diagnostics: identity not created: {e:#}");
+            }
+            diagnostics::wake_uploader();
+        } else {
+            q.clear();
+        }
+        log::info!("diagnostics: automatic reports turned {}", if on { "on" } else { "off" });
+        diagnostics_status_of(&app2)
+    })
+    .await
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReportPreview {
+    pub preview_path: String,
+}
+
+/// Build a manual report with the user's note and show it in Explorer.
+/// Nothing is sent until `confirm_send`.
+#[tauri::command]
+pub async fn send_report_now(app: AppHandle, note: Option<String>) -> Result<ReportPreview, String> {
+    let path = off_thread(move || diagnostics::build_preview(&app, note)).await?.map_err(|e| format!("{e:#}"))?;
+    let preview_path = path.to_string_lossy().into_owned();
+    if let Err(e) = clip_files::reveal_in_explorer(&preview_path) {
+        log::warn!("diagnostics: preview not shown: {e}");
+    }
+    Ok(ReportPreview { preview_path })
+}
+
+/// The user confirmed the preview: queue it for upload.
+#[tauri::command]
+pub async fn confirm_send(app: AppHandle, path: String) -> Result<(), String> {
+    if !diagnostics::queue::upload_enabled(&settings_of(&app).diagnostics_endpoint) {
+        return Err("Sending reports isn't set up in this build of ClipLite.".into());
+    }
+    off_thread(move || diagnostics::confirm_preview(std::path::Path::new(&path))).await?.map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub fn open_reports_folder() -> Result<(), String> {
+    let dir = diagnostics::queue().reports_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Process::new("explorer").arg(&dir).spawn().map(|_| ()).map_err(|e| format!("Could not open Explorer: {e}"))
+}
+
+/// "Delete my data": turn diagnostics off, clear the queue, rotate the
+/// identity and delete everything the server holds for the old one (queued
+/// and retried when offline).
+#[tauri::command]
+pub async fn delete_my_data(app: AppHandle) -> Result<diagnostics::queue::DeleteOutcome, String> {
+    store_consent(&app, Some(false))?;
+    let endpoint = settings_of(&app).diagnostics_endpoint;
+    let outcome = off_thread(move || {
+        let q = diagnostics::queue();
+        match diagnostics::client::HttpTransport::new() {
+            Ok(t) => q.delete_my_data(&t, &endpoint),
+            Err(e) => {
+                log::warn!("diagnostics: HTTP client unavailable, delete queued: {e:#}");
+                q.delete_my_data(&diagnostics::client::Offline, &endpoint)
+            }
+        }
+    })
+    .await?;
+    log::info!("diagnostics: delete my data: {outcome:?}");
+    Ok(outcome)
 }
 
 // ── Utility ───────────────────────────────────────────────────────────────────

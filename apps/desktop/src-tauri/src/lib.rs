@@ -87,6 +87,12 @@ pub fn run() {
             commands::describe_hotkeys,
             commands::default_hotkeys,
             commands::chord_from_web,
+            commands::diagnostics_status,
+            commands::set_diagnostics_consent,
+            commands::send_report_now,
+            commands::confirm_send,
+            commands::open_reports_folder,
+            commands::delete_my_data,
             overlay::overlay_ready,
             overlay::hide_overlay,
         ])
@@ -96,6 +102,8 @@ pub fn run() {
             let settings = settings::Settings::load();
             *app.state::<settings::SettingsState>().0.lock().unwrap() = settings.clone();
             allow_asset_dirs(app.handle(), &settings);
+            // Diagnostics upload queue (background thread; consent checked per pass).
+            diagnostics::start_uploader(app.handle().clone());
 
             tray::setup_tray(app)?;
 
