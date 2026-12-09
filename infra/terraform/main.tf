@@ -20,6 +20,12 @@ resource "cloudflare_r2_bucket_lifecycle" "diagnostics" {
       id      = "expire-bundles"
       enabled = true
 
+      # Empty prefix = the whole bucket, so abandoned uploads/ objects expire too,
+      # not just finished reports/.
+      conditions = {
+        prefix = ""
+      }
+
       delete_objects_transition = {
         condition = {
           type    = "Age"

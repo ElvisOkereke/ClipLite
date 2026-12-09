@@ -36,7 +36,7 @@ Terraform creates the project, database and role. Do not create them by hand.
    fly apps create <app>
    ```
 
-3. Create a deploy token for GitHub Actions and keep it for step 7:
+3. Create a deploy-scoped token for GitHub Actions (it can only deploy this one app, unlike a personal token) and keep it for step 7:
 
    ```powershell
    fly tokens create deploy -a <app>
@@ -112,6 +112,8 @@ In the repo: **Settings, Secrets and variables, Actions, New repository secret**
 |---|---|---|
 | `FLY_API_TOKEN` | the deploy token from step 3 | the `deploy` job in `.github/workflows/diagnostics-api.yml`. Until it exists, that job is skipped, not failed. |
 | `CLIPLITE_DIAG_URL` | `https://<app>.fly.dev` | desktop release builds (see below) |
+
+**Protect the deploy with an environment.** The `deploy` job runs in a GitHub environment named `production`. Create it first: **Settings, Environments, New environment**, name `production`, tick **Required reviewers** and add yourself (and optionally restrict **Deployment branches** to `main`). Then store `FLY_API_TOKEN` as an *environment* secret there (or as a repository secret) so only approved runs of that job can read it. Each deploy then waits for your approval. If the environment doesn't exist GitHub creates it with no protection, so do this before adding the token.
 
 **Desktop build note.** The desktop app reads `CLIPLITE_DIAG_URL` at compile time (`option_env!`). An empty or missing value means this build never uploads anything and consent is moot, so a build made without it is a normal ClipLite with the feature switched off. The endpoint is fixed per build and is not a secret (it is the public API address). There is no release workflow in this repo yet, so for now a local installer build sets it by hand:
 

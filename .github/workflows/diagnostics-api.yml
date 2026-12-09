@@ -102,13 +102,16 @@ jobs:
     needs: test
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    env:
-      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+    # Owner-created environment with required reviewers (docs/diagnostics-setup.md).
+    environment: production
     steps:
-      # Secrets cannot be tested in an `if:` directly. Until the owner has done
-      # docs/diagnostics-setup.md the token is absent: skip quietly, do not fail.
+      # Secrets cannot be tested in a step `if:`. This step sees the token only to
+      # compute a boolean; until the owner has done docs/diagnostics-setup.md the
+      # token is absent: skip quietly, do not fail.
       - name: Check for FLY_API_TOKEN
         id: token
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
         run: |
           if [ -n "$FLY_API_TOKEN" ]; then
             echo "present=true" >> "$GITHUB_OUTPUT"
@@ -119,14 +122,19 @@ jobs:
 
       - uses: actions/checkout@v4
         if: steps.token.outputs.present == 'true'
+        with:
+          persist-credentials: false
 
-      - uses: superfly/flyctl-actions/setup-flyctl@master
+      # Pinned to a commit SHA (a moving branch would run unreviewed code with the token).
+      - uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1 # 1.6
         if: steps.token.outputs.present == 'true'
 
       # The build context is the repo root (path dependency on crates/cliplite-diag,
       # embedded docs/privacy.md); migrations run when the server starts.
       - name: Deploy
         if: steps.token.outputs.present == 'true'
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
         run: >
           flyctl deploy
           --config services/diagnostics-api/fly.toml
