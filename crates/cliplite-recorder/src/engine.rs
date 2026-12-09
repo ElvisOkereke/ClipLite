@@ -5,8 +5,9 @@
 //! Threads: the supervisor reads FFmpeg's stdout inline (EOF = FFmpeg died)
 //! and restarts it with backoff; a stderr drain and a stall watchdog per
 //! FFmpeg (the watchdog kills an FFmpeg that is alive but no longer produces
-//! video, so the supervisor restarts it); one worker per save /
-//! stop-recording (remux). Locks (`ring`, `rec`, `child`, `phase`, `workers`)
+//! video, so the supervisor restarts it); a health ticker (1 Hz `Health`
+//! events from the frame PTS the pump counts); one worker per save /
+//! stop-recording (remux). Locks (`ring`, `rec`, `child`, `phase`, `workers`, `health`)
 //! are never held together, and never across a remux.
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -24,6 +25,7 @@ use cliplite_core::ring::{ReplayRing, RingLimits, Snapshot};
 use cliplite_core::telemetry::{new_cid, Stage};
 use cliplite_core::ts::TsChunker;
 
+use crate::health::{snapshot_frame_pts, HealthMeter};
 use crate::recorder::{spawn_ffmpeg, spawn_stderr_drain, spawn_stderr_drain_with, StderrTail};
 use crate::recording::RecordingSink;
 use crate::stall::{is_capture_lost, StallDetector};
@@ -40,6 +42,7 @@ const BACKOFF_MAX: Duration = Duration::from_secs(5);
 const HEALTHY_RUN: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(20);
 const WATCHDOG_POLL: Duration = Duration::from_millis(100);
+const HEALTH_TICK: Duration = Duration::from_secs(1);
 /// Test hook: with the test pattern, end the first pipeline's video after this
 /// many seconds while its audio keeps FFmpeg alive (a lost ddagrab, headless).
 const TEST_VIDEO_SECS_ENV: &str = "CLIPLITE_TEST_VIDEO_SECS";
@@ -82,11 +85,15 @@ struct Shared {
     stopping: AtomicBool,
     restarts: AtomicU32,
     workers: Mutex<Vec<JoinHandle<()>>>,
+    health: Mutex<HealthMeter>,
+    /// The running pipeline's epoch (for `Health`).
+    epoch: AtomicU32,
 }
 
 pub struct Engine {
     shared: Arc<Shared>,
     supervisor: Option<JoinHandle<()>>,
+    ticker: Option<JoinHandle<()>>,
 }
 
 impl Engine {
@@ -107,6 +114,8 @@ impl Engine {
             stopping: AtomicBool::new(false),
             restarts: AtomicU32::new(0),
             workers: Mutex::new(Vec::new()),
+            health: Mutex::new(HealthMeter::new()),
+            epoch: AtomicU32::new(0),
         });
         let first = spawn_pipeline(&shared, 0, cid)?;
         let s = shared.clone();
@@ -126,7 +135,18 @@ impl Engine {
         }
         *phase = Phase::Running;
         drop(phase);
-        Ok(Engine { shared, supervisor: Some(sup) })
+        let s = shared.clone();
+        let ticker = std::thread::Builder::new()
+            .name("engine-health".into())
+            .spawn(move || health_ticker(s));
+        let ticker = match ticker {
+            Ok(t) => Some(t),
+            Err(e) => {
+                tracing::warn!(error = %e, "health ticker did not start; no Health events");
+                None
+            }
+        };
+        Ok(Engine { shared, supervisor: Some(sup), ticker })
     }
 
     /// Async: emits `ReplaySaved` or `Error` with `cid`. The clip is the ring's
@@ -149,9 +169,17 @@ impl Engine {
                     if clear {
                         s.ring.lock().unwrap().drop_through(snap.last_seq);
                     }
+                    let fps = f64::from(s.args.enc_cfg.fps);
+                    let pts = snapshot_frame_pts(&snap, fps);
+                    let clip_timing = (!pts.is_empty()).then(|| cliplite_diag::clip_timing(&pts, fps));
                     tracing::info!(stage = Stage::ReplaySaved.as_str(), cid = %cid, path = %out.display(),
-                                   duration_s = snap.secs, cleared = clear, "replay saved");
-                    Event::ReplaySaved { path: out.to_string_lossy().into_owned(), duration_s: Some(snap.secs) }
+                                   duration_s = snap.secs, cleared = clear, frames = pts.len(),
+                                   actual_fps = clip_timing.as_ref().map(|t| t.actual_fps), "replay saved");
+                    Event::ReplaySaved {
+                        path: out.to_string_lossy().into_owned(),
+                        duration_s: Some(snap.secs),
+                        clip_timing,
+                    }
                 }
                 Err(e) => Event::Error { message: format!("save failed: {e:#}") },
             };
@@ -251,6 +279,9 @@ impl Engine {
             let _ = c.kill();
         }
         let _ = sup.join();
+        if let Some(t) = self.ticker.take() {
+            let _ = t.join();
+        }
         let workers = std::mem::take(&mut *sh.workers.lock().unwrap());
         for w in workers {
             let _ = w.join();
@@ -447,6 +478,8 @@ fn run_pipeline(sh: &Shared, mut p: Pipeline, epoch: u32) -> (String, Duration) 
 
 fn pump(sh: &Shared, stdout: &mut impl Read, epoch: u32, watch: &Watch) {
     let mut chunker = TsChunker::new(epoch);
+    sh.health.lock().unwrap().reset();
+    sh.epoch.store(epoch, SeqCst);
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = match stdout.read(&mut buf) {
@@ -454,6 +487,13 @@ fn pump(sh: &Shared, stdout: &mut impl Read, epoch: u32, watch: &Watch) {
             Ok(n) => n,
         };
         let chunks = chunker.push(&buf[..n]);
+        {
+            let mut frames = chunker.drain_frame_pts().peekable();
+            if frames.peek().is_some() {
+                let mut health = sh.health.lock().unwrap();
+                frames.for_each(|pts| health.on_frame(pts));
+            }
+        }
         if chunks.is_empty() {
             continue;
         }
@@ -495,6 +535,41 @@ fn reap(sh: &Shared) -> Option<ExitStatus> {
             }
         }
     }
+}
+
+/// Once per second until the engine stops: close the health meter's second
+/// and emit `Health` (unsolicited, fresh cid). Deadlines are absolute, so the
+/// rate does not drift with the work done per tick.
+fn health_ticker(sh: Arc<Shared>) {
+    let fps = f64::from(sh.args.enc_cfg.fps);
+    let source = capture_source_name(sh.args.source);
+    sh.health.lock().unwrap().reset(); // frames from the startup window are not a second's worth
+    let mut next = Instant::now() + HEALTH_TICK;
+    loop {
+        while Instant::now() < next {
+            if sh.stopping.load(SeqCst) {
+                return;
+            }
+            std::thread::sleep(POLL.min(next.saturating_duration_since(Instant::now())));
+        }
+        if sh.stopping.load(SeqCst) {
+            return;
+        }
+        next += HEALTH_TICK;
+        if next < Instant::now() {
+            next = Instant::now() + HEALTH_TICK; // fell behind (suspended); don't burst
+        }
+        let ring_secs = sh.ring.lock().unwrap().stats().secs;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let sample = sh.health.lock().unwrap().tick(now, fps, ring_secs);
+        let epoch = sh.epoch.load(SeqCst);
+        (sh.emit)(Event::Health { sample, capture_source: source.clone(), epoch }, &new_cid());
+    }
+}
+
+/// The `CaptureSource` wire name (`ddagrab`, `gfxcapture`, `test_pattern`).
+fn capture_source_name(source: CaptureSource) -> String {
+    serde_json::to_value(source).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
 }
 
 fn sleep_unless_stopping(sh: &Shared, d: Duration) -> bool {

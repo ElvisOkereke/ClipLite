@@ -260,9 +260,11 @@ fn on_unsolicited(app: &AppHandle, ev: Event) {
         }
         // A save that outlived its request's timeout.
         // No request captured an app: the foreground app now is the best guess.
-        Event::ReplaySaved { path, duration_s } => {
+        Event::ReplaySaved { path, duration_s, .. } => {
             replay_saved(app, &path, crate::source_app::current(app), duration_s)
         }
+        // Consumed by automatic diagnostics; not logged (1 Hz).
+        Event::Health { .. } => {}
         Event::Error { message } => log::warn!("[recorder] unsolicited error: {message}"),
         other => log::debug!("[recorder] unsolicited event ignored: {other:?}"),
     }
@@ -802,7 +804,7 @@ async fn save_replay_inner(app: &AppHandle, secs: u32, cid: &str) -> Result<Stri
     let timeout = Duration::from_secs(u64::from(secs)) + SAVE_EXTRA;
     let reply = request_ok(&client, Command::SaveReplay { secs, output_path: output, clear }, cid, timeout).await;
     match reply.map_err(crate::recorder::friendly_save_error)? {
-        Event::ReplaySaved { path, duration_s } => {
+        Event::ReplaySaved { path, duration_s, .. } => {
             replay_saved(app, &path, source, duration_s);
             Ok(path)
         }

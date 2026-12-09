@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 cliplite-core.workspace = true
+cliplite-diag.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 tracing = "0.1"

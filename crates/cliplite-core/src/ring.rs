@@ -150,7 +150,7 @@ mod tests {
         let m = 1u64 << 33;
         let start = (start_s * 90_000.0) as u64 % m;
         let end = ((start_s + len_s) * 90_000.0) as u64 % m;
-        Chunk { epoch, start_pts_90k: start, end_pts_90k: end, data: vec![0x47; bytes].into() }
+        Chunk { epoch, start_pts_90k: start, end_pts_90k: end, data: vec![0x47; bytes].into(), frame_pts: vec![].into() }
     }
 
     fn psi(b: u8) -> Arc<[u8]> {

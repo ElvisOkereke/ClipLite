@@ -247,6 +247,38 @@ fn save_produces_requested_duration() {
 }
 
 #[test]
+fn replay_saved_carries_clip_timing() {
+    let mut r = engine("timing");
+    // Health arrives unsolicited, once per second, with a fresh cid.
+    let h = r.wait(secs(5), "health", |v| v["event"] == "health");
+    assert!(h["cid"].as_str().is_some_and(|c| !c.is_empty()), "{h}");
+    assert_eq!(h["capture_source"], "test_pattern", "{h}");
+    assert_eq!(h["epoch"], 0, "{h}");
+    assert_eq!(h["sample"]["target_fps"], 30.0, "{h}");
+    sleep(secs(5));
+    let h = r.wait(secs(3), "health", |v| v["event"] == "health" && v["sample"]["ring_secs"].as_f64() > Some(2.0));
+    let fps = h["sample"]["actual_fps"].as_f64().unwrap();
+    assert!((25.0..=35.0).contains(&fps), "test pattern runs at ~30 fps: {h}");
+    assert_eq!(h["sample"]["stalls"], 0, "{h}");
+
+    let out = r.out("clip.mp4");
+    let cid = r.save(3, &out);
+    let v = r.reply(&cid, secs(5));
+    expect_event(&v, "replay_saved");
+    let ct = &v["clip_timing"];
+    assert_eq!(ct["nominal_fps"], 30.0, "{v}");
+    let frames = ct["frames"].as_u64().expect("frames");
+    let span = ct["span_s"].as_f64().unwrap();
+    let dur = v["duration_s"].as_f64().unwrap();
+    // Whole 1 s chunks of 30 frames each.
+    assert_eq!(frames, (dur * 30.0).round() as u64, "{v}");
+    assert!((span - (dur - 1.0 / 30.0)).abs() < 0.01, "{v}");
+    let actual = ct["actual_fps"].as_f64().unwrap();
+    assert!((actual - 30.0).abs() < 0.5, "{v}");
+    assert_eq!(ct["gap_histogram"], serde_json::json!([[1, frames - 1]]), "{v}");
+}
+
+#[test]
 fn save_with_empty_ring_reports_error() {
     let mut r = engine("empty");
     let out = r.out("clip.mp4");

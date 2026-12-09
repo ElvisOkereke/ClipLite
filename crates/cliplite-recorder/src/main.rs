@@ -3,13 +3,15 @@
 //! IPC (newline-delimited JSON, `cliplite_core::ipc`): commands on stdin,
 //! events on stdout. stdout carries nothing else. It drives one capture
 //! `Engine`; every request gets exactly one response event with its cid
-//! (`EngineRestarted` is the only unsolicited event, apart from a recording
-//! finalized by `StopEngine`). EOF on stdin stops the engine and exits.
+//! (`EngineRestarted` and the 1 Hz `Health` are the only unsolicited events,
+//! apart from a recording finalized by `StopEngine`). EOF on stdin stops the engine and exits.
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod crash;
 mod engine;
+mod health;
 mod recorder;
 mod recording;
 mod stall;
@@ -114,6 +116,7 @@ fn dispatch(engine: &mut Option<Engine>, cmd: Command, cid: &str, emit_fn: &Emit
 
 fn main() {
     let _log_guard = cliplite_core::telemetry::init_json_logging("recorder");
+    crash::install();
     tracing::info!(pid = std::process::id(), "cliplite-recorder started");
 
     let emit_fn: Emit = Arc::new(emit);

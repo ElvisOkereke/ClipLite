@@ -9,6 +9,7 @@ license = "MIT"
 
 [workspace.dependencies]
 cliplite-core = { path = "crates/cliplite-core" }
+cliplite-diag = { path = "crates/cliplite-diag" }
 anyhow     = "1"
 dirs       = "5"
 serde      = { version = "1", features = ["derive"] }

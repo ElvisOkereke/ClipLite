@@ -598,6 +598,7 @@ name = "cliplite-core"
 version = "1.0.0"
 dependencies = [
  "anyhow",
+ "cliplite-diag",
  "dirs 5.0.1",
  "insta",
  "serde",
@@ -628,6 +629,7 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "cliplite-core",
+ "cliplite-diag",
  "embed-resource",
  "serde_json",
  "tracing",
