@@ -48,6 +48,9 @@ fn main() {
   </trustInfo>
 </assembly>"#;
 
+    // Optional build id for diagnostics reports (CI sets it).
+    println!("cargo:rerun-if-env-changed=CLIPLITE_GIT_SHA");
+
     let windows_attrs = tauri_build::WindowsAttributes::new()
         .app_manifest(manifest);
 
