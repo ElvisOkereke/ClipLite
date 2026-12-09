@@ -19,9 +19,11 @@ const PTS_WRAP: i64 = 1 << 33;
 /// Frames buffered between ticks at most (4 s at 240 fps); above this the ticker is not running.
 pub const MAX_PENDING: usize = 960;
 
-/// The highest PTS this many are held back to the next tick: with `-bf 2`
-/// (libx264 B-pyramid or NVENC) a frame arrives at most 3 places after frames
-/// that display later, so everything below the top 3 is final.
+/// The highest PTS this many are held back to the next tick. Our encoders
+/// reorder at most 2 frames: NVENC `-bf 2` (depth 1), libx264 superfast with 3
+/// B-frames and normal B-pyramid (`P4 B2 B1 B3`, depth 2), AMF default (no
+/// B-frames), QSV default (up to 3 B-frames, depth ≤ 2). Holding back 3 covers
+/// that with one frame of margin; raise it if any encoder's B-frame depth grows.
 const HOLD_BACK: usize = 3;
 
 pub struct HealthMeter {
