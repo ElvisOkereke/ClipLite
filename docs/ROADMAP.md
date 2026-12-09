@@ -59,6 +59,8 @@ A seventh, a 21 s save stall caused by an undrained FFmpeg stderr pipe, is alrea
 - Stack: Rust/Axum on Fly.io, Cloudflare R2 for video (no egress fees), Postgres (Neon) with pgvector, Terraform, monitoring, per-user quotas.
 - Expected cost at friend-group scale: about $0–15 per month.
 
+**Groundwork: automatic diagnostics 🔄 (built, not deployed).** The Fly.io + R2 + Neon + Terraform + CI stack is first being used for an opt-in crash and performance reporting pipeline: the desktop app sends scrubbed health reports to an Axum API with an owner-only triage dashboard ([design](superpowers/specs/2026-12-09-auto-diagnostics-design.md), [architecture](../ARCHITECTURE.md#15-automatic-diagnostics)). The code, Terraform, Dockerfile, `fly.toml` and CI are in the repo; it goes live after the owner completes [docs/diagnostics-setup.md](diagnostics-setup.md). Sharing itself is still planned.
+
 ## Phase 5: Shorts and launch ⏳
 
 - Automatic vertical 9:16 Shorts that keep the action in frame, with burned-in captions from the transcript, and weekly highlight montages.

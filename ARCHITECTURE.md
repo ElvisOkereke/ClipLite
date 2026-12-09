@@ -22,6 +22,7 @@
 12. [Build Instructions](#12-build-instructions)
 13. [Debugging Checklist](#13-debugging-checklist)
 14. [Known Pitfalls](#14-known-pitfalls)
+15. [Automatic Diagnostics](#15-automatic-diagnostics)
 
 ---
 
@@ -438,6 +439,8 @@ npm run bundle   # release recorder + app; installer ships cliplite-recorder.exe
 #   target/release/bundle/nsis/ClipLite_1.0.0_x64-setup.exe
 ```
 
+> **Diagnostics endpoint:** set `CLIPLITE_DIAG_URL` (and optionally `CLIPLITE_GIT_SHA`) in the environment of the build. They are read at compile time with `option_env!`; without `CLIPLITE_DIAG_URL` the build never uploads anything. See [docs/diagnostics-setup.md](docs/diagnostics-setup.md).
+
 ### Manual rebuild (without tauri CLI)
 ```powershell
 # 1. Build frontend
@@ -520,3 +523,38 @@ cargo build --release --bin cliplite-recorder
 | Blocking `read_line()` in async Tauri command | Tokio thread pool deadlock | Do blocking reads synchronously at end of async fn |
 | `detectHwEncoder()` in a view component | Spawns FFmpeg each time it mounts (5-15s block) | Call once in `App.tsx` on mount; pass result as prop |
 | 1s background poll during recording | GPU scheduler pressure interferes with ddagrab | Poll every 5s minimum (crash detection only) |
+
+---
+
+## 15. Automatic Diagnostics
+
+**Status:** built and tested; **deployed: no** (pending the owner checklist in [docs/diagnostics-setup.md](docs/diagnostics-setup.md)). Design: [`docs/superpowers/specs/2026-12-09-auto-diagnostics-design.md`](docs/superpowers/specs/2026-12-09-auto-diagnostics-design.md).
+
+```
+recorder health samples (1 Hz ring)        crates/cliplite-recorder, cliplite-core
+        │
+        ▼
+triggers (low fps, stalls, restarts, crash, save failure, repeated failure)
+        │   apps/desktop/src-tauri/src/diagnostics/triggers.rs
+        ▼
+scrubbed bundle (zip: manifest, health, logs, settings, clip timing; ≤ 5 MB)
+        │   report.rs + crates/cliplite-diag (scrubber, fingerprint)
+        ▼
+local queue (≤ 20 reports / 50 MB, backoff, 24 h de-dup)   queue.rs
+        │   only with consent; background task, never on the UI thread
+        ▼
+HTTPS ──► services/diagnostics-api  (Axum on Fly.io)
+        │      POST /v1/reports → presigned PUT (content-length signed) → complete
+        │      server-side re-redaction, rule-based grouping by fingerprint
+        ├──► Cloudflare R2   bundles, deleted after 90 days (lifecycle rule)
+        └──► Neon Postgres   installs, groups, reports metadata (kept 1 year)
+                   │
+                   ▼
+owner-only dashboard (React + Vite, served by the same app; GitHub OAuth allowlist)
+```
+
+- **Shared contract:** `crates/cliplite-diag` holds the report schema, API types, scrubber, fingerprint and clip-timing analysis. It has no `windows` dependency, so the server and the desktop app compile the same code.
+- **Privacy:** nothing is sent without consent; no video, screenshots or audio ever leave the machine; the user name (all spellings), home path, machine name, audio device names, emails and IPs are scrubbed on the client and again on the server. Policy text: [docs/privacy.md](docs/privacy.md), also served at `/privacy`.
+- **Service layout:** `services/diagnostics-api` is its own Cargo workspace (excluded from the root workspace). Its Docker build context is the repo root because of the path dependency and the embedded `docs/privacy.md`.
+- **Infrastructure:** `infra/terraform` manages the R2 bucket (with its lifecycle rule) and the Neon project, database and role. The Fly app is `services/diagnostics-api/fly.toml` (one always-on shared-cpu machine, `/healthz` check). CI (`.github/workflows/diagnostics-api.yml`, `terraform.yml`) tests the service, validates the Terraform, and deploys to Fly on `main` only when the `FLY_API_TOKEN` secret exists.
+- **Secrets:** only in Fly secrets and GitHub Actions secrets; the desktop client embeds none (the build-time `CLIPLITE_DIAG_URL` is the public API address).

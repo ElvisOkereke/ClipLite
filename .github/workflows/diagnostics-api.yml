@@ -18,7 +18,8 @@ on:
 
 concurrency:
   group: diagnostics-api-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer push on main must not cancel a deploy that is already running.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   test:
@@ -95,3 +96,39 @@ jobs:
           npm ci
           npm test
           npm run build
+
+  deploy:
+    name: Deploy to Fly.io (main only, needs FLY_API_TOKEN)
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+    steps:
+      # Secrets cannot be tested in an `if:` directly. Until the owner has done
+      # docs/diagnostics-setup.md the token is absent: skip quietly, do not fail.
+      - name: Check for FLY_API_TOKEN
+        id: token
+        run: |
+          if [ -n "$FLY_API_TOKEN" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::FLY_API_TOKEN is not set; skipping deploy (see docs/diagnostics-setup.md)."
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.token.outputs.present == 'true'
+
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+        if: steps.token.outputs.present == 'true'
+
+      # The build context is the repo root (path dependency on crates/cliplite-diag,
+      # embedded docs/privacy.md); migrations run when the server starts.
+      - name: Deploy
+        if: steps.token.outputs.present == 'true'
+        run: >
+          flyctl deploy
+          --config services/diagnostics-api/fly.toml
+          --dockerfile services/diagnostics-api/Dockerfile
+          --remote-only
