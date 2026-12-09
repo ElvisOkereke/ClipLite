@@ -43,8 +43,9 @@ pub const PER_IP_PER_HOUR: u32 = 120;
 
 /// Bundle downloads and scans that may run at once.
 pub const SCAN_PERMITS: usize = 3;
-/// How long a complete waits for a scan slot before answering 429.
-pub const SCAN_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// How long a complete waits for a scan slot before answering 429 (well inside the
+/// client's 65 s complete timeout, with room for the scan itself).
+pub const SCAN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct AppState {

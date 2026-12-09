@@ -695,3 +695,37 @@ async fn seen_again_needs_a_completed_report_of_the_same_app_version(db: PgPool)
     assert_eq!(count(&db, "SELECT count(*) FROM report_seen").await, 0);
     assert_eq!(group_counts(&db).await, (1, 1));
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn complete_does_not_spend_the_per_install_budget(db: PgPool) {
+    // The create paid for the report; its complete must succeed with an empty bucket.
+    let t = app_with_limits(db.clone(), 1, 1000);
+    let i = Install::new();
+    let bundle = clean_bundle(&manifest(&i.id));
+    let (id, url, _) = create(&t, &i, bundle.len() as u64).await;
+    t.storage.upload_presigned(&url, &bundle).unwrap();
+    let path = complete_path(&id);
+    let (st, v, _) = send(&t.router, req("POST", &path, Some(&i.secret), Some(json!({})))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    // A retried complete is also free.
+    let (st, v, _) = send(&t.router, req("POST", &path, Some(&i.secret), Some(json!({})))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    // Creates are still limited.
+    let body = create_body(&manifest(&i.id), 100, &i.hash());
+    let (st, _, _) = send(&t.router, req("POST", PATH_REPORTS, Some(&i.secret), Some(body))).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn complete_is_still_limited_per_ip(db: PgPool) {
+    let t = app_with_limits(db.clone(), 1000, 1);
+    let i = Install::new();
+    // The per-IP bucket is spent by the create.
+    let bundle = clean_bundle(&manifest(&i.id));
+    let body = create_body(&manifest(&i.id), bundle.len() as u64, &i.hash());
+    let (st, v, _) = send(&t.router, req("POST", PATH_REPORTS, Some(&i.secret), Some(body))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let id = v["report_id"].as_str().unwrap().to_string();
+    let (st, _, _) = send(&t.router, req("POST", &complete_path(&id), Some(&i.secret), Some(json!({})))).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+}

@@ -1,8 +1,8 @@
 //! Ingest handlers; the contract is `cliplite_diag::api`.
 //!
 //! Every request: per-IP limit first, then the bearer secret (401 if missing), then the
-//! install (404 unknown / 410 deleted / 401 wrong secret), then the per-install limit.
-//! Rejected requests store nothing.
+//! install (404 unknown / 410 deleted / 401 wrong secret), then the per-install limit
+//! (not on complete: its create already paid). Rejected requests store nothing.
 
 use axum::body::{to_bytes, Body, Bytes};
 use axum::extract::{Path, State};
@@ -208,7 +208,8 @@ pub async fn complete_report(
         verify(find_install(&mut conn, install_id).await?, &hash)?;
         install_id
     };
-    limit_install(&state, install_id)?;
+    // No per-install charge: a complete is 1:1 with a create that already paid, and
+    // charging it could leave an uploaded report unable to ever complete.
 
     let _permit = match tokio::time::timeout(state.scan_wait, state.scan_permits.clone().acquire_owned()).await {
         Ok(Ok(p)) => p,

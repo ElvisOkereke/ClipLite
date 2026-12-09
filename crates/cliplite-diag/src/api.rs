@@ -21,6 +21,8 @@
 //! - `410` the install was deleted: the client rotates its install id and secret.
 //! - `413` too large (manifest or bundle).
 //! - `429` rate limited: honour `retry_after_s` (and the `Retry-After` header).
+//!   Complete is limited per IP only (its create already paid the per-install limit), so
+//!   a client may retry the complete of an uploaded report within its upload window.
 
 use crate::schema::ReportManifest;
 use serde::{Deserialize, Serialize};
