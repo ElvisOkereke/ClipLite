@@ -177,3 +177,113 @@ pub fn clean_bundle(m: &ReportManifest) -> Vec<u8> {
         ("logs/app.log", b"INFO started capture at <home>\\Videos\\clip.mp4\nWARN fps low\n"),
     ])
 }
+
+// ---------------------------------------------------------------------------------------
+// Dashboard helpers
+
+pub use cliplite_diagnostics_api::dashboard::{Dashboard, GitHubApi, GitHubUser};
+
+pub const BASE: &str = "https://diag.example.com";
+
+/// A fake GitHub: code `good` exchanges for a token that belongs to `user`.
+pub struct FakeGitHub {
+    pub user: GitHubUser,
+    pub calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl GitHubApi for FakeGitHub {
+    async fn exchange_code(&self, code: &str, redirect_uri: &str) -> anyhow::Result<String> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(redirect_uri, format!("{BASE}/auth/callback"));
+        if code == "good" {
+            Ok("gho_faketoken".into())
+        } else {
+            anyhow::bail!("bad_verification_code")
+        }
+    }
+    async fn user(&self, token: &str) -> anyhow::Result<GitHubUser> {
+        assert_eq!(token, "gho_faketoken");
+        Ok(self.user.clone())
+    }
+}
+
+pub struct DashApp {
+    pub t: TestApp,
+    pub github: Arc<FakeGitHub>,
+}
+
+/// An app whose dashboard allows `allow` and whose fake GitHub logs in as `github_id`.
+pub fn dash_app(db: PgPool, allow: &[u64], github_id: u64, static_dir: Option<std::path::PathBuf>) -> DashApp {
+    let github = Arc::new(FakeGitHub {
+        user: GitHubUser { id: github_id, login: "octo-owner".into() },
+        calls: Default::default(),
+    });
+    let g = github.clone();
+    let allow = allow.to_vec();
+    let t = app_custom(db, move |s| {
+        s.dashboard = Arc::new(Dashboard {
+            session_key: Arc::new(b"test-session-key-0123456789abcdef".to_vec()),
+            allowlist: allow,
+            github: g,
+            github_client_id: "test-client-id".into(),
+            public_base_url: url::Url::parse(BASE).unwrap(),
+            static_dir,
+        });
+    });
+    DashApp { t, github }
+}
+
+impl DashApp {
+    /// A valid session cookie header value for `github_id`.
+    pub fn session_cookie(&self, github_id: u64) -> String {
+        let v = self.t.state.dashboard.issue_session(
+            &GitHubUser { id: github_id, login: "octo-owner".into() },
+            cliplite_diagnostics_api::dashboard::now_unix(),
+        );
+        format!("cl_session={v}")
+    }
+}
+
+/// A dashboard request; `cookie` is a raw `Cookie` header value.
+pub fn dreq(method: &str, uri: &str, cookie: Option<&str>, body: Option<Value>) -> Request<Body> {
+    let mut b = Request::builder().method(method).uri(uri);
+    if let Some(c) = cookie {
+        b = b.header("cookie", c);
+    }
+    if method != "GET" {
+        b = b.header("x-cliplite-csrf", "1").header("origin", BASE).header("sec-fetch-site", "same-origin");
+    }
+    match body {
+        Some(v) => b.header("content-type", "application/json").body(Body::from(v.to_string())).unwrap(),
+        None => b.body(Body::empty()).unwrap(),
+    }
+}
+
+/// Every `Set-Cookie` value.
+pub fn set_cookies(h: &axum::http::HeaderMap) -> Vec<String> {
+    h.get_all("set-cookie").iter().map(|v| v.to_str().unwrap().to_string()).collect()
+}
+
+/// `name=value` of the first `Set-Cookie` for `name`.
+pub fn cookie_pair(h: &axum::http::HeaderMap, name: &str) -> Option<String> {
+    set_cookies(h)
+        .into_iter()
+        .find(|c| c.starts_with(&format!("{name}=")))
+        .map(|c| c.split(';').next().unwrap().to_string())
+}
+
+pub fn location(h: &axum::http::HeaderMap) -> String {
+    h.get("location").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default()
+}
+
+/// Runs `/auth/login` then `/auth/callback` with `code`; returns the callback response.
+pub async fn oauth_login(d: &DashApp, code: &str) -> (StatusCode, Value, axum::http::HeaderMap) {
+    let (st, _, h) = send(&d.t.router, dreq("GET", "/auth/login", None, None)).await;
+    assert_eq!(st, StatusCode::FOUND);
+    let loc = url::Url::parse(&location(&h)).unwrap();
+    let state = loc.query_pairs().find(|(k, _)| k == "state").unwrap().1.to_string();
+    let cookie = cookie_pair(&h, "cl_oauth_state").expect("state cookie");
+    let uri = format!("/auth/callback?code={code}&state={state}");
+    send(&d.t.router, dreq("GET", &uri, Some(&cookie), None)).await
+}

@@ -1,6 +1,7 @@
 //! Configuration from the environment. Every variable is required except
 //! `DASHBOARD_GITHUB_USER_IDS` (empty or unset means nobody may use the dashboard),
-//! `PORT` (default 8080) and `TRUST_FLY_CLIENT_IP`. Startup fails with a list of every
+//! `DASHBOARD_DIR` (the built dashboard, default `dashboard/dist`), `PORT` (default 8080)
+//! and `TRUST_FLY_CLIENT_IP`. Startup fails with a list of every
 //! missing or invalid variable.
 //!
 //! `TRUST_FLY_CLIENT_IP` decides whether the per-IP rate limit keys on the
@@ -23,6 +24,8 @@ pub const REQUIRED: &[&str] = &[
     "GITHUB_CLIENT_SECRET",
 ];
 
+pub const DEFAULT_DASHBOARD_DIR: &str = "dashboard/dist";
+
 /// Shortest accepted `SESSION_KEY` (bytes).
 pub const MIN_SESSION_KEY_LEN: usize = 32;
 
@@ -39,6 +42,8 @@ pub struct Config {
     pub github_client_secret: String,
     /// Numeric GitHub user ids allowed into the dashboard; empty = everyone rejected.
     pub dashboard_github_user_ids: Vec<u64>,
+    /// The built dashboard (`DASHBOARD_DIR`, default `dashboard/dist`).
+    pub dashboard_dir: String,
     pub port: u16,
     /// Trust `Fly-Client-IP` from any peer (see [`trust_fly_client_ip`]).
     pub trust_fly_client_ip: bool,
@@ -113,6 +118,10 @@ impl Config {
                     Vec::new()
                 }),
         };
+        let dashboard_dir = get("DASHBOARD_DIR")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_DASHBOARD_DIR.to_string());
         let port = match get("PORT").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
             None => 8080,
             Some(v) => v.parse().unwrap_or_else(|_| {
@@ -141,6 +150,7 @@ impl Config {
             github_client_id,
             github_client_secret,
             dashboard_github_user_ids,
+            dashboard_dir,
             port,
             trust_fly_client_ip,
         })
@@ -174,6 +184,7 @@ impl fmt::Debug for Config {
             .field("github_client_id", &self.github_client_id)
             .field("github_client_secret", &"<redacted>")
             .field("dashboard_github_user_ids", &self.dashboard_github_user_ids)
+            .field("dashboard_dir", &self.dashboard_dir)
             .field("port", &self.port)
             .field("trust_fly_client_ip", &self.trust_fly_client_ip)
             .finish()
@@ -210,6 +221,7 @@ mod tests {
         assert_eq!(c.r2_bucket, "cliplite-diagnostics");
         assert_eq!(c.dashboard_github_user_ids, vec![123, 456]);
         assert_eq!(c.port, 8080);
+        assert_eq!(c.dashboard_dir, "dashboard/dist");
         assert!(!c.trust_fly_client_ip, "off by default");
     }
 

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use cliplite_diagnostics_api::config::Config;
+use cliplite_diagnostics_api::dashboard::{Dashboard, HttpGitHub};
 use cliplite_diagnostics_api::storage::S3Storage;
 use cliplite_diagnostics_api::{reaper, router, AppState};
 use sqlx::postgres::PgPoolOptions;
@@ -42,6 +43,7 @@ async fn run(cfg: Config) -> anyhow::Result<()> {
         S3Storage::new(cfg.r2_endpoint.clone(), &cfg.r2_bucket, &cfg.r2_access_key_id, &cfg.r2_secret_access_key)?;
     let mut state = AppState::new(db, Arc::new(storage));
     state.trust_fly_client_ip = cfg.trust_fly_client_ip;
+    state.dashboard = Arc::new(dashboard(&cfg)?);
     reaper::spawn(state.clone(), Duration::from_secs(3600));
 
     let addr = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, cfg.port));
@@ -51,6 +53,29 @@ async fn run(cfg: Config) -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown())
         .await
         .context("serve")
+}
+
+/// Dashboard settings; the built app is served from `DASHBOARD_DIR` (default
+/// `dashboard/dist`) when it contains an `index.html`.
+fn dashboard(cfg: &Config) -> anyhow::Result<Dashboard> {
+    let dir = std::path::PathBuf::from(&cfg.dashboard_dir);
+    let static_dir = if dir.join("index.html").is_file() {
+        Some(dir)
+    } else {
+        tracing::warn!(dir = %dir.display(), "dashboard not built: pages answer 503 (the API still works)");
+        None
+    };
+    if cfg.dashboard_github_user_ids.is_empty() {
+        tracing::warn!("DASHBOARD_GITHUB_USER_IDS is empty: nobody can sign in to the dashboard");
+    }
+    Ok(Dashboard {
+        session_key: Arc::new(cfg.session_key.as_bytes().to_vec()),
+        allowlist: cfg.dashboard_github_user_ids.clone(),
+        github: Arc::new(HttpGitHub::new(&cfg.github_client_id, &cfg.github_client_secret)?),
+        github_client_id: cfg.github_client_id.clone(),
+        public_base_url: cfg.public_base_url.clone(),
+        static_dir,
+    })
 }
 
 async fn shutdown() {

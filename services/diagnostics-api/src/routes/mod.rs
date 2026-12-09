@@ -1,23 +1,44 @@
-//! HTTP routes.
+//! HTTP routes: the ingest API (`/v1/*`), and the owner-only dashboard (`/auth/*`,
+//! `/api/*`, pages and static files).
 
+pub mod auth;
+pub mod dashboard_api;
 pub mod ingest;
+pub mod static_files;
 
-use axum::routing::{delete, get, post};
-use axum::Router;
 use std::time::Duration;
 
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::Router;
+use tower_http::services::{ServeDir, ServeFile};
+use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
+use crate::dashboard::{check_csrf, Session};
+use crate::error::AppError;
 use crate::AppState;
 
-/// Whole-request timeout; `complete` downloads and scans a bundle, so it gets longer.
+/// Whole-request timeout; `complete` downloads and scans a bundle, so it gets longer
+/// (as does the dashboard log viewer, which downloads and unzips one).
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const COMPLETE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Content-Security-Policy for dashboard responses: same-origin everything, no framing.
+pub const DASHBOARD_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+     img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; \
+     frame-ancestors 'none'; form-action 'self'";
+
+fn timeout(d: Duration) -> TimeoutLayer {
+    TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, d)
+}
+
 pub fn router(state: AppState) -> Router {
-    let timeout = |d| TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, d);
     let complete = Router::new()
         .route("/v1/reports/{id}/complete", post(ingest::complete_report))
         .layer(timeout(COMPLETE_TIMEOUT));
@@ -29,9 +50,67 @@ pub fn router(state: AppState) -> Router {
         .layer(timeout(REQUEST_TIMEOUT));
     complete
         .merge(rest)
-        // Logs method, path and status only: no headers (the bearer), no bodies.
-        .layer(TraceLayer::new_for_http())
+        .merge(dashboard(&state))
+        // Method and path only: no query (OAuth codes), headers (bearer, cookies) or bodies.
+        .layer(TraceLayer::new_for_http().make_span_with(
+            |req: &Request<Body>| tracing::info_span!("http", method = %req.method(), path = %req.uri().path()),
+        ))
         .with_state(state)
+}
+
+/// Dashboard auth, API, pages and static files.
+fn dashboard(state: &AppState) -> Router<AppState> {
+    let logs =
+        Router::new().route("/reports/{id}/logs", get(dashboard_api::report_logs)).layer(timeout(COMPLETE_TIMEOUT));
+    let api = Router::new()
+        .route("/me", get(auth::me))
+        .route("/groups", get(dashboard_api::list_groups))
+        .route("/groups/{id}", get(dashboard_api::get_group).patch(dashboard_api::patch_group))
+        .route("/reports/{id}", get(dashboard_api::get_report))
+        .route("/reports/{id}/download", get(dashboard_api::download_report))
+        .layer(timeout(REQUEST_TIMEOUT))
+        .merge(logs)
+        .fallback(api_fallback)
+        .layer(middleware::from_fn_with_state(state.clone(), api_guard));
+
+    let mut r = Router::new()
+        .route("/auth/login", get(auth::login))
+        .route("/auth/callback", get(auth::callback))
+        .route("/auth/logout", post(auth::logout))
+        .route("/login", get(static_files::login_page))
+        .route("/privacy", get(static_files::privacy))
+        .route("/", get(static_files::page))
+        .route("/groups/{id}", get(static_files::page))
+        .route("/reports/{id}", get(static_files::page))
+        .nest("/api", api);
+    if let Some(dir) = &state.dashboard.static_dir {
+        r = r
+            .nest_service("/assets", ServeDir::new(dir.join("assets")))
+            .route_service("/favicon.svg", ServeFile::new(dir.join("favicon.svg")));
+    }
+    let header = |name: &'static str, value: &'static str| {
+        SetResponseHeaderLayer::if_not_present(header::HeaderName::from_static(name), HeaderValue::from_static(value))
+    };
+    r.layer(timeout(COMPLETE_TIMEOUT))
+        .layer(header("content-security-policy", DASHBOARD_CSP))
+        .layer(header("x-content-type-options", "nosniff"))
+        .layer(header("x-frame-options", "DENY"))
+        .layer(header("referrer-policy", "no-referrer"))
+}
+
+/// Every `/api/*` request: CSRF check for state-changing methods, and `no-store`.
+async fn api_guard(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    if let Err(e) = check_csrf(req.method(), req.headers(), &state.dashboard) {
+        return e.into_response();
+    }
+    let mut resp = next.run(req).await;
+    resp.headers_mut().entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-store"));
+    resp
+}
+
+/// Unknown `/api/*` paths: 401 without a session, 404 with one.
+async fn api_fallback(_s: Session) -> AppError {
+    AppError::not_found("endpoint")
 }
 
 async fn healthz() -> &'static str {

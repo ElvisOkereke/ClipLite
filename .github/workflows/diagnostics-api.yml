@@ -5,11 +5,15 @@ on:
     paths:
       - "services/diagnostics-api/**"
       - "crates/cliplite-diag/**"
+      # Embedded by the server at /privacy.
+      - "docs/privacy.md"
       - ".github/workflows/diagnostics-api.yml"
   pull_request:
     paths:
       - "services/diagnostics-api/**"
       - "crates/cliplite-diag/**"
+      # Embedded by the server at /privacy.
+      - "docs/privacy.md"
       - ".github/workflows/diagnostics-api.yml"
 
 concurrency:
@@ -79,18 +83,15 @@ jobs:
       - name: Tests (unit, handler, DB, S3 smoke)
         run: cargo test --locked
 
-      # The dashboard arrives with the next task; build it once it exists.
       - uses: actions/setup-node@v4
-        if: hashFiles('services/diagnostics-api/dashboard/package.json') != ''
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: services/diagnostics-api/dashboard/package-lock.json
 
-      - name: Dashboard build
-        if: hashFiles('services/diagnostics-api/dashboard/package.json') != ''
+      - name: Dashboard (install, typecheck + test, build)
         working-directory: services/diagnostics-api/dashboard
         run: |
           npm ci
-          npm test --if-present
+          npm test
           npm run build

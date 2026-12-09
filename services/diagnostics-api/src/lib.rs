@@ -1,4 +1,4 @@
-//! ClipLite diagnostics ingestion API.
+//! ClipLite diagnostics ingestion API and owner-only triage dashboard.
 //!
 //! Wire contract: `cliplite_diag::api` (shared with the desktop client).
 //! Privacy rules enforced here:
@@ -10,9 +10,11 @@
 pub mod auth;
 pub mod bundle;
 pub mod config;
+pub mod dashboard;
 pub mod db;
 pub mod error;
 pub mod grouping;
+pub mod logs;
 pub mod ratelimit;
 pub mod reaper;
 pub mod routes;
@@ -55,6 +57,8 @@ pub struct AppState {
     /// Bounds concurrent bundle downloads and scans in `complete`.
     pub scan_permits: Arc<Semaphore>,
     pub scan_wait: std::time::Duration,
+    /// Owner-only dashboard (OAuth, sessions, static files); disabled by default.
+    pub dashboard: Arc<dashboard::Dashboard>,
 }
 
 impl AppState {
@@ -66,6 +70,7 @@ impl AppState {
             trust_fly_client_ip: false,
             scan_permits: Arc::new(Semaphore::new(SCAN_PERMITS)),
             scan_wait: SCAN_WAIT,
+            dashboard: Arc::new(dashboard::Dashboard::disabled()),
         }
     }
 }
@@ -84,7 +89,7 @@ pub fn dual_stack_listener(addr: std::net::SocketAddr) -> std::io::Result<tokio:
     tokio::net::TcpListener::from_std(socket.into())
 }
 
-/// The full HTTP app (ingest routes plus `/healthz`).
+/// The full HTTP app: ingest routes, `/healthz`, dashboard auth, API and pages.
 pub fn router(state: AppState) -> Router {
     routes::router(state)
 }
