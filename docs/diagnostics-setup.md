@@ -86,7 +86,13 @@ Commit the `.terraform.lock.hcl` file that `terraform init` created. Do **not** 
    openssl rand -base64 48
    ```
 
-   or in PowerShell: `[Convert]::ToBase64String((1..48 | ForEach-Object { Get-Random -Maximum 256 }) -as [byte[]])`. Rotating this later signs everyone out.
+   or in PowerShell, using the cryptographic random generator:
+
+   ```powershell
+   $b = New-Object byte[] 48; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); [Convert]::ToBase64String($b)
+   ```
+
+   Don't use `Get-Random` for this: it isn't cryptographically secure, and a guessable key lets someone forge your dashboard login. Rotating this key later signs everyone out.
 3. Set every secret. `--stage` stores them without trying to deploy (there is nothing to deploy to yet):
 
    ```powershell
@@ -113,7 +119,7 @@ In the repo: **Settings, Secrets and variables, Actions, New repository secret**
 | `FLY_API_TOKEN` | the deploy token from step 3 | the `deploy` job in `.github/workflows/diagnostics-api.yml`. Until it exists, that job is skipped, not failed. |
 | `CLIPLITE_DIAG_URL` | `https://<app>.fly.dev` | desktop release builds (see below) |
 
-**Protect the deploy with an environment.** The `deploy` job runs in a GitHub environment named `production`. Create it first: **Settings, Environments, New environment**, name `production`, tick **Required reviewers** and add yourself (and optionally restrict **Deployment branches** to `main`). Then store `FLY_API_TOKEN` as an *environment* secret there (or as a repository secret) so only approved runs of that job can read it. Each deploy then waits for your approval. If the environment doesn't exist GitHub creates it with no protection, so do this before adding the token.
+**Protect the deploy with an environment.** The `deploy` job runs in a GitHub environment named `production`. Create it first: **Settings, Environments, New environment**, name `production`, tick **Required reviewers** and add yourself (and optionally restrict **Deployment branches** to `main`). Then store `FLY_API_TOKEN` as an *environment* secret there (or as a repository secret) so only approved runs of that job can read it. Each deploy then waits for your approval. If the environment doesn't exist GitHub creates it with no protection, so do this before adding the token. Note that once the environment requires a reviewer, every push to `main` that touches the service waits for your approval, even before `FLY_API_TOKEN` is set (the job then skips). Also check once that the pinned `superfly/flyctl-actions` commit in `.github/workflows/diagnostics-api.yml` matches the release tag in its comment.
 
 **Desktop build note.** The desktop app reads `CLIPLITE_DIAG_URL` at compile time (`option_env!`). An empty or missing value means this build never uploads anything and consent is moot, so a build made without it is a normal ClipLite with the feature switched off. The endpoint is fixed per build and is not a secret (it is the public API address). There is no release workflow in this repo yet, so for now a local installer build sets it by hand:
 
@@ -135,7 +141,7 @@ gh api user --jq .id
 fly secrets set --stage -a <app> DASHBOARD_GITHUB_USER_IDS="<that number>"
 ```
 
-Several people: comma-separated, `123,456`. Removing an id takes effect on the next request.
+Several people: comma-separated, `123,456`. The allowlist is read at startup, so a change applies after the machine restarts; `fly secrets set` (without `--stage`) restarts it for you.
 
 ## 9. Deploy and log in
 
@@ -145,7 +151,7 @@ From the repo root:
 fly deploy --config services/diagnostics-api/fly.toml --dockerfile services/diagnostics-api/Dockerfile --remote-only
 ```
 
-(The context must be the repo root; see the `Dockerfile` header.) The first deploy builds the Rust server and the dashboard on Fly's builder and takes several minutes. Database migrations run when the server starts. After this, every merge to `main` that touches the service deploys automatically (when `FLY_API_TOKEN` is set).
+(The context must be the repo root; see the `Dockerfile` header.) The first deploy builds the Rust server and the dashboard on Fly's builder and takes several minutes. Database migrations run when the server starts. This first deploy is also the first real Docker build of the image: if it fails with something like `docs/privacy.md: No such file`, the `.dockerignore` allowlist needs adjusting. After this, every merge to `main` that touches the service deploys automatically (when `FLY_API_TOKEN` is set).
 
 Then open `https://<app>.fly.dev/login` and sign in with GitHub.
 
