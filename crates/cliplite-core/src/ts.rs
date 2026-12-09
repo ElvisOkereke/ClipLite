@@ -43,6 +43,8 @@ pub struct TsChunker {
     current: Option<OpenChunk>,
     /// Frame PTS not yet taken by `drain_frame_pts`.
     frames: Vec<i64>,
+    /// Frames in the last closed chunk (capacity hint for the next one).
+    last_chunk_frames: usize,
 }
 
 /// The chunk being filled: start PTS, packets, frame PTS.
@@ -63,6 +65,7 @@ impl TsChunker {
             pmt: None,
             current: None,
             frames: Vec::new(),
+            last_chunk_frames: 0,
         }
     }
 
@@ -136,6 +139,7 @@ impl TsChunker {
         if let Some(pts) = (Some(pid) == self.video_pid && pusi).then(|| parse_pes_pts(pkt)).flatten() {
             if has_rai(pkt) {
                 if let Some(open) = self.current.take() {
+                    self.last_chunk_frames = open.frame_pts.len();
                     finished = Some(Chunk {
                         epoch: self.epoch,
                         start_pts_90k: open.start,
@@ -144,7 +148,8 @@ impl TsChunker {
                         frame_pts: open.frame_pts.into(),
                     });
                 }
-                self.current = Some(OpenChunk { start: pts, data: Vec::new(), frame_pts: Vec::new() });
+                let frame_pts = Vec::with_capacity(self.last_chunk_frames);
+                self.current = Some(OpenChunk { start: pts, data: Vec::new(), frame_pts });
             }
             self.frames.push(pts as i64);
             if let Some(open) = self.current.as_mut() {
@@ -220,6 +225,11 @@ fn has_rai(pkt: &[u8; TS_PACKET]) -> bool {
 }
 
 /// 33-bit PTS from the PES header at the start of this packet's payload.
+///
+/// Assumes the PES header (through the PTS field, 14 bytes) lies wholly in the
+/// PUSI packet. FFmpeg's mpegts muxer always writes it there, as the header
+/// is written first and never split; a header that did not fit would yield
+/// `None` (that frame is then not counted, and cannot start a chunk).
 fn parse_pes_pts(pkt: &[u8; TS_PACKET]) -> Option<u64> {
     let off = payload_offset(pkt)?;
     let p = pkt.get(off..off + 14)?;

@@ -27,6 +27,8 @@ pub struct Snapshot {
     pub last_seq: u64,
 }
 
+/// `bytes` (and the byte limit) count each chunk's TS data only, not the
+/// small per-chunk `frame_pts` list (8 bytes per frame).
 pub struct ReplayRing {
     limits: RingLimits,
     chunks: VecDeque<Chunk>,

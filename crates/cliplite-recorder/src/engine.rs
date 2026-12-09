@@ -46,6 +46,9 @@ const HEALTH_TICK: Duration = Duration::from_secs(1);
 /// Test hook: with the test pattern, end the first pipeline's video after this
 /// many seconds while its audio keeps FFmpeg alive (a lost ddagrab, headless).
 const TEST_VIDEO_SECS_ENV: &str = "CLIPLITE_TEST_VIDEO_SECS";
+/// Test hook: with the test pattern, panic a background thread once the engine
+/// is up (the crash-record / exit-on-panic integration test).
+const TEST_PANIC_THREAD_ENV: &str = "CLIPLITE_TEST_PANIC_THREAD";
 
 /// Engine scratch space, cleared at every engine start.
 pub fn temp_root() -> PathBuf {
@@ -146,6 +149,9 @@ impl Engine {
                 None
             }
         };
+        if shared.args.source == CaptureSource::TestPattern && std::env::var_os(TEST_PANIC_THREAD_ENV).is_some() {
+            std::thread::spawn(|| panic!("{TEST_PANIC_THREAD_ENV}: deliberate test panic"));
+        }
         Ok(Engine { shared, supervisor: Some(sup), ticker })
     }
 

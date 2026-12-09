@@ -1,7 +1,15 @@
 //! Crash records: a panic hook that writes
 //! `app_dir()/crash/recorder-<unix>.json` (`{ when, message, location, backtrace }`)
-//! for the desktop app to pick up, then runs the previous hook. It changes
-//! nothing about how the panic proceeds.
+//! for the desktop app to pick up, runs the previous hook (stderr message),
+//! then ends the process with exit code 101 — a panic on **any** thread, so a
+//! dead supervisor or pump never leaves a recorder that looks alive; the
+//! desktop app sees the unexpected exit.
+//!
+//! - The crash JSON is written synchronously before exiting, so it is never lost.
+//! - `process::exit` runs no destructors: the last few buffered tracing lines
+//!   (non-blocking log writer) may be dropped.
+//! - The engine's FFmpeg child is not killed; it outlives the recorder until
+//!   its next write to the closed stdout pipe fails, then exits.
 use std::path::{Path, PathBuf};
 
 /// The crash record for one panic.
@@ -51,6 +59,7 @@ pub fn install() {
             Err(e) => tracing::error!(error = %e, %message, %location, "panic; crash record not written"),
         }
         previous(info);
+        std::process::exit(101);
     }));
 }
 

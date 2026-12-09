@@ -495,6 +495,34 @@ fn video_only_when_audio_pipe_unavailable() {
     assert!(d >= 2.0, "duration {d}");
 }
 
+/// A panic on any thread ends the recorder (so the desktop app sees the exit)
+/// after writing a crash record. `CLIPLITE_TEST_PANIC_THREAD` (test pattern
+/// only) panics a background thread once the engine is up.
+#[test]
+fn panic_on_a_worker_thread_exits_with_a_crash_record() {
+    let mut r = Rec::spawn_with_env("panic", &[("CLIPLITE_TEST_PANIC_THREAD", "1")]);
+    r.send(Command::StartEngine { args: engine_args(false), max_secs: 30, max_mb: 64 });
+    let t0 = Instant::now();
+    let status = loop {
+        if let Some(s) = r.child.try_wait().unwrap() {
+            break s;
+        }
+        assert!(t0.elapsed() < secs(15), "recorder still running after a worker-thread panic");
+        sleep(Duration::from_millis(50));
+    };
+    assert!(!status.success(), "exit status {status}");
+    let records: Vec<PathBuf> = std::fs::read_dir(r.home.join("crash"))
+        .expect("crash dir")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("recorder-"))
+        .collect();
+    assert_eq!(records.len(), 1, "{records:?}");
+    let v: Value = serde_json::from_slice(&std::fs::read(&records[0]).unwrap()).unwrap();
+    assert!(v["message"].as_str().unwrap().contains("CLIPLITE_TEST_PANIC_THREAD"), "{v}");
+    assert!(v["location"].as_str().is_some_and(|l| !l.is_empty()), "{v}");
+    assert!(v["when"].as_u64().is_some() && v["backtrace"].is_string(), "{v}");
+}
+
 #[test]
 fn start_failure_reports_error_and_engine_stays_off() {
     let mut r = Rec::spawn("start failure");
