@@ -6,7 +6,10 @@ fn known() -> KnownSecrets {
         home_dir: r"C:\Users\Jane Q Doe".into(),
         home_dir_short: r"C:\Users\JANEQD~1".into(),
         machine_name: "TEST-PC-01".into(),
-        audio_devices: vec!["Microphone (Fancy USB Mic)".into(), "Speakers (Fancy DAC)".into()],
+        audio_devices: vec![
+            AudioDevice { name: "Microphone (Fancy USB Mic)".into(), kind: AudioKind::Mic },
+            AudioDevice { name: "Speakers (Fancy DAC)".into(), kind: AudioKind::Speaker },
+        ],
     }
 }
 
@@ -34,13 +37,9 @@ fn scrub_variants() {
         "host TEST-PC-01 and test-pc-01 and \\\\TEST-PC-01\\share",
         "mic Microphone (Fancy USB Mic) / microphone (fancy usb mic) / Microphone%20(Fancy%20USB%20Mic)",
         "out Speakers (Fancy DAC)",
-        r"opened C:\Users\Jane Q Doe\Videos and Jane\u0020Q",
     ];
     for i in inputs {
         let out = s.scrub(i);
-        if i.contains("Jane\\u0020Q") {
-            continue; // not a supported spelling
-        }
         assert_clean(&out);
     }
     let out = s.scrub(r"opened C:\Users\Jane Q Doe\Videos\a.mp4");
