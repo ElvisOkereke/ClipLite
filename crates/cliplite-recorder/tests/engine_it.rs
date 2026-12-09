@@ -12,8 +12,18 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Mutex, MutexGuard};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
+
+/// Tests that check durations against wall-clock sleeps run one at a time: several
+/// engines encoding in parallel can starve each other and push a clip, a pause or
+/// a restart outside its window.
+static TIMING: Mutex<()> = Mutex::new(());
+
+fn timing_sensitive() -> MutexGuard<'static, ()> {
+    TIMING.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn secs(n: u64) -> Duration {
     Duration::from_secs(n)
@@ -233,6 +243,7 @@ fn kill_children_named(parent: u32, exe: &str) -> usize {
 
 #[test]
 fn save_produces_requested_duration() {
+    let _serial = timing_sensitive();
     let mut r = engine("save");
     sleep(secs(8));
     let out = r.out("out dir with spaces/new sub/clip.mp4");
@@ -248,6 +259,7 @@ fn save_produces_requested_duration() {
 
 #[test]
 fn replay_saved_carries_clip_timing() {
+    let _serial = timing_sensitive();
     let mut r = engine("timing");
     // Health arrives unsolicited, once per second, with a fresh cid.
     let h = r.wait(secs(5), "health", |v| v["event"] == "health");
@@ -295,6 +307,7 @@ fn save_with_empty_ring_reports_error() {
 
 #[test]
 fn two_quick_saves_and_save_during_recording() {
+    let _serial = timing_sensitive();
     let mut r = engine("quick saves");
     sleep(secs(6));
     let rec = r.out("recordings/rec.mp4");
@@ -324,6 +337,7 @@ fn two_quick_saves_and_save_during_recording() {
 
 #[test]
 fn pause_excludes_paused_time() {
+    let _serial = timing_sensitive();
     let mut r = engine("pause");
     let rec = r.out("rec.mp4");
     let v = r.request(Command::StartRecording { output_path: rec.to_string_lossy().into_owned() }, secs(5));
@@ -349,6 +363,7 @@ fn pause_excludes_paused_time() {
 
 #[test]
 fn capture_restart_keeps_saves_and_recordings_valid() {
+    let _serial = timing_sensitive();
     let mut r = engine("restart");
     let rec = r.out("rec.mp4");
     let v = r.request(Command::StartRecording { output_path: rec.to_string_lossy().into_owned() }, secs(5));
@@ -381,6 +396,7 @@ fn capture_restart_keeps_saves_and_recordings_valid() {
 /// after 3 s while the tone keeps FFmpeg running.
 #[test]
 fn stalled_video_restarts_capture() {
+    let _serial = timing_sensitive();
     let mut r = Rec::spawn_with_env("stall", &[("CLIPLITE_TEST_VIDEO_SECS", "3")]);
     let v = r.request(Command::StartEngine { args: engine_args(true), max_secs: 30, max_mb: 64 }, secs(10));
     expect_event(&v, "engine_started");
@@ -420,6 +436,7 @@ fn stalled_video_restarts_capture() {
 
 #[test]
 fn clearing_save_starts_the_next_clip_fresh() {
+    let _serial = timing_sensitive();
     let mut r = engine("clear after save");
     sleep(secs(6));
     // A failed save clears nothing.
