@@ -5,8 +5,9 @@
 # root Cargo.toml) and embeds docs/privacy.md. From the repo root:
 #
 #   docker build -f services/diagnostics-api/Dockerfile -t cliplite-diagnostics .
-#   fly deploy --config services/diagnostics-api/fly.toml \
-#              --dockerfile services/diagnostics-api/Dockerfile --remote-only
+#
+# Production runs on Cloud Run: .github/workflows/diagnostics-api.yml builds,
+# pushes and deploys this image. Cloud Run sets PORT (8080), which the server reads.
 
 # ---- Dashboard (React + Vite) ----------------------------------------------
 FROM node:22-bookworm-slim AS dashboard

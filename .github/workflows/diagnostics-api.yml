@@ -16,6 +16,9 @@ on:
       - "docs/privacy.md"
       - ".github/workflows/diagnostics-api.yml"
 
+permissions:
+  contents: read
+
 concurrency:
   group: diagnostics-api-${{ github.ref }}
   # A newer push on main must not cancel a deploy that is already running.
@@ -57,13 +60,13 @@ jobs:
       run:
         working-directory: services/diagnostics-api
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: services/diagnostics-api
 
@@ -84,7 +87,7 @@ jobs:
       - name: Tests (unit, handler, DB, S3 smoke)
         run: cargo test --locked
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -98,45 +101,61 @@ jobs:
           npm run build
 
   deploy:
-    name: Deploy to Fly.io (main only, needs FLY_API_TOKEN)
+    name: Deploy to Cloud Run (main only, needs the GCP_* repository variables)
     needs: test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Repository VARIABLES, not secrets: none of them is sensitive (WIF is keyless).
+    # Until the owner has set them (infra/terraform/README.md) the job is skipped.
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      vars.GCP_PROJECT != '' && vars.GCP_REGION != '' &&
+      vars.GCP_WIF_PROVIDER != '' && vars.GCP_DEPLOYER_SA != ''
     runs-on: ubuntu-latest
-    # Owner-created environment with required reviewers (docs/diagnostics-setup.md).
+    # Owner-created environment with required reviewers. The WIF provider only
+    # accepts tokens whose `environment` claim is production, so this line is
+    # also what makes the token exchange possible.
     environment: production
+    permissions:
+      contents: read
+      id-token: write # GitHub OIDC token for Workload Identity Federation
+    env:
+      GCP_PROJECT: ${{ vars.GCP_PROJECT }}
+      GCP_REGION: ${{ vars.GCP_REGION }}
+      SERVICE: cliplite-diagnostics
     steps:
-      # Secrets cannot be tested in a step `if:`. This step sees the token only to
-      # compute a boolean; until the owner has done docs/diagnostics-setup.md the
-      # token is absent: skip quietly, do not fail.
-      - name: Check for FLY_API_TOKEN
-        id: token
-        env:
-          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
-        run: |
-          if [ -n "$FLY_API_TOKEN" ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::FLY_API_TOKEN is not set; skipping deploy (see docs/diagnostics-setup.md)."
-          fi
-
-      - uses: actions/checkout@v4
-        if: steps.token.outputs.present == 'true'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      # Pinned to a commit SHA (a moving branch would run unreviewed code with the token).
-      - uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1 # 1.6
-        if: steps.token.outputs.present == 'true'
+      # Keyless: exchanges the job's OIDC token for a short-lived token of the
+      # deployer service account. No JSON key exists anywhere.
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
 
       # The build context is the repo root (path dependency on crates/cliplite-diag,
       # embedded docs/privacy.md); migrations run when the server starts.
-      - name: Deploy
-        if: steps.token.outputs.present == 'true'
+      - name: Build and push the image
+        id: image
+        run: |
+          image="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT}/cliplite/${SERVICE}:${GITHUB_SHA}"
+          docker build -f services/diagnostics-api/Dockerfile -t "$image" .
+          docker push "$image"
+          # Deploy the exact pushed bytes, not a tag that could be moved.
+          digest="$(docker inspect --format='{{index .RepoDigests 0}}' "$image")"
+          echo "ref=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy to Cloud Run
         env:
-          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          IMAGE: ${{ steps.image.outputs.ref }}
         run: >
-          flyctl deploy
-          --config services/diagnostics-api/fly.toml
-          --dockerfile services/diagnostics-api/Dockerfile
-          --remote-only
+          gcloud run deploy "$SERVICE"
+          --image "$IMAGE"
+          --region "$GCP_REGION"
+          --project "$GCP_PROJECT"
+          --quiet
