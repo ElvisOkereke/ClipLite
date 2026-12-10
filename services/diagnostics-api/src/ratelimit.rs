@@ -1,6 +1,6 @@
 //! In-memory token buckets: per install id, per client IP (IPv6 by /64) and a global
-//! ceiling on creates. State lives in the process, which is fine for a single Fly machine
-//! (a restart refills every bucket). Each map holds at most [`MAX_KEYS`] buckets.
+//! ceiling on creates. State lives in the process, which is fine for a single instance
+//! (a restart or scale-to-zero refills every bucket). Each map holds at most [`MAX_KEYS`] buckets.
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 /// Most buckets one limiter keeps in memory.
 pub const MAX_KEYS: usize = 100_000;
-/// Creates accepted per hour across all clients.
-pub const GLOBAL_CREATES_PER_HOUR: u32 = 600;
+/// Creates accepted per hour across all clients (default of `GLOBAL_CREATES_PER_HOUR`).
+pub const GLOBAL_CREATES_PER_HOUR: u32 = 30;
 
 /// The per-IP limiter key: an IPv4 address, or the /64 of an IPv6 address (one
 /// subscriber usually gets a whole /64). IPv4-mapped IPv6 counts as IPv4.
@@ -265,13 +265,13 @@ mod tests {
     }
 
     #[test]
-    fn global_create_ceiling_is_600_an_hour() {
+    fn global_create_ceiling_defaults_to_30_an_hour() {
         let l = RateLimiter::new(30, 120);
         let t0 = Instant::now();
         for _ in 0..GLOBAL_CREATES_PER_HOUR {
             l.global_create.check_at(&(), t0).unwrap();
         }
-        assert_eq!(GLOBAL_CREATES_PER_HOUR, 600);
+        assert_eq!(GLOBAL_CREATES_PER_HOUR, 30);
         assert!(l.global_create.check_at(&(), t0).is_err());
     }
 }

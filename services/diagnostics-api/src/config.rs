@@ -1,30 +1,44 @@
-//! Configuration from the environment. Every variable is required except
-//! `DASHBOARD_GITHUB_USER_IDS` (empty or unset means nobody may use the dashboard),
-//! `DASHBOARD_DIR` (the built dashboard, default `dashboard/dist`), `PORT` (default 8080)
-//! and `TRUST_FLY_CLIENT_IP`. Startup fails with a list of every
-//! missing or invalid variable.
+//! Configuration from the environment. Required: `DATABASE_URL`, the four storage
+//! variables (`S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`; the
+//! old `R2_*` names still work as aliases, `S3_*` wins when both are set),
+//! `PUBLIC_BASE_URL`, `SESSION_KEY`, `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`.
+//! Optional: `DASHBOARD_GITHUB_USER_IDS` (empty or unset means nobody may use the
+//! dashboard), `DASHBOARD_DIR` (default `dashboard/dist`), `PORT` (default 8080),
+//! `CLIENT_IP_SOURCE`, `TRUST_FLY_CLIENT_IP`, `GLOBAL_CREATES_PER_HOUR` (default 30),
+//! `REAPER_MODE` (`internal` default, or `external`) and `REAPER_TOKEN`. Startup fails
+//! with a list of every missing or invalid variable.
 //!
-//! `TRUST_FLY_CLIENT_IP` decides whether the per-IP rate limit keys on the
-//! `Fly-Client-IP` header from any peer. Unset, it defaults to true on Fly (`FLY_APP_NAME`
-//! is set) and false elsewhere; an explicit `true`/`false` always wins. Without it the
-//! header is trusted only from Fly's private network (`fdaa::/16`). The server listens
-//! dual-stack on `[::]:PORT`, so IPv4 peers appear as IPv4 addresses too.
+//! `CLIENT_IP_SOURCE` (`peer`, `fly` or `cloud_run`) decides where the per-IP rate limit
+//! gets the client address; see [`client_ip_source`] for how it is resolved when unset.
+//! The server listens dual-stack on `[::]:PORT`, so IPv4 peers appear as IPv4 addresses.
 
 use std::fmt;
 
-pub const REQUIRED: &[&str] = &[
-    "DATABASE_URL",
-    "R2_ENDPOINT",
-    "R2_BUCKET",
-    "R2_ACCESS_KEY_ID",
-    "R2_SECRET_ACCESS_KEY",
-    "PUBLIC_BASE_URL",
-    "SESSION_KEY",
-    "GITHUB_CLIENT_ID",
-    "GITHUB_CLIENT_SECRET",
-];
+/// Where the rate limiter reads the client address from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientIpSource {
+    /// The TCP peer address; every forwarding header is ignored.
+    Peer,
+    /// `Fly-Client-IP`, set by Fly's proxy (the app is only reachable through it).
+    Fly,
+    /// The last parsable entry of `X-Forwarded-For`, appended by Google's front end.
+    CloudRun,
+}
+
+/// Whether the background reaper runs inside the process or is triggered from outside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReaperMode {
+    /// An hourly loop in the process.
+    #[default]
+    Internal,
+    /// `POST /internal/reap` with the `REAPER_TOKEN` bearer (e.g. from Cloud Scheduler).
+    External,
+}
 
 pub const DEFAULT_DASHBOARD_DIR: &str = "dashboard/dist";
+
+/// Default for `GLOBAL_CREATES_PER_HOUR`.
+pub const DEFAULT_GLOBAL_CREATES_PER_HOUR: u32 = crate::ratelimit::GLOBAL_CREATES_PER_HOUR;
 
 /// Shortest accepted `SESSION_KEY` (bytes).
 pub const MIN_SESSION_KEY_LEN: usize = 32;
@@ -32,10 +46,10 @@ pub const MIN_SESSION_KEY_LEN: usize = 32;
 #[derive(Clone)]
 pub struct Config {
     pub database_url: String,
-    pub r2_endpoint: url::Url,
-    pub r2_bucket: String,
-    pub r2_access_key_id: String,
-    pub r2_secret_access_key: String,
+    pub s3_endpoint: url::Url,
+    pub s3_bucket: String,
+    pub s3_access_key_id: String,
+    pub s3_secret_access_key: String,
     pub public_base_url: url::Url,
     pub session_key: String,
     pub github_client_id: String,
@@ -45,8 +59,12 @@ pub struct Config {
     /// The built dashboard (`DASHBOARD_DIR`, default `dashboard/dist`).
     pub dashboard_dir: String,
     pub port: u16,
-    /// Trust `Fly-Client-IP` from any peer (see [`trust_fly_client_ip`]).
-    pub trust_fly_client_ip: bool,
+    pub client_ip_source: ClientIpSource,
+    /// Creates accepted per hour across all clients (`GLOBAL_CREATES_PER_HOUR`).
+    pub global_creates_per_hour: u32,
+    pub reaper_mode: ReaperMode,
+    /// Bearer token for `POST /internal/reap`; unset disables the endpoint.
+    pub reaper_token: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,22 +89,31 @@ impl Config {
 
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Config, ConfigError> {
         let mut problems = Vec::new();
-        let mut req = |k: &str| match get(k).map(|v| v.trim().to_string()) {
-            Some(v) if !v.is_empty() => v,
-            _ => {
+        let trimmed = |k: &str| get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let mut req = |k: &str| match trimmed(k) {
+            Some(v) => v,
+            None => {
                 problems.push(format!("{k} is required but not set"));
                 String::new()
             }
         };
         let database_url = req("DATABASE_URL");
-        let r2_endpoint = req("R2_ENDPOINT");
-        let r2_bucket = req("R2_BUCKET");
-        let r2_access_key_id = req("R2_ACCESS_KEY_ID");
-        let r2_secret_access_key = req("R2_SECRET_ACCESS_KEY");
         let public_base_url = req("PUBLIC_BASE_URL");
         let session_key = req("SESSION_KEY");
         let github_client_id = req("GITHUB_CLIENT_ID");
         let github_client_secret = req("GITHUB_CLIENT_SECRET");
+        // `S3_*` is preferred, `R2_*` is the older alias.
+        let mut storage = |s3: &str, r2: &str| match trimmed(s3).or_else(|| trimmed(r2)) {
+            Some(v) => v,
+            None => {
+                problems.push(format!("{s3} (or {r2}) is required but not set"));
+                String::new()
+            }
+        };
+        let s3_endpoint = storage("S3_ENDPOINT", "R2_ENDPOINT");
+        let s3_bucket = storage("S3_BUCKET", "R2_BUCKET");
+        let s3_access_key_id = storage("S3_ACCESS_KEY_ID", "R2_ACCESS_KEY_ID");
+        let s3_secret_access_key = storage("S3_SECRET_ACCESS_KEY", "R2_SECRET_ACCESS_KEY");
 
         // Values are never echoed: some of them are secrets.
         let mut url = |k: &str, v: &str| -> url::Url {
@@ -100,7 +127,7 @@ impl Config {
                 }
             }
         };
-        let r2_endpoint = url("R2_ENDPOINT", &r2_endpoint);
+        let s3_endpoint = url("S3_ENDPOINT (or R2_ENDPOINT)", &s3_endpoint);
         let public_base_url = url("PUBLIC_BASE_URL", &public_base_url);
         if !session_key.is_empty() && session_key.len() < MIN_SESSION_KEY_LEN {
             problems.push(format!("SESSION_KEY must be at least {MIN_SESSION_KEY_LEN} bytes"));
@@ -118,33 +145,52 @@ impl Config {
                     Vec::new()
                 }),
         };
-        let dashboard_dir = get("DASHBOARD_DIR")
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| DEFAULT_DASHBOARD_DIR.to_string());
-        let port = match get("PORT").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+        let dashboard_dir = trimmed("DASHBOARD_DIR").unwrap_or_else(|| DEFAULT_DASHBOARD_DIR.to_string());
+        let port = match trimmed("PORT") {
             None => 8080,
             Some(v) => v.parse().unwrap_or_else(|_| {
                 problems.push("PORT must be a port number".into());
                 0
             }),
         };
-        let trust_fly_client_ip =
-            trust_fly_client_ip(get("TRUST_FLY_CLIENT_IP").as_deref(), get("FLY_APP_NAME").as_deref()).unwrap_or_else(
-                |e| {
-                    problems.push(e);
-                    false
-                },
-            );
+        let client_ip_source = client_ip_source(
+            get("CLIENT_IP_SOURCE").as_deref(),
+            get("TRUST_FLY_CLIENT_IP").as_deref(),
+            get("K_SERVICE").as_deref(),
+            get("FLY_APP_NAME").as_deref(),
+        )
+        .unwrap_or_else(|e| {
+            problems.push(e);
+            ClientIpSource::Peer
+        });
+        let global_creates_per_hour = match trimmed("GLOBAL_CREATES_PER_HOUR") {
+            None => DEFAULT_GLOBAL_CREATES_PER_HOUR,
+            Some(v) => match v.parse::<u32>() {
+                Ok(n) if n >= 1 => n,
+                _ => {
+                    problems.push("GLOBAL_CREATES_PER_HOUR must be a whole number, at least 1".into());
+                    DEFAULT_GLOBAL_CREATES_PER_HOUR
+                }
+            },
+        };
+        let reaper_mode = match trimmed("REAPER_MODE").map(|v| v.to_ascii_lowercase()).as_deref() {
+            None | Some("internal") => ReaperMode::Internal,
+            Some("external") => ReaperMode::External,
+            Some(_) => {
+                problems.push("REAPER_MODE must be internal or external".into());
+                ReaperMode::Internal
+            }
+        };
+        let reaper_token = trimmed("REAPER_TOKEN");
         if !problems.is_empty() {
             return Err(ConfigError(problems));
         }
         Ok(Config {
             database_url,
-            r2_endpoint,
-            r2_bucket,
-            r2_access_key_id,
-            r2_secret_access_key,
+            s3_endpoint,
+            s3_bucket,
+            s3_access_key_id,
+            s3_secret_access_key,
             public_base_url,
             session_key,
             github_client_id,
@@ -152,22 +198,51 @@ impl Config {
             dashboard_github_user_ids,
             dashboard_dir,
             port,
-            trust_fly_client_ip,
+            client_ip_source,
+            global_creates_per_hour,
+            reaper_mode,
+            reaper_token,
         })
     }
 }
 
-/// Whether to trust `Fly-Client-IP` from any peer. An explicit `TRUST_FLY_CLIENT_IP`
-/// (`true`/`false`/`1`/`0`) always wins; otherwise it is on when running on Fly
-/// (`FLY_APP_NAME` is set by Fly), where only Fly's proxy can reach the app and it
-/// overwrites the header, and off elsewhere.
-pub fn trust_fly_client_ip(explicit: Option<&str>, fly_app_name: Option<&str>) -> Result<bool, String> {
-    match explicit.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("true") | Some("1") => Ok(true),
-        Some("false") | Some("0") => Ok(false),
-        None | Some("") => Ok(fly_app_name.is_some_and(|n| !n.trim().is_empty())),
-        Some(_) => Err("TRUST_FLY_CLIENT_IP must be true or false".into()),
+/// Where to read the client address from, in order of precedence:
+/// 1. an explicit `CLIENT_IP_SOURCE` (`peer`, `fly`, `cloud_run`);
+/// 2. the legacy `TRUST_FLY_CLIENT_IP=true` means `Fly`;
+/// 3. `K_SERVICE` set (Cloud Run sets it) means `CloudRun`;
+/// 4. `FLY_APP_NAME` set (Fly sets it) means `Fly`;
+/// 5. otherwise `Peer`.
+///
+/// Only a platform's own proxy can reach the app there, and it writes the header, so the
+/// guesses in 3 and 4 are safe; anywhere else the headers could be forged.
+pub fn client_ip_source(
+    explicit: Option<&str>,
+    legacy_trust_fly: Option<&str>,
+    k_service: Option<&str>,
+    fly_app_name: Option<&str>,
+) -> Result<ClientIpSource, String> {
+    let set = |v: Option<&str>| v.is_some_and(|v| !v.trim().is_empty());
+    let norm = |v: &str| v.trim().to_ascii_lowercase().replace('-', "_");
+    if let Some(v) = explicit.map(norm).filter(|v| !v.is_empty()) {
+        return match v.as_str() {
+            "peer" => Ok(ClientIpSource::Peer),
+            "fly" => Ok(ClientIpSource::Fly),
+            "cloud_run" | "cloudrun" => Ok(ClientIpSource::CloudRun),
+            _ => Err("CLIENT_IP_SOURCE must be peer, fly or cloud_run".into()),
+        };
     }
+    match legacy_trust_fly.map(norm).as_deref() {
+        Some("true") | Some("1") => return Ok(ClientIpSource::Fly),
+        None | Some("") | Some("false") | Some("0") => {}
+        Some(_) => return Err("TRUST_FLY_CLIENT_IP must be true or false".into()),
+    }
+    Ok(if set(k_service) {
+        ClientIpSource::CloudRun
+    } else if set(fly_app_name) {
+        ClientIpSource::Fly
+    } else {
+        ClientIpSource::Peer
+    })
 }
 
 /// Never prints secrets.
@@ -175,10 +250,10 @@ impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Config")
             .field("database_url", &"<redacted>")
-            .field("r2_endpoint", &self.r2_endpoint.as_str())
-            .field("r2_bucket", &self.r2_bucket)
-            .field("r2_access_key_id", &"<redacted>")
-            .field("r2_secret_access_key", &"<redacted>")
+            .field("s3_endpoint", &self.s3_endpoint.as_str())
+            .field("s3_bucket", &self.s3_bucket)
+            .field("s3_access_key_id", &"<redacted>")
+            .field("s3_secret_access_key", &"<redacted>")
             .field("public_base_url", &self.public_base_url.as_str())
             .field("session_key", &"<redacted>")
             .field("github_client_id", &self.github_client_id)
@@ -186,7 +261,10 @@ impl fmt::Debug for Config {
             .field("dashboard_github_user_ids", &self.dashboard_github_user_ids)
             .field("dashboard_dir", &self.dashboard_dir)
             .field("port", &self.port)
-            .field("trust_fly_client_ip", &self.trust_fly_client_ip)
+            .field("client_ip_source", &self.client_ip_source)
+            .field("global_creates_per_hour", &self.global_creates_per_hour)
+            .field("reaper_mode", &self.reaper_mode)
+            .field("reaper_token", &self.reaper_token.as_ref().map(|_| "<redacted>"))
             .finish()
     }
 }
@@ -218,44 +296,112 @@ mod tests {
     #[test]
     fn loads_a_full_environment() {
         let c = load(&full()).unwrap();
-        assert_eq!(c.r2_bucket, "cliplite-diagnostics");
+        assert_eq!(c.s3_bucket, "cliplite-diagnostics");
         assert_eq!(c.dashboard_github_user_ids, vec![123, 456]);
         assert_eq!(c.port, 8080);
         assert_eq!(c.dashboard_dir, "dashboard/dist");
-        assert!(!c.trust_fly_client_ip, "off by default");
+        assert_eq!(c.client_ip_source, ClientIpSource::Peer, "peer by default");
+        assert_eq!(c.global_creates_per_hour, 30);
+        assert_eq!(c.reaper_mode, ReaperMode::Internal);
+        assert_eq!(c.reaper_token, None);
     }
 
     #[test]
-    fn trust_default_depends_on_running_on_fly() {
-        assert_eq!(trust_fly_client_ip(None, None), Ok(false));
-        assert_eq!(trust_fly_client_ip(None, Some("")), Ok(false));
-        assert_eq!(trust_fly_client_ip(None, Some("cliplite-diag")), Ok(true));
-        assert_eq!(trust_fly_client_ip(Some(""), Some("cliplite-diag")), Ok(true));
-        // An explicit value always wins.
-        assert_eq!(trust_fly_client_ip(Some("false"), Some("cliplite-diag")), Ok(false));
-        assert_eq!(trust_fly_client_ip(Some("0"), Some("cliplite-diag")), Ok(false));
-        assert_eq!(trust_fly_client_ip(Some("TRUE"), None), Ok(true));
-        assert!(trust_fly_client_ip(Some("maybe"), Some("x")).is_err());
+    fn client_ip_source_precedence() {
+        use ClientIpSource::*;
+        let src = client_ip_source;
+        assert_eq!(src(None, None, None, None), Ok(Peer));
+        assert_eq!(src(Some(""), Some(""), Some(" "), Some("")), Ok(Peer));
+        assert_eq!(src(None, None, Some("diag"), None), Ok(CloudRun));
+        assert_eq!(src(None, None, None, Some("cliplite-diag")), Ok(Fly));
+        // K_SERVICE beats FLY_APP_NAME.
+        assert_eq!(src(None, None, Some("diag"), Some("app")), Ok(CloudRun));
+        // Legacy TRUST_FLY_CLIENT_IP=true means Fly, ahead of the platform hints.
+        assert_eq!(src(None, Some("true"), Some("diag"), None), Ok(Fly));
+        assert_eq!(src(None, Some("1"), None, None), Ok(Fly));
+        assert_eq!(src(None, Some("false"), Some("diag"), None), Ok(CloudRun));
+        // An explicit CLIENT_IP_SOURCE wins over everything.
+        assert_eq!(src(Some("peer"), Some("true"), Some("diag"), Some("app")), Ok(Peer));
+        assert_eq!(src(Some("cloud_run"), Some("true"), None, None), Ok(CloudRun));
+        assert_eq!(src(Some("Cloud-Run"), None, None, None), Ok(CloudRun));
+        assert_eq!(src(Some("FLY"), None, Some("diag"), None), Ok(Fly));
+        assert!(src(Some("nginx"), None, None, None).is_err());
+        assert!(src(None, Some("maybe"), None, None).is_err());
     }
 
     #[test]
-    fn on_fly_the_header_is_trusted_by_default() {
+    fn client_ip_source_from_the_environment() {
         let mut m = full();
-        m.insert("FLY_APP_NAME", "cliplite-diag".into());
-        assert!(load(&m).unwrap().trust_fly_client_ip);
-        m.insert("TRUST_FLY_CLIENT_IP", "false".into());
-        assert!(!load(&m).unwrap().trust_fly_client_ip);
-    }
-
-    #[test]
-    fn trust_fly_client_ip_flag() {
+        m.insert("K_SERVICE", "cliplite-diag".into());
+        assert_eq!(load(&m).unwrap().client_ip_source, ClientIpSource::CloudRun);
+        m.insert("CLIENT_IP_SOURCE", "peer".into());
+        assert_eq!(load(&m).unwrap().client_ip_source, ClientIpSource::Peer);
+        m.insert("CLIENT_IP_SOURCE", "bogus".into());
+        assert!(load(&m).unwrap_err().to_string().contains("CLIENT_IP_SOURCE"));
         let mut m = full();
         m.insert("TRUST_FLY_CLIENT_IP", "true".into());
-        assert!(load(&m).unwrap().trust_fly_client_ip);
-        m.insert("TRUST_FLY_CLIENT_IP", "false".into());
-        assert!(!load(&m).unwrap().trust_fly_client_ip);
+        assert_eq!(load(&m).unwrap().client_ip_source, ClientIpSource::Fly);
         m.insert("TRUST_FLY_CLIENT_IP", "yes please".into());
         assert!(load(&m).unwrap_err().to_string().contains("TRUST_FLY_CLIENT_IP"));
+        let mut m = full();
+        m.insert("FLY_APP_NAME", "cliplite-diag".into());
+        assert_eq!(load(&m).unwrap().client_ip_source, ClientIpSource::Fly);
+    }
+
+    #[test]
+    fn global_ceiling_is_configurable_and_at_least_one() {
+        let mut m = full();
+        m.insert("GLOBAL_CREATES_PER_HOUR", "75".into());
+        assert_eq!(load(&m).unwrap().global_creates_per_hour, 75);
+        m.insert("GLOBAL_CREATES_PER_HOUR", "".into());
+        assert_eq!(load(&m).unwrap().global_creates_per_hour, 30);
+        for bad in ["0", "-3", "many", "1.5"] {
+            m.insert("GLOBAL_CREATES_PER_HOUR", bad.into());
+            assert!(load(&m).unwrap_err().to_string().contains("GLOBAL_CREATES_PER_HOUR"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn reaper_mode_and_token() {
+        let mut m = full();
+        m.insert("REAPER_MODE", "external".into());
+        m.insert("REAPER_TOKEN", "  tok-123 ".into());
+        let c = load(&m).unwrap();
+        assert_eq!(c.reaper_mode, ReaperMode::External);
+        assert_eq!(c.reaper_token.as_deref(), Some("tok-123"));
+        m.insert("REAPER_MODE", "Internal".into());
+        m.insert("REAPER_TOKEN", "".into());
+        let c = load(&m).unwrap();
+        assert_eq!((c.reaper_mode, c.reaper_token), (ReaperMode::Internal, None));
+        m.insert("REAPER_MODE", "cron".into());
+        assert!(load(&m).unwrap_err().to_string().contains("REAPER_MODE"));
+    }
+
+    #[test]
+    fn storage_accepts_s3_names_and_r2_aliases() {
+        let mut m = full(); // R2_* only
+        let c = load(&m).unwrap();
+        assert_eq!(c.s3_bucket, "cliplite-diagnostics");
+        assert_eq!(c.s3_access_key_id, "AKIDSECRETISH");
+        // S3_* wins when both are set.
+        m.insert("S3_BUCKET", "other".into());
+        assert_eq!(load(&m).unwrap().s3_bucket, "other");
+        // S3_* alone is enough.
+        for (r2, s3) in [
+            ("R2_ENDPOINT", "S3_ENDPOINT"),
+            ("R2_BUCKET", "S3_BUCKET"),
+            ("R2_ACCESS_KEY_ID", "S3_ACCESS_KEY_ID"),
+            ("R2_SECRET_ACCESS_KEY", "S3_SECRET_ACCESS_KEY"),
+        ] {
+            let v = m.remove(r2).unwrap_or_else(|| "x".into());
+            m.insert(s3, if s3 == "S3_ENDPOINT" { "https://storage.googleapis.com".into() } else { v });
+        }
+        let c = load(&m).unwrap();
+        assert_eq!(c.s3_endpoint.as_str(), "https://storage.googleapis.com/");
+        // Missing both names: the message names both.
+        m.remove("S3_BUCKET");
+        let e = load(&m).unwrap_err().to_string();
+        assert!(e.contains("S3_BUCKET") && e.contains("R2_BUCKET"), "{e}");
     }
 
     #[test]
@@ -295,8 +441,11 @@ mod tests {
 
     #[test]
     fn debug_never_prints_secrets() {
-        let s = format!("{:?}", load(&full()).unwrap());
-        for secret in ["dbpass", "AKIDSECRETISH", "r2-secret-value", "kkkkkkkk", "gh-secret-value"] {
+        let mut m = full();
+        m.insert("REAPER_TOKEN", "reap-secret-token".into());
+        let s = format!("{:?}", load(&m).unwrap());
+        for secret in ["dbpass", "AKIDSECRETISH", "r2-secret-value", "kkkkkkkk", "gh-secret-value", "reap-secret-token"]
+        {
             assert!(!s.contains(secret), "{s}");
         }
     }

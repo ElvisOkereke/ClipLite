@@ -1,0 +1,141 @@
+//! `POST /internal/reap`: the external trigger for the reaper (`REAPER_MODE=external`).
+mod common;
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use cliplite_diagnostics_api::config::{ClientIpSource, ReaperMode};
+use cliplite_diagnostics_api::RateLimiter;
+use common::*;
+
+const TOKEN: &str = "reaper-token-0123456789";
+
+fn reap_req(token: Option<&str>) -> Request<Body> {
+    let mut b = Request::builder().method("POST").uri("/internal/reap").header("fly-client-ip", "203.0.113.7");
+    if let Some(t) = token {
+        b = b.header("authorization", format!("Bearer {t}"));
+    }
+    b.body(Body::empty()).unwrap()
+}
+
+fn external(db: sqlx::PgPool, token: Option<&str>) -> TestApp {
+    let token = token.map(Arc::<str>::from);
+    app_custom(db, move |s| {
+        s.reaper_mode = ReaperMode::External;
+        s.reaper_token = token;
+    })
+}
+
+#[tokio::test]
+async fn a_bad_or_missing_token_is_401_and_does_no_work() {
+    let t = external(lazy_pool(), Some(TOKEN));
+    t.storage.insert_at("uploads/x/old.zip", vec![1], chrono::Utc::now() - chrono::Duration::days(3));
+    for r in [
+        reap_req(None),
+        reap_req(Some("wrong")),
+        reap_req(Some(&TOKEN[..TOKEN.len() - 1])),
+        reap_req(Some(&format!("{TOKEN}x"))),
+        reap_req(Some("")),
+    ] {
+        let (st, v, _) = send(&t.router, r).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "{v}");
+    }
+    // A user's install secret (or anything else) is no substitute, and Basic is no Bearer.
+    let basic = Request::builder()
+        .method("POST")
+        .uri("/internal/reap")
+        .header("authorization", format!("Basic {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&t.router, basic).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(t.storage.keys(), vec!["uploads/x/old.zip".to_string()], "nothing was reaped");
+}
+
+#[tokio::test]
+async fn without_a_configured_token_the_route_is_404_even_with_a_bearer() {
+    let t = external(lazy_pool(), None);
+    for token in [None, Some(TOKEN), Some("")] {
+        assert_eq!(send(&t.router, reap_req(token)).await.0, StatusCode::NOT_FOUND);
+    }
+}
+
+#[tokio::test]
+async fn in_internal_mode_the_route_is_404_even_with_the_right_token() {
+    let t = app_custom(lazy_pool(), |s| {
+        s.reaper_mode = ReaperMode::Internal;
+        s.reaper_token = Some(Arc::from(TOKEN));
+    });
+    assert_eq!(send(&t.router, reap_req(Some(TOKEN))).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn only_post_is_routed() {
+    let t = external(lazy_pool(), Some(TOKEN));
+    let get = Request::builder().method("GET").uri("/internal/reap").body(Body::empty()).unwrap();
+    assert_eq!(send(&t.router, get).await.0, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn it_is_limited_per_ip_but_not_per_install() {
+    let t = app_custom(lazy_pool(), |s| {
+        s.reaper_mode = ReaperMode::External;
+        s.reaper_token = Some(Arc::from(TOKEN));
+        s.limiter = Arc::new(RateLimiter::with_global(1, 2, 1000));
+    });
+    assert_eq!(send(&t.router, reap_req(Some("bad"))).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&t.router, reap_req(Some("bad"))).await.0, StatusCode::UNAUTHORIZED);
+    let (st, _, h) = send(&t.router, reap_req(Some("bad"))).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "guessing the token is throttled");
+    assert!(h.contains_key("retry-after"));
+    assert!(t.state.limiter.per_install.is_empty(), "the per-install limiter is not involved");
+    // Another client is unaffected.
+    let mut other = reap_req(Some("bad"));
+    other.headers_mut().insert("fly-client-ip", "203.0.113.8".parse().unwrap());
+    assert_eq!(send(&t.router, other).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_client_ip_source_applies_to_the_reap_limit() {
+    // Behind Cloud Run the last X-Forwarded-For entry is the key, so a spoofed first
+    // entry does not buy a fresh bucket.
+    let t = app_custom(lazy_pool(), |s| {
+        s.client_ip_source = ClientIpSource::CloudRun;
+        s.reaper_mode = ReaperMode::External;
+        s.reaper_token = Some(Arc::from(TOKEN));
+        s.limiter = Arc::new(RateLimiter::with_global(1, 1, 1000));
+    });
+    let with_xff = |xff: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/internal/reap")
+            .header("x-forwarded-for", xff)
+            .header("authorization", "Bearer bad")
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(send(&t.router, with_xff("1.1.1.1, 203.0.113.9")).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&t.router, with_xff("2.2.2.2, 203.0.113.9")).await.0, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[cfg(has_db)]
+mod with_db {
+    use super::*;
+    use chrono::{Duration, Utc};
+    use sqlx::PgPool;
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn the_right_token_runs_one_pass_and_returns_counts(db: PgPool) {
+        let t = external(db, Some(TOKEN));
+        let old = Utc::now() - Duration::days(3);
+        t.storage.insert_at("uploads/x/old-orphan.zip", vec![1], old);
+        t.storage.insert_at("uploads/x/new-orphan.zip", vec![1], Utc::now());
+        let (st, v, _) = send(&t.router, reap_req(Some(TOKEN))).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["orphan_objects"], 1);
+        assert_eq!(v["pending_reports"], 0);
+        assert_eq!(v["expired_reports"], 0);
+        assert_eq!(v["empty_groups"], 0);
+        assert_eq!(t.storage.keys(), vec!["uploads/x/new-orphan.zip".to_string()]);
+    }
+}

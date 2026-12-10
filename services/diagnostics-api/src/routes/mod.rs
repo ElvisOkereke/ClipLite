@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod dashboard_api;
 pub mod ingest;
+pub mod internal;
 pub mod static_files;
 
 use std::time::Duration;
@@ -51,8 +52,10 @@ pub fn router(state: AppState) -> Router {
         .route(cliplite_diag::PATH_SEEN_AGAIN, post(ingest::seen_again))
         .route("/v1/installs/{id}", delete(ingest::delete_install))
         .layer(timeout(REQUEST_TIMEOUT));
-    let mut app = complete.merge(rest).merge(dashboard(&state));
-    // Served over HTTPS (Fly terminates TLS): browsers must never fall back to HTTP.
+    // One reaper pass lists and deletes objects, so it gets the longer timeout.
+    let reap = Router::new().route("/internal/reap", post(internal::reap)).layer(timeout(COMPLETE_TIMEOUT));
+    let mut app = complete.merge(rest).merge(reap).merge(dashboard(&state));
+    // Served over HTTPS (the platform terminates TLS): browsers must never fall back to HTTP.
     if state.dashboard.public_base_url.scheme() == "https" {
         app = app.layer(SetResponseHeaderLayer::overriding(
             header::STRICT_TRANSPORT_SECURITY,

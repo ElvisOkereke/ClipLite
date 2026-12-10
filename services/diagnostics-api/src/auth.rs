@@ -8,6 +8,7 @@ use axum::http::request::Parts;
 use axum::http::HeaderMap;
 use sha2::{Digest, Sha256};
 
+use crate::config::ClientIpSource;
 use crate::ratelimit::ip_key;
 use crate::AppState;
 
@@ -43,27 +44,37 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// The per-IP limiter key ([`crate::ratelimit::ip_key`]) of the client.
+/// The per-IP limiter key ([`crate::ratelimit::ip_key`]) of the client, by `source`:
+/// - `Peer`: the TCP peer; headers are ignored, so nobody can pick their own key.
+/// - `Fly`: `Fly-Client-IP`, written by Fly's proxy (the only way to reach the app).
+/// - `CloudRun`: the **last** parsable entry of `X-Forwarded-For`. Google's front end
+///   appends the address it saw to whatever the client sent, so earlier entries are
+///   client-controlled and must never be used.
 ///
-/// `Fly-Client-IP` is trusted only when the TCP peer is Fly's proxy on the private
-/// network (`fdaa::/16`), or when `trust_header` is set (`TRUST_FLY_CLIENT_IP=true`).
-/// Otherwise anyone could pick their own key by sending the header.
-pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>, trust_header: bool) -> String {
-    let from_fly = peer.is_some_and(|p| is_fly_private(p.ip()));
-    let header = (trust_header || from_fly)
-        .then(|| headers.get("fly-client-ip"))
-        .flatten()
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<IpAddr>().ok());
-    match header.or(peer.map(|p| p.ip())) {
+/// A missing or unparsable header falls back to the peer address.
+pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>, source: ClientIpSource) -> String {
+    let from_header = match source {
+        ClientIpSource::Peer => None,
+        ClientIpSource::Fly => {
+            headers.get("fly-client-ip").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<IpAddr>().ok())
+        }
+        ClientIpSource::CloudRun => last_forwarded_for(headers),
+    };
+    match from_header.or(peer.map(|p| p.ip())) {
         Some(ip) => ip_key(ip),
         None => "unknown".to_string(),
     }
 }
 
-/// Fly's 6PN private network, `fdaa::/16`.
-fn is_fly_private(ip: IpAddr) -> bool {
-    matches!(ip, IpAddr::V6(v6) if v6.segments()[0] == 0xfdaa)
+/// The last entry of `X-Forwarded-For` (over all such headers) that parses as an IP.
+fn last_forwarded_for(headers: &HeaderMap) -> Option<IpAddr> {
+    headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .rev()
+        .find_map(|e| e.trim().parse::<IpAddr>().ok())
 }
 
 /// Extractor for [`client_ip`].
@@ -74,7 +85,7 @@ impl FromRequestParts<AppState> for ClientIp {
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Infallible> {
         let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
-        Ok(ClientIp(client_ip(&parts.headers, peer, state.trust_fly_client_ip)))
+        Ok(ClientIp(client_ip(&parts.headers, peer, state.client_ip_source)))
     }
 }
 
@@ -117,33 +128,65 @@ mod tests {
         assert!(!constant_time_eq("abc", "abcd"));
     }
 
+    use ClientIpSource::{CloudRun, Fly, Peer};
+
     #[test]
-    fn fly_header_is_ignored_from_an_untrusted_peer() {
+    fn headers_are_ignored_with_the_peer_source() {
         let peer: SocketAddr = "198.51.100.7:5000".parse().unwrap();
-        assert_eq!(client_ip(&h(&[("fly-client-ip", "203.0.113.9")]), Some(peer), false), "198.51.100.7");
-        assert_eq!(client_ip(&h(&[("fly-client-ip", "203.0.113.9")]), None, false), "unknown");
-        assert_eq!(client_ip(&h(&[]), None, false), "unknown");
+        let hs = h(&[("fly-client-ip", "203.0.113.9"), ("x-forwarded-for", "203.0.113.10")]);
+        assert_eq!(client_ip(&hs, Some(peer), Peer), "198.51.100.7");
+        assert_eq!(client_ip(&hs, None, Peer), "unknown");
+        assert_eq!(client_ip(&h(&[]), None, Peer), "unknown");
+        // Not even Fly's private network is special any more.
+        let fly_proxy: SocketAddr = "[fdaa:0:1:a7b:1::2]:5000".parse().unwrap();
+        assert_eq!(client_ip(&hs, Some(fly_proxy), Peer), "fdaa:0:1:a7b::/64");
     }
 
     #[test]
-    fn fly_header_is_trusted_from_the_fly_private_network() {
-        let fly_proxy: SocketAddr = "[fdaa:0:1:a7b:1::2]:5000".parse().unwrap();
-        assert_eq!(client_ip(&h(&[("fly-client-ip", "203.0.113.9")]), Some(fly_proxy), false), "203.0.113.9");
-        assert_eq!(client_ip(&h(&[("fly-client-ip", "garbage")]), Some(fly_proxy), false), "fdaa:0:1:a7b::/64");
-        let not_fly: SocketAddr = "[fdab::1]:5000".parse().unwrap();
-        assert_eq!(client_ip(&h(&[("fly-client-ip", "203.0.113.9")]), Some(not_fly), false), "fdab::/64");
+    fn fly_source_reads_fly_client_ip() {
+        let peer: SocketAddr = "198.51.100.7:5000".parse().unwrap();
+        assert_eq!(client_ip(&h(&[("fly-client-ip", "203.0.113.9")]), Some(peer), Fly), "203.0.113.9");
+        assert_eq!(client_ip(&h(&[("fly-client-ip", "2001:db8:1:2::9")]), None, Fly), "2001:db8:1:2::/64");
+        // Garbage or missing: the peer. XFF is not used.
+        assert_eq!(client_ip(&h(&[("fly-client-ip", "garbage")]), Some(peer), Fly), "198.51.100.7");
+        assert_eq!(client_ip(&h(&[("x-forwarded-for", "203.0.113.9")]), Some(peer), Fly), "198.51.100.7");
+    }
+
+    #[test]
+    fn cloud_run_uses_the_last_forwarded_for_entry() {
+        let peer: SocketAddr = "10.0.0.1:5000".parse().unwrap();
+        // The client sent "6.6.6.6"; Google's front end appended the real address.
+        let spoofed = h(&[("x-forwarded-for", "6.6.6.6, 203.0.113.9")]);
+        assert_eq!(client_ip(&spoofed, Some(peer), CloudRun), "203.0.113.9");
+        assert_eq!(client_ip(&h(&[("x-forwarded-for", "203.0.113.9")]), Some(peer), CloudRun), "203.0.113.9");
+        assert_eq!(
+            client_ip(&h(&[("x-forwarded-for", "1.1.1.1,2.2.2.2 , 2001:db8:1:2::9")]), Some(peer), CloudRun),
+            "2001:db8:1:2::/64"
+        );
+        // Several headers are joined in order: the last header's last entry counts.
+        let mut m = HeaderMap::new();
+        m.append("x-forwarded-for", HeaderValue::from_static("6.6.6.6"));
+        m.append("x-forwarded-for", HeaderValue::from_static("203.0.113.9"));
+        assert_eq!(client_ip(&m, Some(peer), CloudRun), "203.0.113.9");
+        // A trailing non-IP is skipped; the nearest parsable entry from the right wins.
+        assert_eq!(
+            client_ip(&h(&[("x-forwarded-for", "6.6.6.6, 203.0.113.9, junk")]), Some(peer), CloudRun),
+            "203.0.113.9"
+        );
+    }
+
+    #[test]
+    fn cloud_run_falls_back_to_the_peer() {
+        let peer: SocketAddr = "198.51.100.7:5000".parse().unwrap();
+        assert_eq!(client_ip(&h(&[]), Some(peer), CloudRun), "198.51.100.7");
+        assert_eq!(client_ip(&h(&[("x-forwarded-for", "junk, , nope")]), Some(peer), CloudRun), "198.51.100.7");
+        assert_eq!(client_ip(&h(&[("fly-client-ip", "203.0.113.9")]), Some(peer), CloudRun), "198.51.100.7");
+        assert_eq!(client_ip(&h(&[]), None, CloudRun), "unknown");
     }
 
     #[test]
     fn ipv4_peers_on_a_dual_stack_socket_are_keyed_as_ipv4() {
         let mapped: SocketAddr = "[::ffff:198.51.100.7]:5000".parse().unwrap();
-        assert_eq!(client_ip(&h(&[]), Some(mapped), false), "198.51.100.7");
-    }
-
-    #[test]
-    fn fly_header_is_trusted_with_the_env_flag() {
-        let peer: SocketAddr = "198.51.100.7:5000".parse().unwrap();
-        assert_eq!(client_ip(&h(&[("fly-client-ip", "203.0.113.9")]), Some(peer), true), "203.0.113.9");
-        assert_eq!(client_ip(&h(&[("fly-client-ip", "2001:db8:1:2::9")]), None, true), "2001:db8:1:2::/64");
+        assert_eq!(client_ip(&h(&[]), Some(mapped), Peer), "198.51.100.7");
     }
 }

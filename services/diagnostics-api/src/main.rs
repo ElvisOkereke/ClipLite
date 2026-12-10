@@ -1,5 +1,5 @@
 //! `cliplite-diagnostics-api`: configuration from the environment (see `config`),
-//! migrations on start, hourly reaper, graceful shutdown on Ctrl-C / SIGTERM.
+//! migrations on start, hourly reaper (or `POST /internal/reap`), graceful shutdown on Ctrl-C / SIGTERM.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -7,10 +7,11 @@ use std::time::Duration;
 
 use anyhow::Context;
 use cliplite_diagnostics_api::config::Config;
+use cliplite_diagnostics_api::config::ReaperMode;
 use cliplite_diagnostics_api::dashboard::{Dashboard, HttpGitHub};
+use cliplite_diagnostics_api::db::pool_options;
 use cliplite_diagnostics_api::storage::S3Storage;
-use cliplite_diagnostics_api::{reaper, router, AppState};
-use sqlx::postgres::PgPoolOptions;
+use cliplite_diagnostics_api::{reaper, router, AppState, RateLimiter, PER_INSTALL_PER_HOUR, PER_IP_PER_HOUR};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -32,19 +33,26 @@ async fn main() {
 }
 
 async fn run(cfg: Config) -> anyhow::Result<()> {
-    let db = PgPoolOptions::new()
-        .max_connections(10)
-        .acquire_timeout(Duration::from_secs(10))
-        .connect(&cfg.database_url)
-        .await
-        .context("connect to Postgres")?;
+    let db = pool_options().connect(&cfg.database_url).await.context("connect to Postgres")?;
     sqlx::migrate!("./migrations").run(&db).await.context("run migrations")?;
     let storage =
-        S3Storage::new(cfg.r2_endpoint.clone(), &cfg.r2_bucket, &cfg.r2_access_key_id, &cfg.r2_secret_access_key)?;
+        S3Storage::new(cfg.s3_endpoint.clone(), &cfg.s3_bucket, &cfg.s3_access_key_id, &cfg.s3_secret_access_key)?;
     let mut state = AppState::new(db, Arc::new(storage));
-    state.trust_fly_client_ip = cfg.trust_fly_client_ip;
+    state.client_ip_source = cfg.client_ip_source;
+    state.limiter =
+        Arc::new(RateLimiter::with_global(PER_INSTALL_PER_HOUR, PER_IP_PER_HOUR, cfg.global_creates_per_hour));
+    state.reaper_mode = cfg.reaper_mode;
+    state.reaper_token = cfg.reaper_token.as_deref().map(Arc::from);
     state.dashboard = Arc::new(dashboard(&cfg)?);
-    reaper::spawn(state.clone(), Duration::from_secs(3600));
+    match cfg.reaper_mode {
+        ReaperMode::Internal => {
+            reaper::spawn(state.clone(), Duration::from_secs(3600));
+        }
+        ReaperMode::External if cfg.reaper_token.is_none() => {
+            tracing::warn!("REAPER_MODE=external without REAPER_TOKEN: nothing will clean up")
+        }
+        ReaperMode::External => tracing::info!("reaper runs on POST /internal/reap"),
+    }
 
     let addr = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, cfg.port));
     let listener = cliplite_diagnostics_api::dual_stack_listener(addr).with_context(|| format!("bind {addr}"))?;

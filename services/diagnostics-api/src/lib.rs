@@ -52,9 +52,12 @@ pub struct AppState {
     pub db: PgPool,
     pub storage: Arc<dyn Storage>,
     pub limiter: Arc<RateLimiter>,
-    /// Trust `Fly-Client-IP` from any peer (`TRUST_FLY_CLIENT_IP`); otherwise only from
-    /// Fly's private network.
-    pub trust_fly_client_ip: bool,
+    /// Where the per-IP limiter reads the client address from (`CLIENT_IP_SOURCE`).
+    pub client_ip_source: config::ClientIpSource,
+    /// `REAPER_MODE`: with `External`, `POST /internal/reap` runs a pass.
+    pub reaper_mode: config::ReaperMode,
+    /// `REAPER_TOKEN`; the reap endpoint answers 404 while it is unset.
+    pub reaper_token: Option<Arc<str>>,
     /// Bounds concurrent bundle downloads and scans in `complete`.
     pub scan_permits: Arc<Semaphore>,
     pub scan_wait: std::time::Duration,
@@ -68,7 +71,9 @@ impl AppState {
             db,
             storage,
             limiter: Arc::new(RateLimiter::new(PER_INSTALL_PER_HOUR, PER_IP_PER_HOUR)),
-            trust_fly_client_ip: false,
+            client_ip_source: config::ClientIpSource::Peer,
+            reaper_mode: config::ReaperMode::Internal,
+            reaper_token: None,
             scan_permits: Arc::new(Semaphore::new(SCAN_PERMITS)),
             scan_wait: SCAN_WAIT,
             dashboard: Arc::new(dashboard::Dashboard::disabled()),

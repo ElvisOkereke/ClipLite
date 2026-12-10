@@ -14,9 +14,9 @@ primary_region = "iad"
 kill_signal = "SIGTERM"
 kill_timeout = "10s"
 
-# On Fly the app sets FLY_APP_NAME, so TRUST_FLY_CLIENT_IP defaults to true: the
+# On Fly the app sets FLY_APP_NAME, so CLIENT_IP_SOURCE defaults to fly: the
 # per-IP rate limit keys on the Fly-Client-IP header, which Fly's proxy overwrites.
-# Do not set it here unless you need to override that.
+# Do not set CLIENT_IP_SOURCE here unless you need to override that.
 [env]
 RUST_LOG = "info"
 

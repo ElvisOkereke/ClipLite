@@ -26,7 +26,7 @@ services:
     ports:
       - "9000:9000"
 
-  # Creates the bucket the server expects (R2_BUCKET=cliplite-diagnostics).
+  # Creates the bucket the server expects (S3_BUCKET=cliplite-diagnostics).
   s3-init:
     image: amazon/aws-cli:2.42.2
     depends_on:

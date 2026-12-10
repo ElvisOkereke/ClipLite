@@ -36,7 +36,7 @@ RUN apt-get update \
 COPY --from=server /src/services/diagnostics-api/target/release/cliplite-diagnostics-api /usr/local/bin/cliplite-diagnostics-api
 COPY --from=dashboard /dashboard/dist /srv/dashboard
 
-# Secrets and connection settings (DATABASE_URL, R2_*, SESSION_KEY, ...) come from the
+# Secrets and connection settings (DATABASE_URL, S3_*, SESSION_KEY, ...) come from the
 # environment at run time (fly secrets); none are baked into the image.
 ENV DASHBOARD_DIR=/srv/dashboard \
     PORT=8080 \

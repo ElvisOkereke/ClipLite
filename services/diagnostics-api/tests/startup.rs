@@ -9,7 +9,7 @@ fn startup_fails_clearly_without_config() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     let err = String::from_utf8_lossy(&out.stderr);
-    for k in ["DATABASE_URL", "R2_ENDPOINT", "R2_BUCKET", "GITHUB_CLIENT_SECRET", "PUBLIC_BASE_URL"] {
+    for k in ["DATABASE_URL", "S3_ENDPOINT", "S3_BUCKET", "GITHUB_CLIENT_SECRET", "PUBLIC_BASE_URL"] {
         assert!(err.contains(k), "{err}");
     }
     assert!(!err.contains("SESSION_KEY"), "{err}");

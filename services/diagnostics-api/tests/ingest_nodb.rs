@@ -168,7 +168,7 @@ fn bad_schema_create(i: &Install) -> serde_json::Value {
 #[tokio::test]
 async fn untrusted_fly_header_cannot_dodge_the_ip_limit() {
     let t = app_custom(lazy_pool(), |s| {
-        s.trust_fly_client_ip = false;
+        s.client_ip_source = cliplite_diagnostics_api::config::ClientIpSource::Peer;
         s.limiter = std::sync::Arc::new(cliplite_diagnostics_api::RateLimiter::with_global(1000, 1, 1000));
     });
     let i = Install::new();
