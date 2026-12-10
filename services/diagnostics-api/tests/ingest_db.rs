@@ -785,3 +785,20 @@ async fn one_ip_cannot_take_more_than_its_share_of_creates(db: PgPool) {
     other.headers_mut().insert("fly-client-ip", "203.0.113.99".parse().unwrap());
     assert_eq!(send(&t.router, other).await.0, StatusCode::OK);
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_per_ip_create_429_does_not_spend_the_install_budget(db: PgPool) {
+    // Install budget 2, per-IP create budget 1.
+    let t = app_custom(db, |s| {
+        s.limiter = Arc::new(cliplite_diagnostics_api::RateLimiter::with_limits(2, 1000, 1, 1000, 10));
+    });
+    let i = Install::new();
+    create(&t, &i, 1000).await; // spends 1 install token and the IP's only create token
+    let body = create_body(&manifest(&i.id), 1000, &i.hash());
+    let (st, _, _) = send(&t.router, req("POST", PATH_REPORTS, Some(&i.secret), Some(body.clone()))).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "over the per-IP create limit");
+    // Had that rejection taken an install token, none would be left for this one.
+    let mut other_ip = req("POST", PATH_REPORTS, Some(&i.secret), Some(body));
+    other_ip.headers_mut().insert("fly-client-ip", "203.0.113.50".parse().unwrap());
+    assert_eq!(send(&t.router, other_ip).await.0, StatusCode::OK);
+}

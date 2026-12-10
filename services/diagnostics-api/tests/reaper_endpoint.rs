@@ -180,3 +180,33 @@ mod with_db {
         assert_eq!(send(&t.router, reap_req(Some(TOKEN))).await.0, StatusCode::OK);
     }
 }
+
+#[tokio::test]
+async fn internal_paths_never_fall_through_to_the_dashboard() {
+    // With the dashboard built, unmatched paths must still be 404, not index.html.
+    let dir = std::env::temp_dir().join(format!("cliplite-diag-spa-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("index.html"), "<html>spa</html>").unwrap();
+    for (mode, token) in
+        [(ReaperMode::Internal, None), (ReaperMode::Internal, Some(TOKEN)), (ReaperMode::External, None)]
+    {
+        let dir = dir.clone();
+        let t = app_custom(lazy_pool(), move |s| {
+            let mut d = cliplite_diagnostics_api::dashboard::Dashboard::disabled();
+            d.static_dir = Some(dir);
+            s.dashboard = Arc::new(d);
+            s.reaper_mode = mode;
+            s.reaper_token = token.map(Arc::from);
+        });
+        // The dashboard is really being served here.
+        let page = Request::builder().method("GET").uri("/login").body(Body::empty()).unwrap();
+        assert_eq!(send(&t.router, page).await.0, StatusCode::OK);
+        for uri in ["/internal/reap", "/internal/other", "/internal"] {
+            for m in ["GET", "POST", "PUT", "DELETE"] {
+                let r = Request::builder().method(m).uri(uri).body(Body::empty()).unwrap();
+                assert_eq!(send(&t.router, r).await.0, StatusCode::NOT_FOUND, "{m} {uri}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

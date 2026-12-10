@@ -148,11 +148,12 @@ pub async fn create_report(
     // A complete may hold this install's share lock while it scans; don't wait long.
     sqlx::query(&format!("SET LOCAL lock_timeout = '{}ms'", CREATE_LOCK_TIMEOUT.as_millis())).execute(&mut *tx).await?;
     register_or_verify(&mut tx, install_id, &hash).await?;
-    // Only after the secret is verified, so a stranger cannot spend this install's budget
-    // (on 429 the transaction rolls back, including a first registration).
-    limit_install(&state, install_id)?;
-    // The per-IP share first, so a client over its own limit never spends the global ceiling.
+    // Cheapest-to-spend limits last: a create refused by the per-IP share must not have
+    // taken an install token, and one refused per install or per IP must not take a global
+    // one. The install budget is only touched after the secret is verified, so a stranger
+    // cannot spend it (on 429 the transaction rolls back, including a first registration).
     limit_ip_create(&state, &ip)?;
+    limit_install(&state, install_id)?;
     limit_global_create(&state)?;
     let group_id = upsert_group(&mut tx, fp_version, &fingerprint, &title(&title_inputs)).await?;
     sqlx::query(
