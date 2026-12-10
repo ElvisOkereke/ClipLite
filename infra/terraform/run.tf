@@ -103,7 +103,7 @@ resource "google_cloud_run_v2_service" "api" {
 
       startup_probe {
         http_get {
-          path = "/healthz"
+          path = "/health"
         }
         initial_delay_seconds = 0
         period_seconds        = 3
@@ -149,3 +149,16 @@ resource "google_cloud_run_v2_service_iam_member" "public" {
 # it in state (a refresh reads the headers back even with ignore_changes). So
 # the job is created once with gcloud from Secret Manager (README.md), and
 # Terraform only enables the Cloud Scheduler API.
+
+# Cloud Run writes a request log per request (client IP, user agent, full URL
+# with the install id) to Cloud Logging. docs/privacy.md says the server keeps
+# no IPs, so those entries are dropped before storage. Application stdout logs
+# (no IPs) are not matched and stay.
+resource "google_logging_project_exclusion" "run_request_logs" {
+  project     = var.project_id
+  name        = "drop-cloud-run-request-logs"
+  description = "Do not store Cloud Run request logs (they carry client IPs and install ids)."
+  filter      = "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${var.service_name}\" AND log_name=\"projects/${var.project_id}/logs/run.googleapis.com%2Frequests\""
+
+  depends_on = [google_project_service.enabled]
+}

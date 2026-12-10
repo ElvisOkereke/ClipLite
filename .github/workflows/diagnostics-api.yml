@@ -1,6 +1,8 @@
 name: diagnostics-api
 
 on:
+  # First deploy without a dummy commit: gh workflow run diagnostics-api --ref main
+  workflow_dispatch:
   push:
     paths:
       - "services/diagnostics-api/**"
@@ -106,7 +108,7 @@ jobs:
     # Repository VARIABLES, not secrets: none of them is sensitive (WIF is keyless).
     # Until the owner has set them (infra/terraform/README.md) the job is skipped.
     if: >-
-      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' &&
       vars.GCP_PROJECT != '' && vars.GCP_REGION != '' &&
       vars.GCP_WIF_PROVIDER != '' && vars.GCP_DEPLOYER_SA != ''
     runs-on: ubuntu-latest

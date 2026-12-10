@@ -208,6 +208,8 @@ data "archive_file" "killswitch" {
     "requirements-dev.txt",
     "__pycache__/**",
     ".pytest_cache/**",
+    ".venv/**",
+    ".gitignore",
   ]
 }
 

@@ -18,7 +18,7 @@ Until the steps below are done, **nothing is deployed**.
 
 The Cloud Run URL looks like `https://cliplite-diagnostics-<project number>.us-east4.run.app`. Below it is called `<Cloud Run URL>`.
 
-Expected cost at friend-group scale: a few cents to a dollar or so a month. Cloud Run, Secret Manager and Scheduler stay in their free tiers. The bucket is in us-east4, which is outside Cloud Storage's free tier, but it holds little.
+Expected cost at friend-group scale: a few cents to a dollar or so a month. Cloud Run and Scheduler stay in their free tiers; Secret Manager costs about $0.12 a month (8 secrets, 6 free). The bucket is in us-east4, which is outside Cloud Storage's free tier, but it holds little.
 
 ## Who does what
 
@@ -80,10 +80,17 @@ When a release workflow is added, it should pass both variables to the build ste
 
 ## Post-deploy checks
 
-1. **Health:** `curl <Cloud Run URL>/healthz` returns `ok` (HTTP 200). The first call after idle can take a few seconds (cold start).
+1. **Health:** `curl <Cloud Run URL>/health` returns `ok` (HTTP 200). (`/healthz` also exists, but Cloud Run's front end reserves paths ending in `z`, so it never reaches the service from outside.) The first call after idle can take a few seconds (cold start).
 2. **Login:** `<Cloud Run URL>/login` shows the privacy notice and a GitHub button. Your account reaches the (empty) Groups view; a different GitHub account (private window) is rejected.
 3. **A real report:** build the desktop app with `CLIPLITE_DIAG_URL`, accept the consent screen, then **Settings, Diagnostics, Send a report now**. It should appear on the dashboard within a minute. Download the bundle and check that it has no Windows user name, machine name or audio device names.
-4. **Upload size is enforced.** The API signs `content-length` into the upload URL so a client cannot upload more than it declared. Whether Cloud Storage's S3 interface enforces that is not yet proven. The repo's S3 smoke test (`cargo test --test s3_smoke`, in `services/diagnostics-api`) asserts it: a longer body must be refused. Run it against Cloud Storage with a temporary HMAC key, then delete the key. If it fails, the API's own size check on `complete` is the backstop; tell the maintainer before relying on the 5 MB cap at upload time.
+4. **Upload size is enforced.** The API signs `content-length` into the upload URL so a client cannot upload more than it declared. Whether Cloud Storage's S3 interface enforces that is not yet proven. The repo's S3 smoke test (`cargo test --test s3_smoke`, in `services/diagnostics-api`) asserts it: a longer body must be refused. Run it against the real bucket with the `diag-storage` HMAC key (it has `objectAdmin` on the bucket, which is enough: with `S3_TEST_BUCKET` set the test creates no bucket and deletes only its own `smoke-<uuid>/` objects). Pipe the values from Secret Manager so they are never printed:
+
+   ```bash
+   cd services/diagnostics-api
+   S3_TEST_ENDPOINT=https://storage.googleapis.com    S3_TEST_BUCKET="$(terraform -chdir=../../infra/terraform output -raw bucket)"    S3_TEST_ACCESS_KEY="$(gcloud secrets versions access latest --secret S3_ACCESS_KEY_ID --project "$P")"    S3_TEST_SECRET_KEY="$(gcloud secrets versions access latest --secret S3_SECRET_ACCESS_KEY --project "$P")"    cargo test --test s3_smoke
+   ```
+
+   If it fails, the API's own size check on `complete` is the backstop; tell the maintainer before relying on the 5 MB cap at upload time.
 5. **Reaper:** run the scheduler job once (`gcloud scheduler jobs run diag-reap`) and look for a 2xx on `/internal/reap` in the service's request log. 401 or 404 means the header was dropped or the service has no `REAPER_TOKEN`.
 6. **Retention:** `terraform plan` shows no changes, and the bucket has a lifecycle rule deleting objects after 90 days.
 

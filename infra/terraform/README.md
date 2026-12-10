@@ -2,12 +2,13 @@
 
 Terraform for everything the diagnostics API needs on GCP, in one dedicated project (`cliplite-diag-<suffix>`). Postgres stays on Neon, outside Terraform.
 
-Cost: Cloud Run, Secret Manager, Scheduler, Pub/Sub and Functions stay inside their free tiers at friend scale. The bucket lives in us-east4 (next to the service and to Neon), where Cloud Storage's Always Free tier does **not** apply (it covers only us-east1, us-west1 and us-central1), so bundles cost a few cents per GB-month, well inside the budget.
+Cost: Secret Manager's free tier covers 6 active secret versions and this setup has 8, so about $0.12 a month. Cloud Run, Scheduler, Pub/Sub and Functions stay inside their free tiers at friend scale. The bucket lives in us-east4 (next to the service and to Neon), where Cloud Storage's Always Free tier does **not** apply (it covers only us-east1, us-west1 and us-central1), so bundles cost a few cents per GB-month, well inside the budget.
 
 | File | Resources |
 |---|---|
 | `main.tf` | Enabled APIs; Artifact Registry repo `cliplite`; report bucket (uniform access, public access prevention, 90-day delete); `diag-storage` service account (owner of the HMAC key); the Secret Manager secrets, created **empty** |
 | `run.tf` | `diag-run` runtime service account; Cloud Run service `cliplite-diagnostics` (min 0, max 1, 1 vCPU, 512 MiB, concurrency 40, 120 s, public) |
+| `run.tf` (logging) | `google_logging_project_exclusion` `drop-cloud-run-request-logs`: Cloud Run request logs (client IP, user agent, URL with the install id) are never stored, which keeps `docs/privacy.md` true. App stdout logs still are |
 | `wif.tf` | Workload Identity pool `github` and provider `github-actions` (only `ElvisOkereke/ClipLite`, pinned by its immutable repository and owner ids, on `refs/heads/main` in the `production` environment); `diag-deployer` service account |
 | `budget.tf` | Pub/Sub topic `budget-alerts`; $5 monthly budget (emails at 50/90/100%); kill-switch Cloud Function `budget-killswitch` with its runtime, trigger and build service accounts, source bucket and build repository |
 
@@ -105,7 +106,7 @@ gcloud scheduler jobs create http diag-reap --project "$P" --location "$R" \
 # After the first real deploy, check it end to end: run it once and look for a 2xx
 # on /internal/reap in the service's request log. 401 or 404 means the header was
 # dropped or the service has no REAPER_TOKEN.
-gcloud scheduler jobs run diag-reap --location "$R" --project "$P"
+# gcloud scheduler jobs run diag-reap --location "$R" --project "$P"   # only after the first real deploy
 
 # 5. The protected `production` environment: the WIF provider only trusts jobs in
 #    it, on main. Owner as required reviewer; deployments only from main. PUT is
@@ -119,7 +120,7 @@ EOF
 gh api -X POST repos/ElvisOkereke/ClipLite/environments/production/deployment-branch-policies \
   -f name=main -f type=branch   # an error saying main already exists is fine
 
-# 6. Repository variables (not secrets) for the deploy job; then a push to main deploys.
+# 6. Repository variables (not secrets) for the deploy job; then deploy: `gh workflow run diagnostics-api --ref main` (later, any push to main touching the service deploys).
 #    (`terraform output github_variables` shows the same values.)
 N=$(gcloud projects describe "$P" --format='value(projectNumber)')
 gh variable set GCP_PROJECT      --repo ElvisOkereke/ClipLite --body "$P"
@@ -128,7 +129,7 @@ gh variable set GCP_WIF_PROVIDER --repo ElvisOkereke/ClipLite --body "projects/$
 gh variable set GCP_DEPLOYER_SA  --repo ElvisOkereke/ClipLite --body "diag-deployer@$P.iam.gserviceaccount.com"
 ```
 
-If you rotate `REAPER_TOKEN`, update the job's header too (`gcloud scheduler jobs update http diag-reap --update-headers ...`).
+After rotating any secret, disable or destroy the old version (`gcloud secrets versions disable`): old versions stay enabled and billed. If you rotate `REAPER_TOKEN`, update the job's header too (`gcloud scheduler jobs update http diag-reap --update-headers ...`).
 
 ## The kill switch
 
@@ -155,6 +156,7 @@ Once it is armed, never publish a test message with `costAmount >= budgetAmount`
 
 - **The first apply fails on the Eventarc trigger or the function** with a permission error for a Google service agent: on a fresh project the agents' roles take a few minutes to propagate. Run `terraform apply` again.
 - **The kill-switch build fails with a storage 403**: Cloud Functions staged the source in its own `gcf-v2-sources-<project number>-<region>` bucket. Grant `budget-killswitch-build` `roles/storage.objectViewer` on that bucket and apply again.
+- **The first Cloud Run revision fails with permission denied on a secret**: IAM propagation after the grants. Run `terraform apply` again.
 - **`terraform destroy` refuses to delete the Cloud Run service**: the provider turns on `deletion_protection` by default. Apply with `deletion_protection = false` on `google_cloud_run_v2_service.api` first.
 
 ## State

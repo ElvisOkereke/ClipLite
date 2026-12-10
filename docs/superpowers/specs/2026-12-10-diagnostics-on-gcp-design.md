@@ -14,7 +14,7 @@ The owner wants the backend free until ClipLite earns money, with costs bounded,
   - Uniform bucket-level access, public access prevention enforced, and a lifecycle rule that deletes objects after 90 days.
   - The server uses GCS's S3-compatible XML API (`https://storage.googleapis.com`, SigV4 with an **HMAC key** of a dedicated service account), so the existing `rusty-s3` client and presigned PUT and GET keep working.
   - Upload size enforcement must be re-verified against GCS (signed `content-length`). If GCS doesn't honour it, add `x-goog-content-length-range`.
-- **Database: Neon, unchanged** (existing project `red-hill-70310128`). The pool sets `idle_timeout` to 60 s and `min_connections` to 0, so Neon's compute scales to zero between bursts and stays inside the free 100 CU-hours.
+- **Database: Neon, unchanged** (the existing Neon project). The pool sets `idle_timeout` to 60 s and `min_connections` to 0, so Neon's compute scales to zero between bursts and stays inside the free 100 CU-hours.
 - **Background reaper:** Cloud Run instances sleep, so the in-process hourly loop is replaced. The env var `REAPER_MODE` takes `internal` (default, as today) or `external`.
   - With `external`, an endpoint `POST /internal/reap` runs one reaper pass.
   - Authorization is a bearer `REAPER_TOKEN` from Secret Manager, compared in constant time. The route returns 404 if the token is unset.
@@ -32,7 +32,7 @@ The owner wants the backend free until ClipLite earns money, with costs bounded,
   - the dedicated project's APIs
   - Artifact Registry
   - the bucket, its HMAC service account and key
-  - the runtime, deployer and scheduler service accounts, with least-privilege IAM
+  - the runtime and deployer service accounts (the Scheduler job is made with gcloud and a bearer header, so it has no service account), with least-privilege IAM
   - the Secret Manager secrets, which Terraform creates **empty**; values are added with gcloud, piped in, never in state
   - the Cloud Run service
   - the Cloud Scheduler job
@@ -43,7 +43,7 @@ The owner wants the backend free until ClipLite earns money, with costs bounded,
 - **Cost guardrails (the hard cap):**
   - A **dedicated GCP project** (`cliplite-diag-<suffix>`) linked to the owner's billing account.
   - A billing budget of $5/month with email alerts at 50%, 90% and 100%.
-  - A **kill switch**: the budget publishes to Pub/Sub, and a small Cloud Function (2nd gen, Python) detaches billing from *this project only* when actual cost reaches or exceeds the budget. This is Google's documented pattern. The function's service account has only `billing.projectManager` on this project.
+  - A **kill switch**: the budget publishes to Pub/Sub, and a small Cloud Function (2nd gen, Python) detaches billing from *this project only* when actual cost reaches or exceeds the budget. This is Google's documented pattern. The function's service account has `billing.projectManager` on this project, plus `roles/browser` so it can read the project.
   - The docs explain the consequence: everything in the project stops until billing is re-linked. That's why the project is dedicated.
 
 ## What goes away

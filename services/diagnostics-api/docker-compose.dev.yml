@@ -1,4 +1,4 @@
-# Local development only: Postgres plus an S3-compatible stand-in for R2.
+# Local development only: Postgres plus an S3-compatible stand-in for Cloud Storage.
 #   docker compose -f docker-compose.dev.yml up -d
 #   DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres cargo test
 #   S3_TEST_ENDPOINT=http://localhost:9000 cargo test --test s3_smoke   (optional)

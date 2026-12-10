@@ -49,6 +49,8 @@ pub fn router(state: AppState) -> Router {
         .layer(timeout(COMPLETE_TIMEOUT));
     let rest = Router::new()
         .route("/healthz", get(healthz))
+        // Alias: Cloud Run's front end reserves paths ending in `z`, so external checks use this.
+        .route("/health", get(healthz))
         .route(cliplite_diag::PATH_REPORTS, post(ingest::create_report))
         .route(cliplite_diag::PATH_SEEN_AGAIN, post(ingest::seen_again))
         .route("/v1/installs/{id}", delete(ingest::delete_install))

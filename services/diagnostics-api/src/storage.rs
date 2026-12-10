@@ -57,7 +57,7 @@ pub struct S3Storage {
 }
 
 impl S3Storage {
-    /// Path-style addressing, region `auto` (R2; MinIO accepts it too).
+    /// Path-style addressing, region `auto` (GCS, R2 and MinIO accept it).
     pub fn new(endpoint: url::Url, bucket: &str, access_key_id: &str, secret_access_key: &str) -> anyhow::Result<Self> {
         let bucket = Bucket::new(endpoint, UrlStyle::Path, bucket.to_string(), "auto")
             .map_err(|e| anyhow!("invalid bucket configuration: {e}"))?;

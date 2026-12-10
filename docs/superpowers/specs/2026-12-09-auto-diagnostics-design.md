@@ -36,7 +36,7 @@ The goal is that **ClipLite notices problems itself and sends you everything nee
    - **Clip timing (optional):** if the trigger relates to the last saved clip, a frame-timing summary of that clip: nominal vs actual fps, gap histogram and largest gaps. This is today's manual analysis turned into code. The video itself is never uploaded.
 4. **Consent, asked once.** On first launch (and for existing users on the first launch after this update) one screen asks: "Send diagnostics automatically?" It explains in plain words what is sent and what never is, links to the privacy notice, and has **Turn on** (primary) and **Not now**. After that, sending is fully automatic. Settings → Diagnostics has the on/off switch, **Send a report now** (with an optional note), **Open the reports folder**, and **Delete my data** (deletes everything the server holds for this install id).
 5. **Scrubbing,** before anything leaves the PC:
-   - Windows user name, home-folder path and machine name become `<user>`, `<home>` and `<machine>`, including 8.3 short forms (`AHEEEE~1`-style).
+   - Windows user name, home-folder path and machine name become `<user>`, `<home>` and `<machine>`, including 8.3 short forms (`NAME~1`-style).
    - Audio device friendly names become `<mic-1>`, `<speaker-1>`.
    - IP addresses and email addresses are masked.
    - Game and app names are kept, because they are needed for diagnosis. The consent text says so.

@@ -7,7 +7,7 @@ edition = "2021"
 rust-version = "1.87"
 license = "MIT"
 publish = false
-description = "ClipLite diagnostics ingestion API (Axum, Postgres, S3/R2 presigned uploads)"
+description = "ClipLite diagnostics ingestion API (Axum, Postgres, S3-compatible presigned uploads)"
 
 [dependencies]
 cliplite-diag = { path = "../../crates/cliplite-diag" }

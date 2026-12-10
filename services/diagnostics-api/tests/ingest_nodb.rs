@@ -146,6 +146,13 @@ async fn healthz_ok() {
 }
 
 #[tokio::test]
+async fn health_alias_ok() {
+    let t = app(lazy_pool());
+    let (st, _, _) = send(&t.router, req("GET", "/health", None, None)).await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn complete_with_a_bad_report_id_is_404() {
     let t = app(lazy_pool());
     let i = Install::new();
