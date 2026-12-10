@@ -52,8 +52,17 @@ R=us-east4
 #    APIs that Terraform needs before it can enable the others.
 gcloud auth application-default login
 gcloud auth application-default set-quota-project "$P"
+# (If ADC isn't set up, Terraform also takes a short-lived token from your gcloud
+#  login: export GOOGLE_OAUTH_ACCESS_TOKEN=$(gcloud auth print-access-token), valid ~1 hour.)
 gcloud services enable serviceusage.googleapis.com cloudresourcemanager.googleapis.com \
   billingbudgets.googleapis.com cloudbilling.googleapis.com --project "$P"
+
+# Create the Google service agents up front. On a fresh project they appear lazily,
+# and the kill-switch trigger fails validation ("Caller does not have required
+# permission to use project") until they exist and their roles propagate (1-2 min).
+for s in eventarc pubsub cloudfunctions run; do
+  gcloud beta services identity create --service=$s.googleapis.com --project "$P"
+done
 
 terraform init
 
@@ -69,8 +78,10 @@ terraform apply -var project_id="$P" -var billing_account="$BA" \
   -target=google_storage_bucket_iam_member.storage_object_admin
 
 # 2. Secret values, piped (never in a file, the shell history or state).
+#    On Windows (Git Bash), gcloud, openssl and gh end their output with \r\n, so
+#    every pipe below strips \r as well: a stray \r silently breaks keys and tokens.
 SA=$(terraform output -raw storage_service_account 2>/dev/null || echo "diag-storage@$P.iam.gserviceaccount.com")
-read -r ACCESS SECRET < <(gcloud storage hmac create "$SA" --project "$P" --format='value(metadata.accessId,secret)')
+read -r ACCESS SECRET < <(gcloud storage hmac create "$SA" --project "$P" --format='value(metadata.accessId,secret)' | tr -d '\r')
 if [ -n "$ACCESS" ] && [ -n "$SECRET" ]; then
   printf %s "$ACCESS" | gcloud secrets versions add S3_ACCESS_KEY_ID     --project "$P" --data-file=-
   printf %s "$SECRET" | gcloud secrets versions add S3_SECRET_ACCESS_KEY --project "$P" --data-file=-
@@ -81,9 +92,9 @@ else
 fi
 unset ACCESS SECRET
 
-openssl rand -base64 48 | tr -d '\n' | gcloud secrets versions add SESSION_KEY  --project "$P" --data-file=-
-openssl rand -hex 32    | tr -d '\n' | gcloud secrets versions add REAPER_TOKEN --project "$P" --data-file=-
-gh api user --jq .id    | tr -d '\n' | gcloud secrets versions add DASHBOARD_GITHUB_USER_IDS --project "$P" --data-file=-
+openssl rand -base64 48 | tr -d '\r\n' | gcloud secrets versions add SESSION_KEY  --project "$P" --data-file=-
+openssl rand -hex 32    | tr -d '\r\n' | gcloud secrets versions add REAPER_TOKEN --project "$P" --data-file=-
+gh api user --jq .id    | tr -d '\r\n' | gcloud secrets versions add DASHBOARD_GITHUB_USER_IDS --project "$P" --data-file=-
 
 # Neon DIRECT (not -pooler) connection string, typed or pasted without echo:
 read -rs DB && printf %s "$DB" | gcloud secrets versions add DATABASE_URL --project "$P" --data-file=- ; unset DB
@@ -92,6 +103,11 @@ read -rs DB && printf %s "$DB" | gcloud secrets versions add DATABASE_URL --proj
 # (the project number is `gcloud projects describe "$P" --format='value(projectNumber)'`):
 read -rs ID  && printf %s "$ID"  | gcloud secrets versions add GITHUB_CLIENT_ID     --project "$P" --data-file=- ; unset ID
 read -rs SEC && printf %s "$SEC" | gcloud secrets versions add GITHUB_CLIENT_SECRET --project "$P" --data-file=- ; unset SEC
+# The OAuth app needs the service URL, which exists only after phase two. Until then,
+# store a placeholder in both so Cloud Run can start; add the real values later and
+# redeploy (a new revision reads `latest`):
+#   printf placeholder | gcloud secrets versions add GITHUB_CLIENT_ID     --project "$P" --data-file=-
+#   printf placeholder | gcloud secrets versions add GITHUB_CLIENT_SECRET --project "$P" --data-file=-
 
 # 3. Phase two: the rest (Cloud Run with the placeholder image, WIF, budget, kill switch).
 terraform apply -var project_id="$P" -var billing_account="$BA"   # add -var alert_email=... if wanted
@@ -102,17 +118,19 @@ URL=$(terraform output -raw service_url)
 gcloud scheduler jobs create http diag-reap --project "$P" --location "$R" \
   --schedule "17 * * * *" --time-zone UTC --http-method POST \
   --uri "$URL/internal/reap" --attempt-deadline 120s \
-  --headers "Authorization=Bearer $(gcloud secrets versions access latest --secret REAPER_TOKEN --project "$P")"
-# After the first real deploy, check it end to end: run it once and look for a 2xx
-# on /internal/reap in the service's request log. 401 or 404 means the header was
-# dropped or the service has no REAPER_TOKEN.
+  --headers "Authorization=Bearer $(gcloud secrets versions access latest --secret REAPER_TOKEN --project "$P" | tr -d '\r\n')"
+# After the first real deploy, check it end to end: run it once, then read the job's
+# last attempt (request logs are excluded, see run.tf):
+#   gcloud scheduler jobs describe diag-reap --location "$R" --project "$P" --format='value(status,lastAttemptTime)'
+# An empty status means success. A 401 or 404 means the header was dropped or the
+# service has no REAPER_TOKEN.
 # gcloud scheduler jobs run diag-reap --location "$R" --project "$P"   # only after the first real deploy
 
 # 5. The protected `production` environment: the WIF provider only trusts jobs in
 #    it, on main. Owner as required reviewer; deployments only from main. PUT is
 #    idempotent. After this, every push to main that touches the service waits
 #    for the owner's approval before it deploys.
-OWNER_ID=$(gh api user --jq .id)
+OWNER_ID=$(gh api user --jq .id | tr -d '\r')
 gh api -X PUT repos/ElvisOkereke/ClipLite/environments/production --input - <<EOF
 {"reviewers":[{"type":"User","id":$OWNER_ID}],
  "deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}
@@ -155,11 +173,14 @@ Once it is armed, never publish a test message with `costAmount >= budgetAmount`
 ## Troubleshooting
 
 - **The first apply fails on the Eventarc trigger or the function** with a permission error for a Google service agent: on a fresh project the agents' roles take a few minutes to propagate. Run `terraform apply` again.
+- **The first kill-switch test logs "The request was not authenticated … lacks run.routes.invoke"** instead of the DRY RUN line: the trigger's invoker grant hadn't propagated yet. Publish the test message again a minute later.
 - **The kill-switch build fails with a storage 403**: Cloud Functions staged the source in its own `gcf-v2-sources-<project number>-<region>` bucket. Grant `budget-killswitch-build` `roles/storage.objectViewer` on that bucket and apply again.
 - **The first Cloud Run revision fails with permission denied on a secret**: IAM propagation after the grants. Run `terraform apply` again.
 - **`terraform destroy` refuses to delete the Cloud Run service**: the provider turns on `deletion_protection` by default. Apply with `deletion_protection = false` on `google_cloud_run_v2_service.api` first.
 
 ## State
+
+After setup, keep the apply values in a local `terraform.tfvars` (git-ignored; copy `terraform.tfvars.example`) with `killswitch_dry_run = false` and any `budget_usd` override, so a later plain `terraform apply` can't quietly put the kill switch back into dry run.
 
 State is local and git-ignored (`*.tfstate*`). It holds no secret values, but it does describe the project, so keep it private and backed up. Never commit `*.tfvars`.
 
