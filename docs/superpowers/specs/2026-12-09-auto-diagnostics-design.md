@@ -1,6 +1,8 @@
 # ClipLite — Automatic diagnostics and triage dashboard
 
 Status: draft for owner review · 2026-12-09
+
+> **Amended 2026-12-10:** hosting moved from Fly.io and Cloudflare R2 to Google Cloud (Cloud Run and Cloud Storage; Neon stays). See [2026-12-10-diagnostics-on-gcp-design.md](2026-12-10-diagnostics-on-gcp-design.md). Mentions of Fly.io and R2 below are the original design.
 Follow-up project (designed separately): an agent loop that reads these reports and opens fix PRs.
 
 ## 1. Intent

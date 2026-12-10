@@ -47,7 +47,7 @@ Only to find and fix problems in ClipLite: to see which hardware, drivers and se
 
 ## How it is sent and kept
 
-- Reports go over an encrypted connection (HTTPS) to ClipLite's diagnostics server. The files are kept in private storage that only the developer can read after signing in.
+- Reports go over an encrypted connection (HTTPS) to ClipLite's diagnostics server. The files are kept in private storage (Google Cloud Storage, US region) that only the developer can read after signing in.
 - If you're offline, reports wait on your PC (at most 20 reports or 50 MB, oldest dropped first) in the `reports` folder of ClipLite's data folder (`%USERPROFILE%\.cliplite\reports`). Use **Open reports folder** to see them.
 - If the same problem happens again within 24 hours, ClipLite only sends a small "seen again" count instead of another full report.
 
