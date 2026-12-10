@@ -19,10 +19,16 @@ variable "region" {
   default     = "us-east4"
 }
 
-variable "github_repo" {
+variable "github_repository_id" {
   type        = string
-  description = "owner/name of the GitHub repository allowed to deploy (through the production environment only)."
-  default     = "ElvisOkereke/ClipLite"
+  description = "Immutable numeric id of the GitHub repository allowed to deploy (OIDC claim repository_id; ElvisOkereke/ClipLite). Ids survive renames and are never reused, unlike owner/name."
+  default     = "1226809013"
+}
+
+variable "github_repository_owner_id" {
+  type        = string
+  description = "Immutable numeric id of the repository owner (OIDC claim repository_owner_id)."
+  default     = "57872669"
 }
 
 variable "budget_usd" {
@@ -76,10 +82,15 @@ variable "global_creates_per_hour" {
   type        = number
   description = "GLOBAL_CREATES_PER_HOUR: new reports accepted per hour across all clients. The server refuses to start unless it is at least 5 x PER_IP_CREATES_PER_HOUR (default 6)."
   default     = 30
+
+  validation {
+    condition     = var.global_creates_per_hour >= 30 && floor(var.global_creates_per_hour) == var.global_creates_per_hour
+    error_message = "global_creates_per_hour must be a whole number, at least 30 (5 x the server's default PER_IP_CREATES_PER_HOUR of 6)."
+  }
 }
 
 variable "killswitch_dry_run" {
   type        = bool
-  description = "When true the kill switch only logs what it would do. Set false after the dry-run test (docs/diagnostics-setup.md)."
+  description = "When true the kill switch only logs what it would do. Set false only after the dry-run test passes (infra/terraform/README.md, section The kill switch)."
   default     = true
 }

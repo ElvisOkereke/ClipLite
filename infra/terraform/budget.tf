@@ -83,9 +83,10 @@ resource "google_billing_budget" "monthly" {
 # Kill-switch function (Cloud Functions 2nd gen, Python 3.12)
 # ---------------------------------------------------------------------------
 
-# Runtime identity. Its only role: Project Billing Manager on this project,
-# which allows reading and removing this project's billing link and nothing
-# on any other project or on the billing account.
+# Runtime identity. Project Billing Manager on this project lets it remove this
+# project's billing link, and nothing on any other project or on the billing
+# account. Browser (read-only project metadata: resourcemanager.projects.get)
+# lets it read the billing state first; getBillingInfo needs projects.get.
 resource "google_service_account" "killswitch" {
   project      = var.project_id
   account_id   = "budget-killswitch"
@@ -97,6 +98,12 @@ resource "google_service_account" "killswitch" {
 resource "google_project_iam_member" "killswitch_billing" {
   project = var.project_id
   role    = "roles/billing.projectManager"
+  member  = google_service_account.killswitch.member
+}
+
+resource "google_project_iam_member" "killswitch_browser" {
+  project = var.project_id
+  role    = "roles/browser"
   member  = google_service_account.killswitch.member
 }
 
@@ -112,9 +119,10 @@ resource "google_service_account" "killswitch_trigger" {
 resource "google_cloud_run_v2_service_iam_member" "killswitch_invoker" {
   project  = var.project_id
   location = google_cloudfunctions2_function.killswitch.location
-  name     = google_cloudfunctions2_function.killswitch.service_config[0].service
-  role     = "roles/run.invoker"
-  member   = google_service_account.killswitch_trigger.member
+  # A 2nd gen function's Cloud Run service has the function's name.
+  name   = google_cloudfunctions2_function.killswitch.name
+  role   = "roles/run.invoker"
+  member = google_service_account.killswitch_trigger.member
 }
 
 # Build identity (instead of the default compute account): write build logs,
@@ -261,5 +269,6 @@ resource "google_cloudfunctions2_function" "killswitch" {
     google_artifact_registry_repository_iam_member.killswitch_build_push,
     google_storage_bucket_iam_member.killswitch_build_read,
     google_project_iam_member.killswitch_billing,
+    google_project_iam_member.killswitch_browser,
   ]
 }

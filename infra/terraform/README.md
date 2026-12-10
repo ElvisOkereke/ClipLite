@@ -2,11 +2,13 @@
 
 Terraform for everything the diagnostics API needs on GCP, in one dedicated project (`cliplite-diag-<suffix>`). Postgres stays on Neon, outside Terraform.
 
+Cost: Cloud Run, Secret Manager, Scheduler, Pub/Sub and Functions stay inside their free tiers at friend scale. The bucket lives in us-east4 (next to the service and to Neon), where Cloud Storage's Always Free tier does **not** apply (it covers only us-east1, us-west1 and us-central1), so bundles cost a few cents per GB-month, well inside the budget.
+
 | File | Resources |
 |---|---|
 | `main.tf` | Enabled APIs; Artifact Registry repo `cliplite`; report bucket (uniform access, public access prevention, 90-day delete); `diag-storage` service account (owner of the HMAC key); the Secret Manager secrets, created **empty** |
 | `run.tf` | `diag-run` runtime service account; Cloud Run service `cliplite-diagnostics` (min 0, max 1, 1 vCPU, 512 MiB, concurrency 40, 120 s, public) |
-| `wif.tf` | Workload Identity pool `github` and provider `github-actions` (only `ElvisOkereke/ClipLite` in the `production` environment); `diag-deployer` service account |
+| `wif.tf` | Workload Identity pool `github` and provider `github-actions` (only `ElvisOkereke/ClipLite`, pinned by its immutable repository and owner ids, on `refs/heads/main` in the `production` environment); `diag-deployer` service account |
 | `budget.tf` | Pub/Sub topic `budget-alerts`; $5 monthly budget (emails at 50/90/100%); kill-switch Cloud Function `budget-killswitch` with its runtime, trigger and build service accounts, source bucket and build repository |
 
 ## Who can do what
@@ -16,11 +18,12 @@ Terraform for everything the diagnostics API needs on GCP, in one dedicated proj
 | `diag-storage` | `storage.objectAdmin` | the report bucket only |
 | `diag-run` | `secretmanager.secretAccessor` | each of the 8 app secrets (per secret) |
 | `allUsers` | `run.invoker` | the Cloud Run service (the app does its own auth) |
-| GitHub OIDC principals of `attribute.repository/ElvisOkereke/ClipLite` (and the provider condition: environment `production`) | `iam.workloadIdentityUser` | `diag-deployer` |
+| GitHub OIDC principals of `attribute.repository_id/1226809013` (the provider also requires owner id `57872669`, environment `production` and ref `refs/heads/main`) | `iam.workloadIdentityUser` | `diag-deployer` |
 | `diag-deployer` | `artifactregistry.writer` | repo `cliplite` |
 | `diag-deployer` | `run.developer` | service `cliplite-diagnostics` |
 | `diag-deployer` | `iam.serviceAccountUser` | `diag-run` |
 | `budget-killswitch` | `billing.projectManager` | this project |
+| `budget-killswitch` | `browser` (read-only project metadata, so it can read the billing state) | this project |
 | `budget-killswitch-trigger` | `run.invoker` | the kill-switch function's service |
 | `budget-killswitch-build` | `logging.logWriter` | this project |
 | `budget-killswitch-build` | `artifactregistry.writer` | repo `killswitch-build` |
@@ -53,8 +56,13 @@ gcloud services enable serviceusage.googleapis.com cloudresourcemanager.googleap
 
 terraform init
 
-# 1. Phase one: everything except Cloud Run. Cloud Run cannot create a revision
-#    while any secret it references has no version.
+# Budget currency: the amount is in the billing account's currency. If this does
+# not print USD, pass -var budget_usd=<the equivalent of $5> to every apply below.
+gcloud billing accounts describe "$BA" --format='value(currencyCode)'
+
+# 1. Phase one: just the secrets and the HMAC key's owner (plus the APIs and the
+#    bucket they depend on), so values can be added before Cloud Run references
+#    them. Cloud Run cannot create a revision while any secret has no version.
 terraform apply -var project_id="$P" -var billing_account="$BA" \
   -target=google_secret_manager_secret.app -target=google_service_account.storage \
   -target=google_storage_bucket_iam_member.storage_object_admin
@@ -62,8 +70,14 @@ terraform apply -var project_id="$P" -var billing_account="$BA" \
 # 2. Secret values, piped (never in a file, the shell history or state).
 SA=$(terraform output -raw storage_service_account 2>/dev/null || echo "diag-storage@$P.iam.gserviceaccount.com")
 read -r ACCESS SECRET < <(gcloud storage hmac create "$SA" --project "$P" --format='value(metadata.accessId,secret)')
-printf %s "$ACCESS" | gcloud secrets versions add S3_ACCESS_KEY_ID     --project "$P" --data-file=-
-printf %s "$SECRET" | gcloud secrets versions add S3_SECRET_ACCESS_KEY --project "$P" --data-file=-
+if [ -n "$ACCESS" ] && [ -n "$SECRET" ]; then
+  printf %s "$ACCESS" | gcloud secrets versions add S3_ACCESS_KEY_ID     --project "$P" --data-file=-
+  printf %s "$SECRET" | gcloud secrets versions add S3_SECRET_ACCESS_KEY --project "$P" --data-file=-
+else
+  # The output fields differ in this gcloud version, so nothing was stored. Delete
+  # the orphaned key (gcloud storage hmac list, then update --deactivate, delete) and retry.
+  echo "hmac create output not parsed; see: gcloud storage hmac list --project $P"
+fi
 unset ACCESS SECRET
 
 openssl rand -base64 48 | tr -d '\n' | gcloud secrets versions add SESSION_KEY  --project "$P" --data-file=-
@@ -81,14 +95,31 @@ read -rs SEC && printf %s "$SEC" | gcloud secrets versions add GITHUB_CLIENT_SEC
 # 3. Phase two: the rest (Cloud Run with the placeholder image, WIF, budget, kill switch).
 terraform apply -var project_id="$P" -var billing_account="$BA"   # add -var alert_email=... if wanted
 
-# 4. Hourly reaper job (the token goes from Secret Manager straight into the job).
+# 4. Hourly reaper job. The token goes from Secret Manager straight into the job
+#    (briefly visible in gcloud's argv to local `ps`; fine on a single-user machine).
 URL=$(terraform output -raw service_url)
 gcloud scheduler jobs create http diag-reap --project "$P" --location "$R" \
   --schedule "17 * * * *" --time-zone UTC --http-method POST \
   --uri "$URL/internal/reap" --attempt-deadline 120s \
   --headers "Authorization=Bearer $(gcloud secrets versions access latest --secret REAPER_TOKEN --project "$P")"
+# After the first real deploy, check it end to end: run it once and look for a 2xx
+# on /internal/reap in the service's request log. 401 or 404 means the header was
+# dropped or the service has no REAPER_TOKEN.
+gcloud scheduler jobs run diag-reap --location "$R" --project "$P"
 
-# 5. Repository variables (not secrets) for the deploy job; then a push to main deploys.
+# 5. The protected `production` environment: the WIF provider only trusts jobs in
+#    it, on main. Owner as required reviewer; deployments only from main. PUT is
+#    idempotent. After this, every push to main that touches the service waits
+#    for the owner's approval before it deploys.
+OWNER_ID=$(gh api user --jq .id)
+gh api -X PUT repos/ElvisOkereke/ClipLite/environments/production --input - <<EOF
+{"reviewers":[{"type":"User","id":$OWNER_ID}],
+ "deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}
+EOF
+gh api -X POST repos/ElvisOkereke/ClipLite/environments/production/deployment-branch-policies \
+  -f name=main -f type=branch   # an error saying main already exists is fine
+
+# 6. Repository variables (not secrets) for the deploy job; then a push to main deploys.
 #    (`terraform output github_variables` shows the same values.)
 N=$(gcloud projects describe "$P" --format='value(projectNumber)')
 gh variable set GCP_PROJECT      --repo ElvisOkereke/ClipLite --body "$P"
@@ -103,6 +134,8 @@ If you rotate `REAPER_TOKEN`, update the job's header too (`gcloud scheduler job
 
 When actual cost for the month reaches the budget, `budget-killswitch` detaches the billing account from this project, and **everything in the project stops** until billing is re-linked by hand (Billing > Account management > Link a project). The function only ever acts on the project in its `TARGET_PROJECT_ID` env var; the project id is never taken from the message. It does nothing for costs under the budget, malformed messages, a missing project, or billing that is already off, so duplicate messages are harmless. Source and tests: [`infra/killswitch`](../killswitch).
 
+It is not instantaneous. Billing data lags by hours and budget notifications arrive a few times a day, so spend can overshoot the budget before the switch fires. Detaching billing stops paid services, and Google warns that some resources may be deleted if billing stays off.
+
 It starts in **dry-run** mode (`killswitch_dry_run = true`): it reads the billing state and logs what it would do, but changes nothing. To test it, then arm it:
 
 ```bash
@@ -110,10 +143,19 @@ gcloud pubsub topics publish budget-alerts --project "$P" \
   --message '{"budgetDisplayName":"test","costAmount":5,"budgetAmount":5,"currencyCode":"USD"}'
 gcloud functions logs read budget-killswitch --region "$R" --project "$P" --limit 20
 # Expect: "DRY RUN: would detach billing from projects/<id>".
+# If the log shows PermissionDenied instead, the function cannot read the billing
+# state and would never fire: do NOT arm it (leave killswitch_dry_run=true) until
+# that is fixed.
 terraform apply -var project_id="$P" -var billing_account="$BA" -var killswitch_dry_run=false
 ```
 
 Once it is armed, never publish a test message with `costAmount >= budgetAmount`: it would really detach billing.
+
+## Troubleshooting
+
+- **The first apply fails on the Eventarc trigger or the function** with a permission error for a Google service agent: on a fresh project the agents' roles take a few minutes to propagate. Run `terraform apply` again.
+- **The kill-switch build fails with a storage 403**: Cloud Functions staged the source in its own `gcf-v2-sources-<project number>-<region>` bucket. Grant `budget-killswitch-build` `roles/storage.objectViewer` on that bucket and apply again.
+- **`terraform destroy` refuses to delete the Cloud Run service**: the provider turns on `deletion_protection` by default. Apply with `deletion_protection = false` on `google_cloud_run_v2_service.api` first.
 
 ## State
 

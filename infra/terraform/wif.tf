@@ -26,16 +26,25 @@ resource "google_iam_workload_identity_pool_provider" "github" {
   }
 
   attribute_mapping = {
-    "google.subject"        = "assertion.sub"
-    "attribute.repository"  = "assertion.repository"
-    "attribute.environment" = "assertion.environment"
-    "attribute.ref"         = "assertion.ref"
+    "google.subject"                = "assertion.sub"
+    "attribute.repository"          = "assertion.repository"
+    "attribute.repository_id"       = "assertion.repository_id"
+    "attribute.repository_owner_id" = "assertion.repository_owner_id"
+    "attribute.environment"         = "assertion.environment"
+    "attribute.ref"                 = "assertion.ref"
   }
 
-  # Only jobs of this repository that run in the protected `production`
-  # environment (owner approval required) can exchange a token. Forks, pull
-  # requests and jobs without that environment are rejected here.
-  attribute_condition = "assertion.repository=='${var.github_repo}' && assertion.environment=='production'"
+  # Only jobs of this repository (pinned by its immutable repository and owner
+  # ids, not the renameable owner/name) that run on refs/heads/main in the
+  # protected `production` environment (owner approval required) can exchange a
+  # token. Forks, pull requests, other branches and jobs without that
+  # environment are rejected here.
+  attribute_condition = join(" && ", [
+    "assertion.repository_id=='${var.github_repository_id}'",
+    "assertion.repository_owner_id=='${var.github_repository_owner_id}'",
+    "assertion.environment=='production'",
+    "assertion.ref=='refs/heads/main'",
+  ])
 }
 
 # Deploy identity: push images to one repository, deploy one service, and run it
@@ -51,7 +60,7 @@ resource "google_service_account" "deployer" {
 resource "google_service_account_iam_member" "deployer_wif" {
   service_account_id = google_service_account.deployer.name
   role               = "roles/iam.workloadIdentityUser"
-  member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.github.name}/attribute.repository/${var.github_repo}"
+  member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.github.name}/attribute.repository_id/${var.github_repository_id}"
 }
 
 resource "google_artifact_registry_repository_iam_member" "deployer_push" {
