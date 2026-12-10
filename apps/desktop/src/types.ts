@@ -104,7 +104,25 @@ export interface Settings {
   overlay_corner: OverlayCorner;        // corner of the captured monitor
   overlay_rec_timer: boolean;           // REC timer chip while recording
   overlay_sound: boolean;               // tone on save/start/stop (off: it would be recorded)
+  /** Automatic diagnostics: null = never asked, true = on, false = Not now / off.
+   *  Changed only by the diagnostics commands (save_settings keeps Rust's value). */
+  diagnostics_consent: boolean | null;
+  /** Diagnostics server; present only when changed from the build default (Rust-owned). */
+  diagnostics_endpoint?: string;
 }
+
+/** Settings → Diagnostics state (diagnostics_status). */
+export interface DiagnosticsStatus {
+  consent: boolean | null;
+  /** False when this build has no diagnostics server (nothing is built or sent). */
+  upload_available: boolean;
+  /** Unix seconds of the last report sent. */
+  last_sent: number | null;
+  pending: number;
+}
+
+/** delete_my_data result. */
+export type DeleteOutcome = "deleted" | "queued" | "nothing_to_delete";
 
 export type OverlayCorner = "top-left" | "top-right" | "bottom-left" | "bottom-right";
 

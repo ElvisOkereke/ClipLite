@@ -1,0 +1,13 @@
+# Docker build context is the repo root (see services/diagnostics-api/Dockerfile).
+# Allowlist: only what the image build needs.
+*
+!Cargo.toml
+!crates/cliplite-diag
+!services/diagnostics-api
+!docs/privacy.md
+
+**/target
+**/node_modules
+**/dist
+**/.env
+**/.env.*

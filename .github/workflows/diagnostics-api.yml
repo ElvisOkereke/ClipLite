@@ -1,0 +1,142 @@
+name: diagnostics-api
+
+on:
+  push:
+    paths:
+      - "services/diagnostics-api/**"
+      - "crates/cliplite-diag/**"
+      # Embedded by the server at /privacy.
+      - "docs/privacy.md"
+      - ".github/workflows/diagnostics-api.yml"
+  pull_request:
+    paths:
+      - "services/diagnostics-api/**"
+      - "crates/cliplite-diag/**"
+      # Embedded by the server at /privacy.
+      - "docs/privacy.md"
+      - ".github/workflows/diagnostics-api.yml"
+
+concurrency:
+  group: diagnostics-api-${{ github.ref }}
+  # A newer push on main must not cancel a deploy that is already running.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  test:
+    name: Server tests (ubuntu, Postgres)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      # S3-compatible server for the storage smoke test (throwaway credentials).
+      s3:
+        image: rustfs/rustfs:1.0.6
+        env:
+          RUSTFS_ADDRESS: ":9000"
+          RUSTFS_ACCESS_KEY: devaccess
+          RUSTFS_SECRET_KEY: devsecret123
+        ports:
+          - 9000:9000
+    env:
+      CARGO_TERM_COLOR: always
+      # Also enables the #[sqlx::test] DB tests at build time (see build.rs).
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+      S3_TEST_ENDPOINT: http://localhost:9000
+      S3_TEST_ACCESS_KEY: devaccess
+      S3_TEST_SECRET_KEY: devsecret123
+    defaults:
+      run:
+        working-directory: services/diagnostics-api
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: services/diagnostics-api
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy (zero warnings)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Wait for the S3 server
+        run: |
+          for i in $(seq 1 30); do
+            curl -s -o /dev/null http://localhost:9000/ && exit 0
+            sleep 1
+          done
+          echo "S3 server did not start" && exit 1
+
+      - name: Tests (unit, handler, DB, S3 smoke)
+        run: cargo test --locked
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: services/diagnostics-api/dashboard/package-lock.json
+
+      - name: Dashboard (install, typecheck + test, build)
+        working-directory: services/diagnostics-api/dashboard
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+  deploy:
+    name: Deploy to Fly.io (main only, needs FLY_API_TOKEN)
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # Owner-created environment with required reviewers (docs/diagnostics-setup.md).
+    environment: production
+    steps:
+      # Secrets cannot be tested in a step `if:`. This step sees the token only to
+      # compute a boolean; until the owner has done docs/diagnostics-setup.md the
+      # token is absent: skip quietly, do not fail.
+      - name: Check for FLY_API_TOKEN
+        id: token
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          if [ -n "$FLY_API_TOKEN" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::FLY_API_TOKEN is not set; skipping deploy (see docs/diagnostics-setup.md)."
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.token.outputs.present == 'true'
+        with:
+          persist-credentials: false
+
+      # Pinned to a commit SHA (a moving branch would run unreviewed code with the token).
+      - uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1 # 1.6
+        if: steps.token.outputs.present == 'true'
+
+      # The build context is the repo root (path dependency on crates/cliplite-diag,
+      # embedded docs/privacy.md); migrations run when the server starts.
+      - name: Deploy
+        if: steps.token.outputs.present == 'true'
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: >
+          flyctl deploy
+          --config services/diagnostics-api/fly.toml
+          --dockerfile services/diagnostics-api/Dockerfile
+          --remote-only

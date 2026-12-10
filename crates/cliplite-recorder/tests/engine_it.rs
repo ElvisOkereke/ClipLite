@@ -12,8 +12,18 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Mutex, MutexGuard};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
+
+/// Tests that check durations against wall-clock sleeps run one at a time: several
+/// engines encoding in parallel can starve each other and push a clip, a pause or
+/// a restart outside its window.
+static TIMING: Mutex<()> = Mutex::new(());
+
+fn timing_sensitive() -> MutexGuard<'static, ()> {
+    TIMING.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn secs(n: u64) -> Duration {
     Duration::from_secs(n)
@@ -233,6 +243,7 @@ fn kill_children_named(parent: u32, exe: &str) -> usize {
 
 #[test]
 fn save_produces_requested_duration() {
+    let _serial = timing_sensitive();
     let mut r = engine("save");
     sleep(secs(8));
     let out = r.out("out dir with spaces/new sub/clip.mp4");
@@ -244,6 +255,39 @@ fn save_produces_requested_duration() {
     assert!((5.0..=6.1).contains(&reported), "reported duration {reported}");
     let d = valid_av(&out);
     assert!((5.0..=6.1).contains(&d), "clip duration {d}");
+}
+
+#[test]
+fn replay_saved_carries_clip_timing() {
+    let _serial = timing_sensitive();
+    let mut r = engine("timing");
+    // Health arrives unsolicited, once per second, with a fresh cid.
+    let h = r.wait(secs(5), "health", |v| v["event"] == "health");
+    assert!(h["cid"].as_str().is_some_and(|c| !c.is_empty()), "{h}");
+    assert_eq!(h["capture_source"], "test_pattern", "{h}");
+    assert_eq!(h["epoch"], 0, "{h}");
+    assert_eq!(h["sample"]["target_fps"], 30.0, "{h}");
+    sleep(secs(5));
+    let h = r.wait(secs(3), "health", |v| v["event"] == "health" && v["sample"]["ring_secs"].as_f64() > Some(2.0));
+    let fps = h["sample"]["actual_fps"].as_f64().unwrap();
+    assert!((25.0..=35.0).contains(&fps), "test pattern runs at ~30 fps: {h}");
+    assert_eq!(h["sample"]["stalls"], 0, "{h}");
+
+    let out = r.out("clip.mp4");
+    let cid = r.save(3, &out);
+    let v = r.reply(&cid, secs(5));
+    expect_event(&v, "replay_saved");
+    let ct = &v["clip_timing"];
+    assert_eq!(ct["nominal_fps"], 30.0, "{v}");
+    let frames = ct["frames"].as_u64().expect("frames");
+    let span = ct["span_s"].as_f64().unwrap();
+    let dur = v["duration_s"].as_f64().unwrap();
+    // Whole 1 s chunks of 30 frames each.
+    assert_eq!(frames, (dur * 30.0).round() as u64, "{v}");
+    assert!((span - (dur - 1.0 / 30.0)).abs() < 0.01, "{v}");
+    let actual = ct["actual_fps"].as_f64().unwrap();
+    assert!((actual - 30.0).abs() < 0.5, "{v}");
+    assert_eq!(ct["gap_histogram"], serde_json::json!([[1, frames - 1]]), "{v}");
 }
 
 #[test]
@@ -263,6 +307,7 @@ fn save_with_empty_ring_reports_error() {
 
 #[test]
 fn two_quick_saves_and_save_during_recording() {
+    let _serial = timing_sensitive();
     let mut r = engine("quick saves");
     sleep(secs(6));
     let rec = r.out("recordings/rec.mp4");
@@ -292,6 +337,7 @@ fn two_quick_saves_and_save_during_recording() {
 
 #[test]
 fn pause_excludes_paused_time() {
+    let _serial = timing_sensitive();
     let mut r = engine("pause");
     let rec = r.out("rec.mp4");
     let v = r.request(Command::StartRecording { output_path: rec.to_string_lossy().into_owned() }, secs(5));
@@ -317,6 +363,7 @@ fn pause_excludes_paused_time() {
 
 #[test]
 fn capture_restart_keeps_saves_and_recordings_valid() {
+    let _serial = timing_sensitive();
     let mut r = engine("restart");
     let rec = r.out("rec.mp4");
     let v = r.request(Command::StartRecording { output_path: rec.to_string_lossy().into_owned() }, secs(5));
@@ -349,6 +396,7 @@ fn capture_restart_keeps_saves_and_recordings_valid() {
 /// after 3 s while the tone keeps FFmpeg running.
 #[test]
 fn stalled_video_restarts_capture() {
+    let _serial = timing_sensitive();
     let mut r = Rec::spawn_with_env("stall", &[("CLIPLITE_TEST_VIDEO_SECS", "3")]);
     let v = r.request(Command::StartEngine { args: engine_args(true), max_secs: 30, max_mb: 64 }, secs(10));
     expect_event(&v, "engine_started");
@@ -388,6 +436,7 @@ fn stalled_video_restarts_capture() {
 
 #[test]
 fn clearing_save_starts_the_next_clip_fresh() {
+    let _serial = timing_sensitive();
     let mut r = engine("clear after save");
     sleep(secs(6));
     // A failed save clears nothing.
@@ -461,6 +510,34 @@ fn video_only_when_audio_pipe_unavailable() {
     let (d, has_v, has_a, _, _) = probe(&out);
     assert!(has_v && !has_a, "video {has_v}, audio {has_a}");
     assert!(d >= 2.0, "duration {d}");
+}
+
+/// A panic on any thread ends the recorder (so the desktop app sees the exit)
+/// after writing a crash record. `CLIPLITE_TEST_PANIC_THREAD` (test pattern
+/// only) panics a background thread once the engine is up.
+#[test]
+fn panic_on_a_worker_thread_exits_with_a_crash_record() {
+    let mut r = Rec::spawn_with_env("panic", &[("CLIPLITE_TEST_PANIC_THREAD", "1")]);
+    r.send(Command::StartEngine { args: engine_args(false), max_secs: 30, max_mb: 64 });
+    let t0 = Instant::now();
+    let status = loop {
+        if let Some(s) = r.child.try_wait().unwrap() {
+            break s;
+        }
+        assert!(t0.elapsed() < secs(15), "recorder still running after a worker-thread panic");
+        sleep(Duration::from_millis(50));
+    };
+    assert!(!status.success(), "exit status {status}");
+    let records: Vec<PathBuf> = std::fs::read_dir(r.home.join("crash"))
+        .expect("crash dir")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("recorder-"))
+        .collect();
+    assert_eq!(records.len(), 1, "{records:?}");
+    let v: Value = serde_json::from_slice(&std::fs::read(&records[0]).unwrap()).unwrap();
+    assert!(v["message"].as_str().unwrap().contains("CLIPLITE_TEST_PANIC_THREAD"), "{v}");
+    assert!(v["location"].as_str().is_some_and(|l| !l.is_empty()), "{v}");
+    assert!(v["when"].as_u64().is_some() && v["backtrace"].is_string(), "{v}");
 }
 
 #[test]

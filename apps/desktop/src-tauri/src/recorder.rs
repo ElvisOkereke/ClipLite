@@ -307,7 +307,10 @@ pub fn route_line(line: &str, pending: &Pending, on_unsolicited: &dyn Fn(Event))
             }
         }
         None => {
-            tracing::debug!(cid = env.cid.as_deref().unwrap_or(""), "unsolicited recorder event");
+            // Health arrives once a second; not worth a log line each.
+            if !matches!(env.body, Event::Health { .. }) {
+                tracing::debug!(cid = env.cid.as_deref().unwrap_or(""), "unsolicited recorder event");
+            }
             on_unsolicited(env.body);
         }
     }

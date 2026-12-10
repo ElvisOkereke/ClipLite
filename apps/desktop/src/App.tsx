@@ -7,9 +7,11 @@ import { SettingsSheet } from "./components/settings/SettingsSheet";
 import { TopBar } from "./components/TopBar";
 import { useAudioDevices } from "./components/AudioSettings";
 import { ToastProvider, useToast } from "./components/Toasts";
+import { ConsentModal } from "./components/ConsentModal";
+import { consentNeeded } from "./diagnostics";
 import { useCapture } from "./capture";
 
-import { getSettings, saveSettings, applyHotkeys, detectHwEncoder, applyCaptureSettings } from "./api";
+import { getSettings, saveSettings, applyHotkeys, detectHwEncoder, applyCaptureSettings, setDiagnosticsConsent, diagnosticsStatus } from "./api";
 import type { Settings, View } from "./types";
 import { captureChanged, CAPTURE_KEYS } from "./settingsDiff";
 import { firedMessage, elevatedNoticeText, hotkeysChanged, type HotkeyFiredEvent } from "./hotkeys";
@@ -39,6 +41,7 @@ const DEFAULT_SETTINGS: Settings = {
   overlay_corner: "top-right",
   overlay_rec_timer: true,
   overlay_sound: false,
+  diagnostics_consent: null,
 };
 
 export default function App() {
@@ -57,6 +60,14 @@ function Shell() {
   const [settings,       setSettings]       = useState<Settings>(DEFAULT_SETTINGS);
   const [hwEncoder,      setHwEncoder]      = useState("h264_nvenc");
   const [settingsLoaded, setSettingsLoaded] = useState(false);
+  // Can this build send diagnostics? null until known; never asks for consent otherwise.
+  const [uploadAvailable, setUploadAvailable] = useState<boolean | null>(null);
+  useEffect(() => {
+    diagnosticsStatus().then(s => setUploadAvailable(s.upload_available)).catch(e => {
+      console.error(e);
+      setUploadAvailable(false);
+    });
+  }, []);
   // Unsaved edits in the settings form; closing the sheet asks before dropping them.
   const dirtyRef = useRef(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
@@ -130,6 +141,8 @@ function Shell() {
       const s: Settings = {
         ...draft,
         mic_device: old.mic_device, mic_device_id: old.mic_device_id, sys_audio_device_id: old.sys_audio_device_id,
+        // Diagnostics consent is owned by its own commands (Rust keeps it too).
+        diagnostics_consent: old.diagnostics_consent,
       };
       await saveSettings(s);
       settingsRef.current = s;
@@ -150,6 +163,22 @@ function Shell() {
     saveChain.current = done.catch(() => {});
     return done;
   }, [toast]);
+
+  // Diagnostics consent: changed in Rust by its commands; mirror it here.
+  const handleConsentChange = useCallback((consent: boolean | null) => {
+    const next = { ...settingsRef.current, diagnostics_consent: consent };
+    settingsRef.current = next;
+    setSettings(next);
+  }, []);
+  // The one-time question. Answered (or closed) once: it never comes back,
+  // even if storing the answer fails.
+  const answerConsent = useCallback((on: boolean) => {
+    handleConsentChange(on);
+    setDiagnosticsConsent(on).catch(e => {
+      console.error(e);
+      if (on) toast({ title: "Could not turn on diagnostics", detail: String(e), kind: "error" });
+    });
+  }, [handleConsentChange, toast]);
 
   const audio = useAudioDevices(settings, handleSettingsChange);
   // Startup: list devices and auto-select once the real settings arrived
@@ -181,7 +210,10 @@ function Shell() {
         recording={capture.recording}
         audio={audio}
         onDirtyChange={setDirty}
+        onConsentChange={handleConsentChange}
       />
+
+      <ConsentModal open={consentNeeded(settings, settingsLoaded, uploadAvailable)} onAnswer={answerConsent} />
 
       <Dialog.Root open={confirmDiscard} onOpenChange={setConfirmDiscard}>
         <Dialog.Portal>

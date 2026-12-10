@@ -60,6 +60,9 @@ pub enum Event {
         path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duration_s: Option<f64>,
+        /// Frame timing of the saved clip, from its video-frame PTS.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clip_timing: Option<cliplite_diag::ClipTiming>,
     },
     RecordingStarted { path: String },
     RecordingStopped { path: String },
@@ -68,6 +71,10 @@ pub enum Event {
         buffered_secs: f64, buffered_bytes: u64, restarts: u32,
     },
     Error { message: String },
+    /// Unsolicited (fresh cid), once per second while the engine runs.
+    /// `capture_source` is the `CaptureSource` wire name (`ddagrab`, ...);
+    /// `epoch` counts engine restarts (0 = the first FFmpeg).
+    Health { sample: cliplite_diag::HealthSample, capture_source: String, epoch: u32 },
 }
 
 /// A command or event plus an optional correlation id, serialized flat:

@@ -1,0 +1,15 @@
+[package]
+name = "cliplite-diag"
+version = "1.0.0"
+description = "Shared diagnostics report schema, API contract, scrubber, fingerprint and clip-timing analysis (pure; no platform dependencies)"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+regex = "1"
+sha2 = "0.10"
+hex = "0.4"

@@ -105,7 +105,7 @@ All numbers are from the [baseline report](docs/benchmarks/raw/baseline/README.m
 | **1 · Foundation** | Workspace, telemetry, test rig, baseline (WS0) · in-game hotkeys (WS1) · crash-resilient ring-buffer replay with one shared capture (WS2) · encoder fallback and driver-aware diagnostics (WS3) · published benchmarks (WS4) · docs and CI (WS5) | WS0 ✅ · WS1–WS6 planned |
 | **2 · Local AI search** | On-device transcription, auto-titles and tags, meaning-based search over clips ("the moment Jake rage-quit") | Planned |
 | **3 · Live highlights + MLOps** | Real-time highlight detection during play; labelled eval set, model registry, quantized ONNX models, CI gates on accuracy and performance | Planned |
-| **4 · Cloud** | Share links that play inside Discord; shared group library (Rust/Axum on Fly.io, Cloudflare R2, Postgres, Terraform) | Planned |
+| **4 · Cloud** | Share links that play inside Discord; shared group library (Rust/Axum on Fly.io, Cloudflare R2, Postgres, Terraform). The diagnostics backend on this stack is built, not deployed | Planned |
 | **5 · Shorts + launch** | Auto 9:16 Shorts with captions and montages; signed installer, auto-update, landing page | Planned |
 
 Details, goals and design decisions: [docs/ROADMAP.md](docs/ROADMAP.md) and the [Phase 1 design](docs/superpowers/specs/2026-11-11-phase1-foundation-design.md).
@@ -137,6 +137,9 @@ target\release\hil.exe matrix --app <path\to\cliplite.exe> --out <new folder>   
 | `apps/desktop/` | Tauri app: React UI (`src/`) and Rust backend (`src-tauri/`) |
 | `crates/cliplite-core/` | Shared protocol, FFmpeg, audio, telemetry |
 | `crates/cliplite-recorder/` | Capture process |
+| `services/diagnostics-api/` | Diagnostics ingestion API (Axum) and owner dashboard (React); `Dockerfile`, `fly.toml` |
+| `crates/cliplite-diag/` | Shared diagnostics schema, scrubber and fingerprint (no Windows dependency) |
+| `infra/terraform/` | Terraform for the diagnostics R2 bucket and Neon database |
 | `tools/testkit/` | `fakegame`, `hil` (matrix / soak / bench) |
 | `scripts/` | FFmpeg fetch script, unattended test-suite runner |
 | `docs/superpowers/specs/` | Design documents |
@@ -174,9 +177,12 @@ Use this section to describe the project accurately. Everything under **Built an
 
 - **In-game pop-ups** (branch `phase2/overlay`): a capture-excluded, never-focused, click-through overlay window driven from Rust (seq-acked hide) that shows clip, recording and buffer notices and a REC timer, with an optional sound cue. Unit-tested (placement, notice buffering, seq-ack hide, recording clock, notice policy). Hardware checks pending: transparency under `--disable-gpu-compositing`, no focus steal over borderless games, and absence from `ddagrab` and `gfxcapture` clips. Games in exclusive fullscreen cannot show it (the optional sound cue still plays). Do not describe it as verified in use.
 
+**Built and tested, not deployed**
+- **Automatic diagnostics pipeline**: the desktop app watches recorder health (fps, stalls, restarts, crashes, save failures), and with consent builds a scrubbed report bundle (no user name, machine name or device names; no video, screenshots or audio), queues it offline and uploads it through presigned URLs to an Axum API, which re-redacts, groups by fingerprint and stores bundles in Cloudflare R2 and metadata in Postgres. An owner-only React dashboard (GitHub OAuth allowlist) triages the groups. Terraform manages R2 and Neon, `fly.toml` and a Dockerfile define the Fly.io deploy, and CI tests the service and validates the Terraform. **Deployed: no.** The accounts, secrets and first deploy wait on the owner checklist in `docs/diagnostics-setup.md`; whether R2 enforces the signed upload content-length is a post-deploy check. Evidence: `services/diagnostics-api/`, `crates/cliplite-diag/`, `apps/desktop/src-tauri/src/diagnostics/`, `infra/terraform/`, the design spec in `docs/superpowers/specs/2026-12-09-auto-diagnostics-design.md`. Do not describe it as running in production.
+
 **Planned (do not describe as built)**
 - AI or ML features of any kind (transcription, search, highlight detection), the model registry, eval sets, and quantization.
-- Cloud sharing and the backend, Terraform.
+- Cloud sharing (share links, the shared library). The diagnostics backend above is built but not deployed; it is not the sharing backend.
 - Shorts and montage generation, code signing, auto-update.
 - The fixes for the fullscreen issues above (WS1–WS3).
 

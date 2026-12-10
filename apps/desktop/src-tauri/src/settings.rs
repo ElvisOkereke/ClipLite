@@ -45,6 +45,33 @@ pub struct Settings {
     /// Short tone on save/start/stop. Off by default: system audio would
     /// record it into clips.
     pub overlay_sound: bool,
+    /// Automatic diagnostics: `None` = never asked (the consent screen shows),
+    /// `Some(true)` = on, `Some(false)` = Not now / off. Changed only through
+    /// `set_diagnostics_consent` and `delete_my_data` (`save_settings` keeps it).
+    pub diagnostics_consent: Option<bool>,
+    /// Diagnostics server; empty disables uploading. Defaults to the build-time
+    /// `CLIPLITE_DIAG_URL` and is stored only when changed from that, so a new
+    /// build's endpoint applies to existing installs.
+    #[serde(skip_serializing_if = "is_default_endpoint")]
+    pub diagnostics_endpoint: String,
+}
+
+impl Settings {
+    /// Fields only Rust changes (diagnostics consent and endpoint): a settings
+    /// form saved from an older copy must not overwrite them.
+    pub fn keep_owned_from(&mut self, current: &Settings) {
+        self.diagnostics_consent = current.diagnostics_consent;
+        self.diagnostics_endpoint = current.diagnostics_endpoint.clone();
+    }
+}
+
+/// The build's diagnostics endpoint (`CLIPLITE_DIAG_URL` at compile time; empty = none).
+pub fn default_diag_endpoint() -> String {
+    option_env!("CLIPLITE_DIAG_URL").unwrap_or("").trim().to_string()
+}
+
+fn is_default_endpoint(s: &str) -> bool {
+    s == default_diag_endpoint()
 }
 
 /// Current settings schema. v2 = in-memory replay engine (WS2).
@@ -97,6 +124,8 @@ impl Default for Settings {
             overlay_corner: crate::overlay::Corner::TopRight,
             overlay_rec_timer: true,
             overlay_sound: false,
+            diagnostics_consent: None,
+            diagnostics_endpoint: default_diag_endpoint(),
         }
     }
 }
@@ -329,6 +358,39 @@ mod tests {
         let off: Settings =
             serde_json::from_value(serde_json::json!({ "settings_version": 2, "replay_clear_after_save": false })).unwrap();
         assert!(!off.replay_clear_after_save, "a saved choice is kept");
+    }
+
+    #[test]
+    fn diagnostics_settings_default_and_round_trip() {
+        let d = Settings::default();
+        assert_eq!(d.diagnostics_consent, None, "never asked");
+        assert_eq!(d.diagnostics_endpoint, default_diag_endpoint());
+        // Existing files (no field) load as never asked, without a schema bump.
+        let mut s: Settings = serde_json::from_value(serde_json::json!({ "settings_version": 2 })).unwrap();
+        assert_eq!(s.diagnostics_consent, None);
+        assert!(!s.migrate());
+        let v = serde_json::to_value(&d).unwrap();
+        assert_eq!(v["diagnostics_consent"], serde_json::Value::Null);
+        assert!(v.get("diagnostics_endpoint").is_none(), "the build default is not pinned in the file");
+        let on = Settings { diagnostics_consent: Some(false), diagnostics_endpoint: "https://custom.example/x".into(), ..d };
+        let back: Settings = serde_json::from_value(serde_json::to_value(&on).unwrap()).unwrap();
+        assert_eq!(back.diagnostics_consent, Some(false));
+        assert_eq!(back.diagnostics_endpoint, "https://custom.example/x");
+    }
+
+    #[test]
+    fn form_save_keeps_rust_owned_diagnostics_fields() {
+        let current = Settings {
+            diagnostics_consent: Some(false),
+            diagnostics_endpoint: "https://custom.example".into(),
+            ..Settings::default()
+        };
+        // A form copy taken while consent was still on.
+        let mut incoming = Settings { diagnostics_consent: Some(true), default_fps: 60, ..Settings::default() };
+        incoming.keep_owned_from(&current);
+        assert_eq!(incoming.diagnostics_consent, Some(false));
+        assert_eq!(incoming.diagnostics_endpoint, "https://custom.example");
+        assert_eq!(incoming.default_fps, 60, "form fields are kept");
     }
 
     /// `asset_dirs()[0]` is `app_dir()/thumbnails`; other tests may set

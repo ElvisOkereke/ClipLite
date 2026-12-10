@@ -1,0 +1,115 @@
+//! ClipLite diagnostics ingestion API and owner-only triage dashboard.
+//!
+//! Wire contract: `cliplite_diag::api` (shared with the desktop client).
+//! Privacy rules enforced here:
+//! - The fingerprint is always computed server-side from `manifest.fingerprint_inputs`.
+//! - Stored manifests go through `redact_leaks_json`; every bundle is re-scanned on
+//!   `complete` and only a scanned copy is ever kept (see [`bundle`]).
+//! - The bearer secret, its hash and presigned URLs are never logged.
+
+pub mod auth;
+pub mod bundle;
+pub mod config;
+pub mod dashboard;
+pub mod db;
+pub mod error;
+pub mod grouping;
+pub mod logs;
+pub mod ratelimit;
+pub mod reaper;
+pub mod routes;
+pub mod storage;
+
+use std::sync::Arc;
+
+use axum::Router;
+use sqlx::PgPool;
+use tokio::sync::Semaphore;
+
+pub use ratelimit::RateLimiter;
+pub use storage::Storage;
+
+/// Largest accepted `manifest` (serialized JSON).
+pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+/// Largest accepted report bundle (matches the client's 5 MB limit).
+pub const MAX_BUNDLE_BYTES: u64 = 5 * 1024 * 1024;
+/// Presigned upload URL lifetime.
+pub const UPLOAD_URL_EXPIRY: std::time::Duration = std::time::Duration::from_secs(600);
+/// Pending reports (and unreferenced bucket objects) older than this are reaped.
+pub const PENDING_TTL_HOURS: i64 = 24;
+/// Rate limits (requests per hour).
+pub const PER_INSTALL_PER_HOUR: u32 = 30;
+pub const PER_IP_PER_HOUR: u32 = 120;
+
+/// Bundle downloads and scans that may run at once.
+pub const SCAN_PERMITS: usize = 3;
+/// How long a complete waits for a scan slot before answering 429 (well inside the
+/// client's 65 s complete timeout, with room for the scan itself).
+pub const SCAN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: PgPool,
+    pub storage: Arc<dyn Storage>,
+    pub limiter: Arc<RateLimiter>,
+    /// Trust `Fly-Client-IP` from any peer (`TRUST_FLY_CLIENT_IP`); otherwise only from
+    /// Fly's private network.
+    pub trust_fly_client_ip: bool,
+    /// Bounds concurrent bundle downloads and scans in `complete`.
+    pub scan_permits: Arc<Semaphore>,
+    pub scan_wait: std::time::Duration,
+    /// Owner-only dashboard (OAuth, sessions, static files); disabled by default.
+    pub dashboard: Arc<dashboard::Dashboard>,
+}
+
+impl AppState {
+    pub fn new(db: PgPool, storage: Arc<dyn Storage>) -> Self {
+        AppState {
+            db,
+            storage,
+            limiter: Arc::new(RateLimiter::new(PER_INSTALL_PER_HOUR, PER_IP_PER_HOUR)),
+            trust_fly_client_ip: false,
+            scan_permits: Arc::new(Semaphore::new(SCAN_PERMITS)),
+            scan_wait: SCAN_WAIT,
+            dashboard: Arc::new(dashboard::Dashboard::disabled()),
+        }
+    }
+}
+
+/// A listener on `addr` (normally `[::]:PORT`) with `IPV6_V6ONLY` off: IPv6 peers (Fly's
+/// proxy on `fdaa::/16`) and IPv4 peers (as IPv4-mapped addresses) both reach the app,
+/// with their real address as the peer.
+pub fn dual_stack_listener(addr: std::net::SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    use socket2::{Domain, Socket, Type};
+    let socket = Socket::new(Domain::IPV6, Type::STREAM, None)?;
+    socket.set_only_v6(false)?;
+    socket.set_reuse_address(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+    tokio::net::TcpListener::from_std(socket.into())
+}
+
+/// The full HTTP app: ingest routes, `/healthz`, dashboard auth, API and pages.
+pub fn router(state: AppState) -> Router {
+    routes::router(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn listener_accepts_ipv4_and_ipv6() {
+        let l = dual_stack_listener("[::]:0".parse().unwrap()).unwrap();
+        let port = l.local_addr().unwrap().port();
+        for target in [format!("127.0.0.1:{port}"), format!("[::1]:{port}")] {
+            let connect = tokio::net::TcpStream::connect(target.clone());
+            let (c, a) = tokio::join!(connect, l.accept());
+            c.unwrap();
+            let peer = a.unwrap().1.ip();
+            let key = ratelimit::ip_key(peer);
+            assert!(key == "127.0.0.1" || key == "::/64", "{target}: peer {peer} keyed {key}");
+        }
+    }
+}

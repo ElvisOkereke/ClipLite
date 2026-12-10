@@ -1,0 +1,72 @@
+# ClipLite privacy notice: diagnostics
+
+ClipLite can send a diagnostics report when something goes wrong, so problems get found and fixed without you having to describe them. This page explains what is sent, why, how long it is kept, and how to turn it off or delete it.
+
+Diagnostics are **off until you say yes**. ClipLite asks once, on the first launch after this feature arrived. If you choose **Not now** or close the question, no reports are made or sent. ClipLite still keeps its own logs and crash records on your PC, as it always has; they never leave it unless you send a report yourself.
+
+## When a report is made
+
+Only while diagnostics are on, and only when something goes wrong:
+
+- recording runs much slower than it should (below 80% of the target frame rate for 30 seconds)
+- recording stutters often (more than 10 stalls a minute)
+- the capture engine has to restart 3 or more times within 10 minutes
+- ClipLite crashes
+- saving a clip fails
+- the same action fails 3 or more times within 10 minutes
+
+You can also send one yourself from **Settings → Diagnostics → Send a report now**, with an optional note. ClipLite first opens the report in Explorer so you can look inside, and sends it only if you confirm. That works even when automatic diagnostics are off.
+
+## What a report contains
+
+A report is a zip file of at most 5 MB:
+
+- **System info:** Windows version, CPU, amount of memory, graphics cards (model and driver version), displays (resolution, refresh rate, scaling), and which video encoder and capture method ClipLite used.
+- **ClipLite settings,** with folder paths cleaned (see below).
+- **Capture health:** frames per second, stalls and buffer length for the last 5 minutes.
+- **Logs:** ClipLite's own logs since it started, cleaned, at most 3 MB. After ClipLite closed unexpectedly, the last 256 KB of the previous session's log (`previous_session.log`) too.
+- **Clip timing,** when the problem is about the last saved clip: a summary of frame timing (no video).
+- **Crash details** when ClipLite crashed.
+- Your **note**, if you wrote one.
+- A random **install id**. It is not tied to you or your PC; it only groups reports from the same install so repeats are counted instead of re-sent.
+
+**Game and app names are included,** because many problems only happen with a certain game.
+
+## What is never sent
+
+- Video, screenshots or audio. Clips never leave your PC.
+- Your name, your Windows user name or your PC's name.
+
+Before a report leaves your PC, ClipLite replaces your user name, home folder (including the short `C:\Users\NAME~1` form), PC name and audio device names with placeholders like `<user>`, `<home>`, `<machine>` and `<mic-1>`. Email addresses and IP addresses are masked too. The server checks every report again for anything that looks like a user folder, an email or an IP address and removes it.
+
+Like any internet service, the server sees your IP address when a report arrives. It uses it only to limit abuse (rate limits) and does not store it with reports.
+
+## Why
+
+Only to find and fix problems in ClipLite: to see which hardware, drivers and settings a problem happens on, and whether a fix worked. Reports are not used for advertising, are not sold, and are not shared with anyone else.
+
+## How it is sent and kept
+
+- Reports go over an encrypted connection (HTTPS) to ClipLite's diagnostics server. The files are kept in private storage that only the developer can read after signing in.
+- If you're offline, reports wait on your PC (at most 20 reports or 50 MB, oldest dropped first) in the `reports` folder of ClipLite's data folder (`%USERPROFILE%\.cliplite\reports`). Use **Open reports folder** to see them.
+- If the same problem happens again within 24 hours, ClipLite only sends a small "seen again" count instead of another full report.
+
+**Retention:** report files are deleted after **90 days**. The summary data (the fields listed above, without logs) is deleted after **1 year**.
+
+## Turning it off
+
+Untick **Send diagnostics automatically** in **Settings → Diagnostics**. No more reports are made or sent, and reports waiting on your PC are deleted. A report that is already uploading at that moment may still finish.
+
+## Deleting your data
+
+**Settings → Diagnostics → Delete my data** deletes everything the server holds for your install, deletes reports waiting on your PC, turns diagnostics off, and gives your install a new random id. If you're offline at that moment, ClipLite deletes the server data as soon as it can reach the server again.
+
+A few small things remain after a delete:
+
+- The server keeps the old random install id and a one-way hash of its secret, marked as deleted, so that late requests from the old install (for example a report that was still uploading) are refused instead of being stored again. Neither is personal data: both are random and say nothing about you or your PC.
+- Report files are removed right away in normal operation, but if storage cleanup fails at that moment, a file can stay in private storage for up to about 25 hours until the hourly cleanup removes it.
+- Reports of the same problem are grouped, and each group has a short title built from the error text with personal details removed. When a delete leaves a group with no reports, its title is replaced with "(reports deleted)". If other people's reports of the same problem remain, the group and its title stay, because they describe those reports too. Notes the maintainer wrote about a problem (for example "fixed in 1.5") are kept.
+
+## Questions
+
+Open an issue on GitHub: <https://github.com/ElvisOkereke/ClipLite/issues>. Please don't paste a report into a public issue.

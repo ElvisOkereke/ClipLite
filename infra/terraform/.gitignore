@@ -1,0 +1,10 @@
+# Terraform state can contain secrets (the Neon role password): never commit it.
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+.terraform/
+*.tfvars
+*.tfvars.json
+# Keep the example and the provider lock file.
+!terraform.tfvars.example

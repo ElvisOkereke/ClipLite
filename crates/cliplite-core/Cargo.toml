@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+cliplite-diag.workspace = true
 dirs.workspace = true
 serde.workspace = true
 serde_json.workspace = true

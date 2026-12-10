@@ -102,7 +102,7 @@ mod tests {
     use std::sync::Arc;
 
     fn chunk(epoch: u32, byte: u8) -> Chunk {
-        Chunk { epoch, start_pts_90k: 0, end_pts_90k: 90_000, data: Arc::from(vec![byte; 188]) }
+        Chunk { epoch, start_pts_90k: 0, end_pts_90k: 90_000, data: Arc::from(vec![byte; 188]), frame_pts: vec![].into() }
     }
 
     fn sink(name: &str) -> (RecordingSink, PathBuf) {

@@ -3,7 +3,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import type {
-  AudioConfig, AudioDevice, Clip, EncConfig, ExportFormat, FolderUsage,
+  AudioConfig, AudioDevice, Clip, DeleteOutcome, DiagnosticsStatus, EncConfig, ExportFormat, FolderUsage,
   MonitorInfo, RecordingStatus, Region, RemoveMode, Settings,
 } from "./types";
 import type { HotkeyDescription, HotkeyStatus } from "./hotkeys";
@@ -80,3 +80,14 @@ export const getHotkeyStatus = () =>
 /** Canonical chord from WebView `KeyboardEvent.code`s (capture compatibility mode; logged in Rust). */
 export const chordFromWeb = (codes: string[]) =>
   invoke<{ canonical: string; display: string }>("chord_from_web", { codes });
+
+// Diagnostics (consent, manual reports, delete)
+export const diagnosticsStatus = () => invoke<DiagnosticsStatus>("diagnostics_status");
+export const setDiagnosticsConsent = (on: boolean) =>
+  invoke<DiagnosticsStatus>("set_diagnostics_consent", { on });
+/** Builds a report with the note and shows it in Explorer; nothing is sent until confirmSend. */
+export const sendReportNow = (note: string | null) =>
+  invoke<{ preview_path: string }>("send_report_now", { note });
+export const confirmSend = (path: string) => invoke<void>("confirm_send", { path });
+export const openReportsFolder = () => invoke<void>("open_reports_folder");
+export const deleteMyData = () => invoke<DeleteOutcome>("delete_my_data");

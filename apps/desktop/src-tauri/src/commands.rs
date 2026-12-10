@@ -9,6 +9,7 @@ use cliplite_core::telemetry::{new_cid, Stage};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::diagnostics::{self, triggers::DiagEvent};
 use crate::{
     audio, capture_config, clip_files, ffmpeg,
     overlay::{self, Notice},
@@ -196,6 +197,7 @@ fn live_client_checked(app: &AppHandle) -> (Option<Arc<EngineClient>>, bool) {
     let was_active = reset_after_exit(app, &mut rec);
     drop(rec);
     announce_exit(app, was_active);
+    recorder_crashed(app);
     (None, was_active)
 }
 
@@ -238,6 +240,7 @@ fn ensure_client(app: &AppHandle) -> Result<Arc<EngineClient>, String> {
     drop(rec);
     if let Some(was_active) = exited {
         announce_exit(app, was_active);
+        recorder_crashed(app);
     }
     spawned
 }
@@ -246,6 +249,7 @@ fn ensure_client(app: &AppHandle) -> Result<Arc<EngineClient>, String> {
 fn on_unsolicited(app: &AppHandle, ev: Event) {
     match ev {
         Event::EngineRestarted { reason, restarts } => {
+            diagnostics::on_event(app, DiagEvent::RestartObserved);
             let notify = app.state::<RecorderState>().0.lock().unwrap().restarts.on_restart(std::time::Instant::now());
             tracing::warn!(%reason, restarts, notify, "capture engine restarted");
             if notify {
@@ -260,8 +264,13 @@ fn on_unsolicited(app: &AppHandle, ev: Event) {
         }
         // A save that outlived its request's timeout.
         // No request captured an app: the foreground app now is the best guess.
-        Event::ReplaySaved { path, duration_s } => {
+        Event::ReplaySaved { path, duration_s, clip_timing } => {
+            diagnostics::on_clip_timing(app, clip_timing);
             replay_saved(app, &path, crate::source_app::current(app), duration_s)
+        }
+        // Automatic diagnostics (trigger engine); not logged (1 Hz).
+        Event::Health { sample, capture_source, epoch } => {
+            diagnostics::on_health(app, sample, capture_source, epoch)
         }
         Event::Error { message } => log::warn!("[recorder] unsolicited error: {message}"),
         other => log::debug!("[recorder] unsolicited event ignored: {other:?}"),
@@ -316,7 +325,10 @@ async fn ensure_engine(app: &AppHandle, client: &Arc<EngineClient>, cid: &str, r
         return Ok(());
     }
     match request_ok(client, engine_start_command(app)?, cid, START_ENGINE_TIMEOUT).await {
-        Ok(Event::EngineStarted) => Ok(()),
+        Ok(Event::EngineStarted) => {
+            diagnostics::on_engine_started(app);
+            Ok(())
+        }
         // A concurrent command (e.g. hotkey + click) started it first.
         Err(e) if e == "engine already running" => Ok(()),
         Ok(other) => Err(format!("unexpected reply to start_engine: {other:?}")),
@@ -364,6 +376,7 @@ async fn start_buffer_notified(app: &AppHandle, cid: &str) -> Result<u32, String
         }
         Err(message) => {
             overlay::notify(app, Notice::Error { message: message.clone() });
+            report_failure(app, "start_buffer", &message);
             Err(message)
         }
     }
@@ -387,6 +400,7 @@ pub fn start_buffer_at_launch(app: &AppHandle) {
         Ok(secs) => log::info!("{prefix}replay buffer on at launch ({secs} s)"),
         Err(e) => {
             log::error!("{prefix}replay buffer failed to start at launch: {e}");
+            report_failure(app, "start_buffer", &e);
             tray::set_replay_state(app, None);
         }
     }
@@ -539,6 +553,7 @@ pub(crate) async fn start_recording_core(app: &AppHandle, cid: &str) -> Result<S
     let res = start_recording_inner(app, cid).await;
     if let Err(message) = &res {
         overlay::notify(app, Notice::Error { message: message.clone() });
+        report_failure(app, "start_recording", message);
     }
     res
 }
@@ -584,18 +599,65 @@ pub async fn stop_recording(app: AppHandle, cid: Option<String>) -> Result<Strin
 
 /// Stop the recording. Shared by `stop_recording` and the hotkey dispatcher.
 pub(crate) async fn stop_recording_core(app: &AppHandle, cid: &str) -> Result<String, String> {
-    notify_err(app, stop_recording_inner(app, cid).await)
+    notify_err(app, "stop_recording", stop_recording_inner(app, cid).await)
 }
 
-/// Raise an `Error` notice if `res` failed; pass `res` through.
-fn notify_err<T>(app: &AppHandle, res: Result<T, String>) -> Result<T, String> {
+/// Raise an `Error` notice if `res` (of `action`) failed and tell diagnostics;
+/// pass `res` through.
+fn notify_err<T>(app: &AppHandle, action: &str, res: Result<T, String>) -> Result<T, String> {
     if let Err(message) = &res {
         // Already announced by `announce_exit`.
         if message != RECORDER_DIED {
             overlay::notify(app, Notice::Error { message: message.clone() });
         }
+        report_failure(app, action, message);
     }
     res
+}
+
+/// Failures that only reflect the current state (nothing to save, not
+/// recording, ...) or are reported elsewhere (the recorder died: a crash).
+pub(crate) fn is_benign_failure(message: &str) -> bool {
+    const BENIGN: &[&str] = &[
+        BUFFER_INACTIVE,
+        RECORDER_DIED,
+        crate::recorder::NOTHING_NEW,
+        "replay buffer is empty",
+        "Replay buffer duration is Off in Settings",
+        "Not recording",
+        "already recording",
+        "engine already running",
+        "engine not running",
+        "save duration must be at least 1 second",
+    ];
+    // The recorder died mid-request: the Crash trigger reports it.
+    const BENIGN_PREFIXES: &[&str] = &[
+        "recorder process exited before answering",
+        "recorder process is not running",
+    ];
+    let m = message.trim();
+    BENIGN.iter().any(|b| b.eq_ignore_ascii_case(m))
+        || BENIGN_PREFIXES.iter().any(|p| m.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p)))
+}
+
+/// Tell diagnostics an action failed: a save failure is its own trigger,
+/// others count towards "3 failures of the same action".
+fn report_failure(app: &AppHandle, action: &str, message: &str) {
+    if is_benign_failure(message) {
+        return;
+    }
+    let msg = message.to_string();
+    let ev = if action == "save_replay" {
+        DiagEvent::SaveFailed { msg }
+    } else {
+        DiagEvent::ActionFailed { action: action.to_string(), msg }
+    };
+    diagnostics::on_event(app, ev);
+}
+
+/// The recorder process died unexpectedly: a crash for diagnostics.
+fn recorder_crashed(app: &AppHandle) {
+    diagnostics::on_event(app, DiagEvent::Crash { detail: RECORDER_DIED.to_string() });
 }
 
 async fn stop_recording_inner(app: &AppHandle, cid: &str) -> Result<String, String> {
@@ -620,7 +682,8 @@ async fn stop_recording_inner(app: &AppHandle, cid: &str) -> Result<String, Stri
 }
 
 async fn pause_or_resume(app: &AppHandle, cmd: Command, cid: &str) -> Result<(), String> {
-    notify_err(app, pause_or_resume_inner(app, cmd, cid).await)
+    let action = if matches!(cmd, Command::Pause) { "pause" } else { "resume" };
+    notify_err(app, action, pause_or_resume_inner(app, cmd, cid).await)
 }
 
 async fn pause_or_resume_inner(app: &AppHandle, cmd: Command, cid: &str) -> Result<(), String> {
@@ -654,7 +717,7 @@ pub async fn resume_recording(app: AppHandle, cid: Option<String>) -> Result<(),
 /// Pause a running recording, or resume a paused one, based on the engine's
 /// current status (hotkey `pause`).
 pub(crate) async fn toggle_pause(app: &AppHandle, cid: &str) -> Result<(), String> {
-    notify_err(app, toggle_pause_inner(app, cid).await)
+    notify_err(app, "toggle_pause", toggle_pause_inner(app, cid).await)
 }
 
 async fn toggle_pause_inner(app: &AppHandle, cid: &str) -> Result<(), String> {
@@ -763,7 +826,7 @@ pub(crate) async fn stop_replay_core(app: &AppHandle, cid: &str) -> Result<(), S
     match request_ok(&client, Command::StopEngine, cid, CONTROL_TIMEOUT).await {
         Ok(_) => Ok(()),
         Err(e) if e == "engine not running" => Ok(()),
-        Err(e) => notify_err(app, Err(e)),
+        Err(e) => notify_err(app, "stop_replay", Err(e)),
     }
 }
 
@@ -786,7 +849,7 @@ pub(crate) async fn replay_toggle(app: &AppHandle, cid: &str) -> Result<(), Stri
 /// Save the last `secs` of the buffer. Shared by `save_replay` and the hotkey
 /// dispatcher (which passes Settings' buffer length, as the UI does).
 pub(crate) async fn save_replay_core(app: &AppHandle, secs: u32, cid: &str) -> Result<String, String> {
-    notify_err(app, save_replay_inner(app, secs, cid).await)
+    notify_err(app, "save_replay", save_replay_inner(app, secs, cid).await)
 }
 
 async fn save_replay_inner(app: &AppHandle, secs: u32, cid: &str) -> Result<String, String> {
@@ -802,7 +865,8 @@ async fn save_replay_inner(app: &AppHandle, secs: u32, cid: &str) -> Result<Stri
     let timeout = Duration::from_secs(u64::from(secs)) + SAVE_EXTRA;
     let reply = request_ok(&client, Command::SaveReplay { secs, output_path: output, clear }, cid, timeout).await;
     match reply.map_err(crate::recorder::friendly_save_error)? {
-        Event::ReplaySaved { path, duration_s } => {
+        Event::ReplaySaved { path, duration_s, clip_timing } => {
+            diagnostics::on_clip_timing(app, clip_timing);
             replay_saved(app, &path, source, duration_s);
             Ok(path)
         }
@@ -814,12 +878,16 @@ async fn save_replay_inner(app: &AppHandle, secs: u32, cid: &str) -> Result<Stri
 
 #[tauri::command]
 pub fn list_audio_devices() -> Vec<audio::AudioDevice> {
-    audio::list_input_devices()
+    let devices = audio::list_input_devices();
+    diagnostics::remember_devices(&devices);
+    devices
 }
 
 #[tauri::command]
 pub fn list_system_audio_devices() -> Vec<audio::AudioDevice> {
-    audio::list_output_devices()
+    let devices = audio::list_output_devices();
+    diagnostics::remember_devices(&devices);
+    devices
 }
 
 // ── Monitors ──────────────────────────────────────────────────────────────────
@@ -973,8 +1041,13 @@ pub fn get_settings(state: State<'_, SettingsState>) -> Settings {
 #[tauri::command]
 pub fn save_settings(app: AppHandle, mut settings: Settings, state: State<'_, SettingsState>) -> Result<(), String> {
     settings.settings_version = SETTINGS_VERSION;
-    settings.save().map_err(|e| e.to_string())?;
-    let old = std::mem::replace(&mut *state.0.lock().unwrap(), settings.clone());
+    // One lock for merge, save and replace: a consent change in between can't be undone.
+    let old = {
+        let mut cur = state.0.lock().unwrap();
+        settings.keep_owned_from(&cur);
+        settings.save().map_err(|e| e.to_string())?;
+        std::mem::replace(&mut *cur, settings.clone())
+    };
     if old.asset_dirs() != settings.asset_dirs() {
         crate::allow_asset_dirs(&app, &settings);
     }
@@ -1076,6 +1149,139 @@ pub fn apply_hotkeys(app: AppHandle, state: State<'_, SettingsState>) -> Result<
     let hotkeys = state.0.lock().unwrap().hotkeys.clone();
     crate::reregister_hotkeys(&app, &hotkeys);
     Ok(())
+}
+
+// ── Diagnostics ───────────────────────────────────────────────────────────────
+
+/// What Settings → Diagnostics shows.
+#[derive(Debug, Serialize)]
+pub struct DiagnosticsStatus {
+    pub consent: Option<bool>,
+    /// False when this build has no diagnostics endpoint: no consent prompt,
+    /// no automatic reports, and "Send a report now" is unavailable.
+    pub upload_available: bool,
+    /// Unix s of the last report or seen-again ping sent.
+    pub last_sent: Option<u64>,
+    /// Reports waiting to be sent.
+    pub pending: usize,
+}
+
+fn diagnostics_status_of(app: &AppHandle) -> DiagnosticsStatus {
+    let s = settings_of(app);
+    let q = diagnostics::queue();
+    DiagnosticsStatus {
+        consent: s.diagnostics_consent,
+        upload_available: diagnostics::queue::upload_enabled(&s.diagnostics_endpoint),
+        last_sent: q.last_sent(),
+        pending: q.items().len(),
+    }
+}
+
+/// Store a consent change (memory and disk).
+fn store_consent(app: &AppHandle, consent: Option<bool>) -> Result<(), String> {
+    let state = app.state::<SettingsState>();
+    let mut s = state.0.lock().unwrap();
+    s.diagnostics_consent = consent;
+    s.save().map_err(|e| e.to_string())
+}
+
+/// Run blocking work (file and network I/O) on its own thread, never the UI
+/// thread or an async worker (the blocking HTTP client must not run there).
+async fn off_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("diag-command".into())
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .map_err(|e| e.to_string())?;
+    rx.await.map_err(|_| "diagnostics task failed".to_string())
+}
+
+#[tauri::command]
+pub async fn diagnostics_status(app: AppHandle) -> Result<DiagnosticsStatus, String> {
+    off_thread(move || diagnostics_status_of(&app)).await
+}
+
+/// Turn automatic diagnostics on (creates the install identity) or off
+/// (clears the queue: nothing already built is sent).
+#[tauri::command]
+pub async fn set_diagnostics_consent(app: AppHandle, on: bool) -> Result<DiagnosticsStatus, String> {
+    store_consent(&app, Some(on))?;
+    let app2 = app.clone();
+    off_thread(move || {
+        let q = diagnostics::queue();
+        if on {
+            if let Err(e) = diagnostics::identity::load_or_create(q.root()) {
+                log::warn!("diagnostics: identity not created: {e:#}");
+            }
+            diagnostics::wake_uploader();
+        } else {
+            q.clear();
+        }
+        log::info!("diagnostics: automatic reports turned {}", if on { "on" } else { "off" });
+        diagnostics_status_of(&app2)
+    })
+    .await
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReportPreview {
+    pub preview_path: String,
+}
+
+/// Build a manual report with the user's note and show it in Explorer.
+/// Nothing is sent until `confirm_send`.
+#[tauri::command]
+pub async fn send_report_now(app: AppHandle, note: Option<String>) -> Result<ReportPreview, String> {
+    if !diagnostics::queue::upload_enabled(&settings_of(&app).diagnostics_endpoint) {
+        return Err("This build can't send reports.".into());
+    }
+    let path = off_thread(move || diagnostics::build_preview(&app, note)).await?.map_err(|e| format!("{e:#}"))?;
+    let preview_path = path.to_string_lossy().into_owned();
+    if let Err(e) = clip_files::reveal_in_explorer(&preview_path) {
+        log::warn!("diagnostics: preview not shown: {e}");
+    }
+    Ok(ReportPreview { preview_path })
+}
+
+/// The user confirmed the preview: queue it for upload.
+#[tauri::command]
+pub async fn confirm_send(app: AppHandle, path: String) -> Result<(), String> {
+    if !diagnostics::queue::upload_enabled(&settings_of(&app).diagnostics_endpoint) {
+        return Err("This build can't send reports.".into());
+    }
+    off_thread(move || diagnostics::confirm_preview(std::path::Path::new(&path))).await?.map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub fn open_reports_folder() -> Result<(), String> {
+    let dir = diagnostics::queue().reports_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Process::new("explorer").arg(&dir).spawn().map(|_| ()).map_err(|e| format!("Could not open Explorer: {e}"))
+}
+
+/// "Delete my data": turn diagnostics off, clear the queue, rotate the
+/// identity and delete everything the server holds for the old one (queued
+/// and retried when offline).
+#[tauri::command]
+pub async fn delete_my_data(app: AppHandle) -> Result<diagnostics::queue::DeleteOutcome, String> {
+    store_consent(&app, Some(false))?;
+    let endpoint = settings_of(&app).diagnostics_endpoint;
+    let now = diagnostics::crash::unix_now();
+    let outcome = off_thread(move || {
+        let q = diagnostics::queue();
+        match diagnostics::client::HttpTransport::new() {
+            Ok(t) => q.delete_my_data(&t, &endpoint, now),
+            Err(e) => {
+                log::warn!("diagnostics: HTTP client unavailable, delete queued: {e:#}");
+                q.delete_my_data(&diagnostics::client::Offline, &endpoint, now)
+            }
+        }
+    })
+    .await?;
+    log::info!("diagnostics: delete my data: {outcome:?}");
+    Ok(outcome)
 }
 
 // ── Utility ───────────────────────────────────────────────────────────────────
@@ -1361,6 +1567,20 @@ mod export_tests {
         let src = Path::new(r"Z:\no such dir\replay_1.mp4");
         assert_eq!(export_target(&conn, src, "mp4"), Path::new(r"Z:\no such dir\replay_1 (trim) (2).mp4"));
         assert_eq!(export_target(&conn, src, "gif"), Path::new(r"Z:\no such dir\replay_1 (trim).gif"));
+    }
+
+    #[test]
+    fn benign_failures_do_not_reach_diagnostics() {
+        assert!(is_benign_failure("replay buffer is empty"));
+        assert!(is_benign_failure(crate::recorder::NOTHING_NEW));
+        assert!(is_benign_failure(BUFFER_INACTIVE));
+        assert!(is_benign_failure("not recording"));
+        assert!(is_benign_failure(RECORDER_DIED), "reported as a crash instead");
+        assert!(is_benign_failure("recorder process exited before answering save_replay"));
+        assert!(is_benign_failure("recorder process is not running"));
+        assert!(!is_benign_failure("rec"), "short messages are not a prefix match");
+        assert!(!is_benign_failure("remux failed (exit code 1): Invalid data"));
+        assert!(!is_benign_failure("Failed to spawn recorder: not found"));
     }
 
     #[test]

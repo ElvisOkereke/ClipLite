@@ -4,6 +4,11 @@
 //! chunks that each begin at a video keyframe. A chunk is a contiguous slice of
 //! whole 188-byte packets, so `psi()` followed by consecutive chunks forms a
 //! valid standalone transport stream.
+//!
+//! It also reports every video frame's PTS: the engine runs FFmpeg with
+//! `-pes_payload_size 0`, so each video PES that starts in a packet (PUSI set)
+//! is one frame. Frame PTS are in stream (decode) order, so B-frames make them
+//! non-monotonic.
 use std::sync::Arc;
 
 pub const TS_PACKET: usize = 188;
@@ -16,6 +21,8 @@ pub struct Chunk {
     pub start_pts_90k: u64,
     pub end_pts_90k: u64,
     pub data: Arc<[u8]>,
+    /// PTS (90 kHz, raw 33-bit) of the video frames in this chunk, in stream order.
+    pub frame_pts: Arc<[i64]>,
 }
 
 impl Chunk {
@@ -33,7 +40,18 @@ pub struct TsChunker {
     video_pid: Option<u16>,
     pat: Option<[u8; TS_PACKET]>,
     pmt: Option<[u8; TS_PACKET]>,
-    current: Option<(u64, Vec<u8>)>,
+    current: Option<OpenChunk>,
+    /// Frame PTS not yet taken by `drain_frame_pts`.
+    frames: Vec<i64>,
+    /// Frames in the last closed chunk (capacity hint for the next one).
+    last_chunk_frames: usize,
+}
+
+/// The chunk being filled: start PTS, packets, frame PTS.
+struct OpenChunk {
+    start: u64,
+    data: Vec<u8>,
+    frame_pts: Vec<i64>,
 }
 
 impl TsChunker {
@@ -46,6 +64,8 @@ impl TsChunker {
             pat: None,
             pmt: None,
             current: None,
+            frames: Vec::new(),
+            last_chunk_frames: 0,
         }
     }
 
@@ -82,6 +102,13 @@ impl TsChunker {
         out
     }
 
+    /// The PTS of every video frame seen since the last call, in stream order.
+    /// Callers must drain after each `push` (the buffer grows until drained);
+    /// the buffer's capacity is reused, so this allocates nothing.
+    pub fn drain_frame_pts(&mut self) -> std::vec::Drain<'_, i64> {
+        self.frames.drain(..)
+    }
+
     /// Latest PAT+PMT packets (376 bytes), once seen.
     pub fn psi(&self) -> Option<Arc<[u8]>> {
         let (pat, pmt) = (self.pat.as_ref()?, self.pmt.as_ref()?);
@@ -108,21 +135,29 @@ impl TsChunker {
         }
 
         let mut finished = None;
-        if Some(pid) == self.video_pid && pusi && has_rai(pkt) {
-            if let Some(pts) = parse_pes_pts(pkt) {
-                if let Some((start, data)) = self.current.take() {
+        // A video PES start is one frame; a keyframe also starts a chunk.
+        if let Some(pts) = (Some(pid) == self.video_pid && pusi).then(|| parse_pes_pts(pkt)).flatten() {
+            if has_rai(pkt) {
+                if let Some(open) = self.current.take() {
+                    self.last_chunk_frames = open.frame_pts.len();
                     finished = Some(Chunk {
                         epoch: self.epoch,
-                        start_pts_90k: start,
+                        start_pts_90k: open.start,
                         end_pts_90k: pts,
-                        data: data.into(),
+                        data: open.data.into(),
+                        frame_pts: open.frame_pts.into(),
                     });
                 }
-                self.current = Some((pts, Vec::new()));
+                let frame_pts = Vec::with_capacity(self.last_chunk_frames);
+                self.current = Some(OpenChunk { start: pts, data: Vec::new(), frame_pts });
+            }
+            self.frames.push(pts as i64);
+            if let Some(open) = self.current.as_mut() {
+                open.frame_pts.push(pts as i64);
             }
         }
-        if let Some((_, data)) = self.current.as_mut() {
-            data.extend_from_slice(pkt);
+        if let Some(open) = self.current.as_mut() {
+            open.data.extend_from_slice(pkt);
         }
         finished
     }
@@ -190,6 +225,11 @@ fn has_rai(pkt: &[u8; TS_PACKET]) -> bool {
 }
 
 /// 33-bit PTS from the PES header at the start of this packet's payload.
+///
+/// Assumes the PES header (through the PTS field, 14 bytes) lies wholly in the
+/// PUSI packet. FFmpeg's mpegts muxer always writes it there, as the header
+/// is written first and never split; a header that did not fit would yield
+/// `None` (that frame is then not counted, and cannot start a chunk).
 fn parse_pes_pts(pkt: &[u8; TS_PACKET]) -> Option<u64> {
     let off = payload_offset(pkt)?;
     let p = pkt.get(off..off + 14)?;
@@ -253,6 +293,31 @@ mod tests {
         assert_eq!(chunk_bytes(&expected), chunk_bytes(&got));
     }
 
+    /// `ffprobe -count_packets` on `sample_2s.ts` (our bundled ffprobe) reports
+    /// 60 video packets (30 fps, 2 s, `-bf 2`); its first packet PTS values, in
+    /// stream order, are 132000, 141000, 135000, 138000.
+    const FIXTURE_VIDEO_FRAMES: usize = 60;
+
+    #[test]
+    fn ts_chunker_reports_video_frame_pts() {
+        let bytes = std::fs::read(FIXTURE).unwrap();
+        let mut c = TsChunker::new(0);
+        let mut pts = Vec::new();
+        let mut chunks = Vec::new();
+        for b in bytes.chunks(1000) {
+            chunks.extend(c.push(b));
+            pts.extend(c.drain_frame_pts());
+        }
+        assert_eq!(pts.len(), FIXTURE_VIDEO_FRAMES);
+        assert_eq!(pts[..4], [132_000, 141_000, 135_000, 138_000]);
+        assert_eq!(c.drain_frame_pts().count(), 0, "drained");
+        // The closed chunk carries the PTS of exactly the frames it contains (1 s GOP).
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].frame_pts.len(), 30);
+        assert_eq!(chunks[0].frame_pts[0] as u64, chunks[0].start_pts_90k);
+        assert_eq!(chunks[0].frame_pts[..], pts[..30]);
+    }
+
     #[test]
     fn duration_wraps_at_33_bits() {
         let c = Chunk {
@@ -260,6 +325,7 @@ mod tests {
             start_pts_90k: (1u64 << 33) - 45_000,
             end_pts_90k: 45_000,
             data: vec![].into(),
+            frame_pts: vec![].into(),
         };
         assert!((c.duration_s() - 1.0).abs() < 1e-9);
     }

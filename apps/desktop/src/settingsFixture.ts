@@ -26,4 +26,6 @@ export const SAMPLE: Settings = {
   overlay_corner: "top-right",
   overlay_rec_timer: true,
   overlay_sound: false,
+  diagnostics_consent: null,
+  diagnostics_endpoint: "",
 };

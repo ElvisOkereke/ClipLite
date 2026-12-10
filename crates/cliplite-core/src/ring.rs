@@ -27,6 +27,8 @@ pub struct Snapshot {
     pub last_seq: u64,
 }
 
+/// `bytes` (and the byte limit) count each chunk's TS data only, not the
+/// small per-chunk `frame_pts` list (8 bytes per frame).
 pub struct ReplayRing {
     limits: RingLimits,
     chunks: VecDeque<Chunk>,
@@ -150,7 +152,7 @@ mod tests {
         let m = 1u64 << 33;
         let start = (start_s * 90_000.0) as u64 % m;
         let end = ((start_s + len_s) * 90_000.0) as u64 % m;
-        Chunk { epoch, start_pts_90k: start, end_pts_90k: end, data: vec![0x47; bytes].into() }
+        Chunk { epoch, start_pts_90k: start, end_pts_90k: end, data: vec![0x47; bytes].into(), frame_pts: vec![].into() }
     }
 
     fn psi(b: u8) -> Arc<[u8]> {

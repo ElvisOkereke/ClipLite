@@ -13,6 +13,7 @@ mod source_app;
 mod test_mode;
 mod overlay;
 mod sound;
+mod diagnostics;
 
 use std::sync::Mutex;
 use tauri::Manager;
@@ -34,6 +35,8 @@ impl Default for HotkeyListenerHandle {
 pub fn run() {
     // JSON logs in app_dir()/logs/app.<date>.jsonl (see cliplite_core::telemetry)
     let _log_guard = cliplite_core::telemetry::init_json_logging("app");
+    // Crash records (panic hook) and the unclean-shutdown marker.
+    diagnostics::begin_session();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
@@ -46,6 +49,7 @@ pub fn run() {
         .manage(HotkeyListenerHandle::default())
         .manage(source_app::LastApp::default())
         .manage(overlay::OverlayState::default())
+        .manage(diagnostics::DiagState::default())
         .invoke_handler(tauri::generate_handler![
             commands::find_ffmpeg,
             commands::detect_hw_encoder,
@@ -83,6 +87,12 @@ pub fn run() {
             commands::describe_hotkeys,
             commands::default_hotkeys,
             commands::chord_from_web,
+            commands::diagnostics_status,
+            commands::set_diagnostics_consent,
+            commands::send_report_now,
+            commands::confirm_send,
+            commands::open_reports_folder,
+            commands::delete_my_data,
             overlay::overlay_ready,
             overlay::hide_overlay,
         ])
@@ -92,6 +102,8 @@ pub fn run() {
             let settings = settings::Settings::load();
             *app.state::<settings::SettingsState>().0.lock().unwrap() = settings.clone();
             allow_asset_dirs(app.handle(), &settings);
+            // Diagnostics upload queue (background thread; consent checked per pass).
+            diagnostics::start_uploader(app.handle().clone());
 
             tray::setup_tray(app)?;
 
@@ -122,6 +134,7 @@ pub fn run() {
                 };
                 log::info!("Encoder detected: {encoder}");
                 *app_handle.state::<EncoderCache>().inner().0.lock().unwrap() = encoder;
+                diagnostics::check_previous_crashes(&app_handle);
                 commands::start_buffer_at_launch(&app_handle);
             });
 
@@ -135,6 +148,10 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
         .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                diagnostics::end_session();
+                return;
+            }
             if let tauri::RunEvent::WindowEvent {
                 label,
                 event: tauri::WindowEvent::CloseRequested { api, .. },

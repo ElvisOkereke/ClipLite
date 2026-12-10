@@ -268,6 +268,10 @@ input::placeholder { color: #5d6470; }
 .confirm-title { font-size: 16px; margin-bottom: 6px; }
 .confirm-text { color: var(--muted); margin-bottom: 16px; }
 .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.consent { width: min(460px, calc(100vw - 32px)); }
+.consent .confirm-text p { margin: 0 0 8px; }
+.consent .consent-label { margin: 10px 0 2px; color: var(--fg); font-weight: 600; font-size: 12px; }
+.confirm a, .form-hint a { color: var(--accent); }
 
 /* ── Tooltips (Radix Tooltip) ──────────────────────────────────────────── */
 .tooltip {
