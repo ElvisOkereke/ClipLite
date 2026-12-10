@@ -56,10 +56,10 @@ A seventh, a 21 s save stall caused by an undrained FFmpeg stderr pipe, is alrea
 
 - One-click share links that play inline in Discord and X.
 - A shared library for a friend group, with Discord sign-in.
-- Stack: Rust/Axum on Fly.io, Cloudflare R2 for video (no egress fees), Postgres (Neon) with pgvector, Terraform, monitoring, per-user quotas.
+- Stack: Rust/Axum on Google Cloud Run, Cloud Storage for video, Postgres (Neon) with pgvector, Terraform, monitoring, per-user quotas.
 - Expected cost at friend-group scale: about $0–15 per month.
 
-**Groundwork: automatic diagnostics 🔄 (built, not deployed).** The Fly.io + R2 + Neon + Terraform + CI stack is first being used for an opt-in crash and performance reporting pipeline: the desktop app sends scrubbed health reports to an Axum API with an owner-only triage dashboard ([design](superpowers/specs/2026-12-09-auto-diagnostics-design.md), [architecture](../ARCHITECTURE.md#15-automatic-diagnostics)). The code, Terraform, Dockerfile, `fly.toml` and CI are in the repo; it goes live after the owner completes [docs/diagnostics-setup.md](diagnostics-setup.md). Sharing itself is still planned.
+**Groundwork: automatic diagnostics 🔄 (built, not deployed).** The Cloud Run + Cloud Storage + Neon + Terraform + CI stack is first being used for an opt-in crash and performance reporting pipeline: the desktop app sends scrubbed health reports to an Axum API with an owner-only triage dashboard ([design](superpowers/specs/2026-12-09-auto-diagnostics-design.md), [architecture](../ARCHITECTURE.md#15-automatic-diagnostics)). The code, Terraform, Dockerfile and CI are in the repo; it goes live after the setup in [docs/diagnostics-setup.md](diagnostics-setup.md) is done. Sharing itself is still planned.
 
 ## Phase 5: Shorts and launch ⏳
 

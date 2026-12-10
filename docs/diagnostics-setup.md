@@ -1,180 +1,107 @@
-# Diagnostics: owner setup checklist
+# Diagnostics: setup on Google Cloud
 
-The diagnostics pipeline (desktop reports, the ingestion API, the triage dashboard) is built and tested, but **not deployed**. Nothing is created in any cloud until you work through this list. It takes about an hour and costs roughly $0 to $5 a month at friend-group scale (Fly shared-cpu machine; R2 and Neon free tiers).
+The diagnostics pipeline (desktop reports, the ingestion API, the triage dashboard) is built and tested. This page says how it is deployed on Google Cloud and who does what. The exact commands live in [`infra/terraform/README.md`](../infra/terraform/README.md); they are not repeated here.
 
-You will make four accounts or tokens, then provision storage and a database with Terraform, then deploy the API to Fly.io.
+Until the steps below are done, **nothing is deployed**.
 
-Commands are PowerShell. Replace `<app>` with your Fly app name (the default is `cliplite-diagnostics`; Fly app names are global, so if it is taken pick another and edit `app = ...` in `services/diagnostics-api/fly.toml`). The API's public address is then `https://<app>.fly.dev`.
+## What runs where
 
-Install once: [Terraform](https://developer.hashicorp.com/terraform/install), [flyctl](https://fly.io/docs/flyctl/install/) and the [GitHub CLI](https://cli.github.com/) (`gh auth login`).
+| Piece | Where |
+|---|---|
+| API and dashboard | Cloud Run service `cliplite-diagnostics`, us-east4, max 1 / min 0 instances (scales to zero) |
+| Report bundles | Cloud Storage bucket in US-EAST4, objects deleted after 90 days |
+| Metadata (installs, groups, reports) | Neon Postgres, aws-us-east-1, unchanged. Created by hand; it is not in Terraform |
+| Secrets | Secret Manager, 8 secrets: `DATABASE_URL`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `SESSION_KEY`, `REAPER_TOKEN`, `DASHBOARD_GITHUB_USER_IDS`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` |
+| Cleanup of expired data | Cloud Scheduler job, hourly, calls `POST /internal/reap` with a bearer token |
+| Deploys | GitHub Actions, keyless (Workload Identity Federation) |
+| Cost guard | $5 budget with alerts at 50, 90 and 100%, plus a kill switch |
 
-## 1. Cloudflare account and R2 token
+The Cloud Run URL looks like `https://cliplite-diagnostics-<project number>.us-east4.run.app`. Below it is called `<Cloud Run URL>`.
 
-1. Sign up at <https://dash.cloudflare.com/sign-up>. R2 needs a payment method on file, even though the free tier (10 GB) covers this project.
-2. In the sidebar open **Storage & databases, then R2 object storage**, and enable R2 when asked.
-3. Copy your **Account ID** from the R2 overview page (right-hand side).
-4. Create the token Terraform will use: **My Profile, API Tokens, Create Token, Create Custom Token**.
-   - Permissions: **Account**, **Workers R2 Storage**, **Edit**.
-   - Account resources: include your account.
-   - Create it and copy the token value (shown once). Call it the *Terraform R2 token*.
+Expected cost at friend-group scale: a few cents to a dollar or so a month. Cloud Run and Scheduler stay in their free tiers; Secret Manager costs about $0.12 a month (8 secrets, 6 free). The bucket is in us-east4, which is outside Cloud Storage's free tier, but it holds little.
 
-The S3 keys the API itself uses are made in step 6, after the bucket exists.
+## Who does what
 
-## 2. Neon account and API key
+### Controller (Claude, with gcloud, terraform and gh)
 
-1. Sign up at <https://console.neon.tech>. The free plan is enough.
-2. Open **Account settings, API keys, Create new API key**. Name it `cliplite-terraform` and copy the key (shown once).
+Follow the first-time setup in [`infra/terraform/README.md`](../infra/terraform/README.md):
 
-Terraform creates the project, database and role. Do not create them by hand.
+1. Run Terraform in two phases (secrets first, then Cloud Run, Workload Identity, budget and kill switch).
+2. Create the HMAC key for the bucket with gcloud and set all secret values in Secret Manager. Values are piped in, never written to a file, the shell history or Terraform state.
+3. Create the hourly Cloud Scheduler job with gcloud. It is not in Terraform so the `REAPER_TOKEN` stays out of state.
+4. Create the `production` GitHub environment and set the four repository variables (`GCP_PROJECT`, `GCP_REGION`, `GCP_WIF_PROVIDER`, `GCP_DEPLOYER_SA`).
+5. Run the kill-switch dry run (see below).
 
-## 3. Fly.io account and app
+### Owner
 
-1. Sign up at <https://fly.io/app/sign-up> (a card is required) and log in: `fly auth login`.
-2. Create the app. This only reserves the name; nothing runs yet:
-
-   ```powershell
-   fly apps create <app>
-   ```
-
-3. Create a deploy-scoped token for GitHub Actions (it can only deploy this one app, unlike a personal token) and keep it for step 7:
-
-   ```powershell
-   fly tokens create deploy -a <app>
-   ```
-
-## 4. GitHub OAuth app (dashboard sign-in)
-
-1. Go to <https://github.com/settings/developers>, **OAuth Apps, New OAuth App**.
-2. Fill in:
+1. **Create the GitHub OAuth app** (dashboard sign-in) at <https://github.com/settings/developers>, **OAuth Apps, New OAuth App**:
    - Application name: `ClipLite diagnostics`
-   - Homepage URL: `https://<app>.fly.dev`
-   - Authorization callback URL: `https://<app>.fly.dev/auth/callback`
-3. Register it, then **Generate a new client secret**. Copy the Client ID and the secret (shown once).
+   - Homepage URL: `<Cloud Run URL>`
+   - Authorization callback URL: `<Cloud Run URL>/auth/callback`
 
-## 5. Terraform: R2 bucket and Neon database
+   Then **Generate a new client secret** and hand the Client ID and secret to the controller. They are shown once.
+2. **Approve each deploy.** The deploy job runs in the protected `production` environment, so every push to `main` that touches the service waits for your approval in the Actions tab.
+3. **Confirm the budget alert email arrives** at the billing account's contact address.
+4. **Sign in and check** (see Post-deploy checks).
 
-From the repo root:
+## How deploys work
 
-```powershell
-cd infra\terraform
-$env:TF_VAR_cloudflare_api_token  = "<Terraform R2 token from step 1>"
-$env:TF_VAR_cloudflare_account_id = "<Account ID from step 1>"
-$env:TF_VAR_neon_api_key          = "<Neon API key from step 2>"
-terraform init
-terraform plan        # read it: 1 bucket, 1 lifecycle rule, 1 Neon project, 1 role, 1 database
-terraform apply
-```
+- A push to `main` that touches `services/diagnostics-api/`, `crates/cliplite-diag/` or `docs/privacy.md` runs the tests, then the `deploy` job in [`diagnostics-api.yml`](../.github/workflows/diagnostics-api.yml).
+- The job is skipped until the four `GCP_*` repository variables exist.
+- It builds the image, pushes it to Artifact Registry and runs `gcloud run deploy` with the image digest. Database migrations run when the server starts.
+- No key file exists. The job exchanges its GitHub OIDC token for the short-lived token of the `diag-deployer` service account. Google only accepts that token for this repository (pinned by its numeric id), the `main` branch and the `production` environment.
 
-Then collect the values you need for step 6:
+## Configuration the service reads
 
-```powershell
-terraform output r2_endpoint                 # R2_ENDPOINT
-terraform output -raw database_url           # DATABASE_URL (a secret: do not paste it anywhere public)
-```
+Secrets come from Secret Manager; plain values are set in `infra/terraform/run.tf`. See [`services/diagnostics-api/README.md`](../services/diagnostics-api/README.md) for the full table.
 
-Commit the `.terraform.lock.hcl` file that `terraform init` created. Do **not** commit `terraform.tfstate` (it contains the database password; it is git-ignored). Back it up somewhere private.
+| Variable | Notes |
+|---|---|
+| `DATABASE_URL` | Neon direct (not `-pooler`) connection string |
+| `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | Cloud Storage over its S3-compatible API with an HMAC key. The old `R2_*` names still work as aliases |
+| `PUBLIC_BASE_URL` | The Cloud Run URL |
+| `SESSION_KEY`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `DASHBOARD_GITHUB_USER_IDS` | Dashboard sign-in and the numeric-id allowlist |
+| `CLIENT_IP_SOURCE`, `CLIENT_IP_TRUSTED_HOPS` | Where the per-IP rate limit reads the client address. `cloud_run` here |
+| `GLOBAL_CREATES_PER_HOUR` (default 30), `PER_IP_CREATES_PER_HOUR` (default 6) | Rate limits. They live in one instance's memory, which is why max instances is 1 |
+| `REAPER_MODE`, `REAPER_TOKEN` | `external` here: Cloud Scheduler calls `/internal/reap` with the token |
 
-## 6. R2 S3 keys, then `fly secrets set`
+## Desktop build
 
-1. In the Cloudflare dashboard open **R2 object storage, API, Manage API tokens, Create Account API token** (or *Create API token*).
-   - Permission: **Object Read & Write**.
-   - Specify bucket: `cliplite-diagnostics` only.
-   - Create it and copy the **Access Key ID** and **Secret Access Key** (shown once). Ignore the other token values.
-2. Generate the session signing key (at least 32 bytes). With Git Bash or WSL:
-
-   ```bash
-   openssl rand -base64 48
-   ```
-
-   or in PowerShell, using the cryptographic random generator:
-
-   ```powershell
-   $b = New-Object byte[] 48; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); [Convert]::ToBase64String($b)
-   ```
-
-   Don't use `Get-Random` for this: it isn't cryptographically secure, and a guessable key lets someone forge your dashboard login. Rotating this key later signs everyone out.
-3. Set every secret. `--stage` stores them without trying to deploy (there is nothing to deploy to yet):
-
-   ```powershell
-   fly secrets set --stage -a <app> `
-     DATABASE_URL="<terraform output -raw database_url>" `
-     R2_ENDPOINT="<terraform output r2_endpoint>" `
-     R2_BUCKET="cliplite-diagnostics" `
-     R2_ACCESS_KEY_ID="<R2 Access Key ID>" `
-     R2_SECRET_ACCESS_KEY="<R2 Secret Access Key>" `
-     PUBLIC_BASE_URL="https://<app>.fly.dev" `
-     SESSION_KEY="<the openssl output>" `
-     GITHUB_CLIENT_ID="<OAuth Client ID>" `
-     GITHUB_CLIENT_SECRET="<OAuth client secret>"
-   ```
-
-Optional variables the API also reads: `PORT` (default 8080, matches `fly.toml`), `DASHBOARD_DIR` (set in the image) and `TRUST_FLY_CLIENT_IP`. The last one defaults to **on** when running on Fly (the platform sets `FLY_APP_NAME`), which is what you want: the per-IP rate limit then uses the `Fly-Client-IP` header that Fly's proxy overwrites. Leave it unset.
-
-## 7. GitHub Actions secrets
-
-In the repo: **Settings, Secrets and variables, Actions, New repository secret** (or `gh secret set <NAME>`).
-
-| Secret | Value | Used by |
-|---|---|---|
-| `FLY_API_TOKEN` | the deploy token from step 3 | the `deploy` job in `.github/workflows/diagnostics-api.yml`. Until it exists, that job is skipped, not failed. |
-| `CLIPLITE_DIAG_URL` | `https://<app>.fly.dev` | desktop release builds (see below) |
-
-**Protect the deploy with an environment.** The `deploy` job runs in a GitHub environment named `production`. Create it first: **Settings, Environments, New environment**, name `production`, tick **Required reviewers** and add yourself (and optionally restrict **Deployment branches** to `main`). Then store `FLY_API_TOKEN` as an *environment* secret there (or as a repository secret) so only approved runs of that job can read it. Each deploy then waits for your approval. If the environment doesn't exist GitHub creates it with no protection, so do this before adding the token. Note that once the environment requires a reviewer, every push to `main` that touches the service waits for your approval, even before `FLY_API_TOKEN` is set (the job then skips). Also check once that the pinned `superfly/flyctl-actions` commit in `.github/workflows/diagnostics-api.yml` matches the release tag in its comment.
-
-**Desktop build note.** The desktop app reads `CLIPLITE_DIAG_URL` at compile time (`option_env!`). An empty or missing value means this build never uploads anything and consent is moot, so a build made without it is a normal ClipLite with the feature switched off. The endpoint is fixed per build and is not a secret (it is the public API address). There is no release workflow in this repo yet, so for now a local installer build sets it by hand:
+The desktop app reads `CLIPLITE_DIAG_URL` at compile time. An empty value means the build never uploads anything, so a build without it is a normal ClipLite with the feature off. The URL is the public API address, not a secret. There is no release workflow yet, so a local installer build sets it by hand:
 
 ```powershell
-$env:CLIPLITE_DIAG_URL = "https://<app>.fly.dev"
+$env:CLIPLITE_DIAG_URL = "<Cloud Run URL>"
 $env:CLIPLITE_GIT_SHA  = (git rev-parse --short HEAD)    # shown in reports
 cd apps\desktop
 npm run bundle
 ```
 
-When a release workflow is added, it should pass `CLIPLITE_DIAG_URL: ${{ secrets.CLIPLITE_DIAG_URL }}` and `CLIPLITE_GIT_SHA: ${{ github.sha }}` to the build step.
-
-## 8. Your numeric GitHub id
-
-The dashboard only admits GitHub accounts on an allowlist of numeric ids. If the list is empty, nobody can sign in.
-
-```powershell
-gh api user --jq .id
-fly secrets set --stage -a <app> DASHBOARD_GITHUB_USER_IDS="<that number>"
-```
-
-Several people: comma-separated, `123,456`. The allowlist is read at startup, so a change applies after the machine restarts; `fly secrets set` (without `--stage`) restarts it for you.
-
-## 9. Deploy and log in
-
-From the repo root:
-
-```powershell
-fly deploy --config services/diagnostics-api/fly.toml --dockerfile services/diagnostics-api/Dockerfile --remote-only
-```
-
-(The context must be the repo root; see the `Dockerfile` header.) The first deploy builds the Rust server and the dashboard on Fly's builder and takes several minutes. Database migrations run when the server starts. This first deploy is also the first real Docker build of the image: if it fails with something like `docs/privacy.md: No such file`, the `.dockerignore` allowlist needs adjusting. After this, every merge to `main` that touches the service deploys automatically (when `FLY_API_TOKEN` is set).
-
-Then open `https://<app>.fly.dev/login` and sign in with GitHub.
+When a release workflow is added, it should pass both variables to the build step.
 
 ## Post-deploy checks
 
-1. **Health:** `curl https://<app>.fly.dev/healthz` returns `ok` (HTTP 200). `fly status -a <app>` shows one machine, passing check.
-2. **Login:** `https://<app>.fly.dev/login` shows the privacy notice and a GitHub button; signing in with your account reaches the (empty) Groups view. Sign in with a different GitHub account (a private window) and confirm it is rejected.
-3. **A real report:** build the desktop app with `CLIPLITE_DIAG_URL` as above, accept the consent screen, then **Settings, Diagnostics, Send a report now**. It should appear on the dashboard within a minute. Download the bundle and check that it contains no Windows user name, machine name or audio device names.
-4. **R2 enforces the signed content length** (open item from the API work). The API signs `content-length` into the upload URL so a client cannot upload a bigger file than it declared. The local stand-in rejects a mismatch; whether R2 does is not yet proven. The repo's S3 smoke test asserts exactly this (a body longer than the signed length must be refused). Run it against R2 with a *temporary* R2 token that has **Admin Read & Write** (it creates and deletes a throwaway bucket), then delete that token:
+1. **Health:** `curl <Cloud Run URL>/health` returns `ok` (HTTP 200). (`/healthz` also exists, but Cloud Run's front end reserves paths ending in `z`, so it never reaches the service from outside.) The first call after idle can take a few seconds (cold start).
+2. **Login:** `<Cloud Run URL>/login` shows the privacy notice and a GitHub button. Your account reaches the (empty) Groups view; a different GitHub account (private window) is rejected.
+3. **A real report:** build the desktop app with `CLIPLITE_DIAG_URL`, accept the consent screen, then **Settings, Diagnostics, Send a report now**. It should appear on the dashboard within a minute. Download the bundle and check that it has no Windows user name, machine name or audio device names.
+4. **Upload size is enforced.** The API signs `content-length` into the upload URL so a client cannot upload more than it declared. Whether Cloud Storage's S3 interface enforces that is not yet proven. The repo's S3 smoke test (`cargo test --test s3_smoke`, in `services/diagnostics-api`) asserts it: a longer body must be refused. Run it against the real bucket with the `diag-storage` HMAC key (it has `objectAdmin` on the bucket, which is enough: with `S3_TEST_BUCKET` set the test creates no bucket and deletes only its own `smoke-<uuid>/` objects). Pipe the values from Secret Manager so they are never printed:
 
-   ```powershell
-   cd services\diagnostics-api
-   $env:S3_TEST_ENDPOINT   = "<terraform output r2_endpoint>"
-   $env:S3_TEST_ACCESS_KEY = "<temporary admin key id>"
-   $env:S3_TEST_SECRET_KEY = "<temporary admin secret>"
-   cargo test --test s3_smoke -- --nocapture
+   ```bash
+   cd services/diagnostics-api
+   S3_TEST_ENDPOINT=https://storage.googleapis.com    S3_TEST_BUCKET="$(terraform -chdir=../../infra/terraform output -raw bucket)"    S3_TEST_ACCESS_KEY="$(gcloud secrets versions access latest --secret S3_ACCESS_KEY_ID --project "$P")"    S3_TEST_SECRET_KEY="$(gcloud secrets versions access latest --secret S3_SECRET_ACCESS_KEY --project "$P")"    cargo test --test s3_smoke
    ```
 
-   If it fails at "a body longer than the signed length was accepted", R2 is not enforcing the length. In that case the API's own size checks on `complete` (HEAD of the object) are the backstop; tell the maintainer before relying on the 5 MB cap at upload time.
-5. **Retention:** `terraform plan` shows no changes, and in the R2 bucket's **Settings, Object lifecycle rules** there is a rule deleting objects 90 days after upload.
+   If it fails, the API's own size check on `complete` is the backstop; tell the maintainer before relying on the 5 MB cap at upload time.
+5. **Reaper:** run the scheduler job once (`gcloud scheduler jobs run diag-reap`) and look for a 2xx on `/internal/reap` in the service's request log. 401 or 404 means the header was dropped or the service has no `REAPER_TOKEN`.
+6. **Retention:** `terraform plan` shows no changes, and the bucket has a lifecycle rule deleting objects after 90 days.
 
-## Costs and cleanup
+## The kill switch
 
-- Fly: one `shared-cpu-1x` with 512 MB, always on (about $3 to $4 a month).
-- R2: free up to 10 GB, no egress fees. Neon: free plan.
-- To tear everything down: `fly apps destroy <app>`, then `terraform destroy` in `infra/terraform` (the bucket must be empty first).
+If actual cost for the month reaches the $5 budget, the `budget-killswitch` function detaches billing from this dedicated project, which stops everything in it until billing is linked again by hand. It acts on that one project only.
+
+It is not instant: billing data lags by hours, so spend can overshoot before it fires.
+
+It ships in **dry-run** mode: it logs what it would do and changes nothing. The controller tests it by publishing a fake budget message and reading the function log (see "The kill switch" in the Terraform README). **Arm it only after the dry-run log is clean.** If the log shows `PermissionDenied`, leave it in dry-run until that is fixed. Once armed, never publish a test message at or over the budget: it would really detach billing.
+
+## Cleanup
+
+`terraform destroy` removes the project's resources (empty the bucket first; the Terraform README's Troubleshooting section covers the Cloud Run deletion protection). The Neon project is separate; delete it in the Neon console.

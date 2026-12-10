@@ -1,5 +1,10 @@
-# Copy to terraform.tfvars (git-ignored) or export TF_VAR_* instead.
-# Prefer environment variables for the two secrets:
-#   $env:TF_VAR_cloudflare_api_token = "..."
-#   $env:TF_VAR_neon_api_key         = "..."
-cloudflare_account_id = "0123456789abcdef0123456789abcdef"
+# Copy to terraform.tfvars (git-ignored), or pass -var / TF_VAR_* instead.
+# Nothing here is secret, but keep real ids out of the repository anyway.
+project_id      = "cliplite-diag-xxxxxx"
+billing_account = "000000-000000-000000"
+
+# Optional:
+# region          = "us-east4"
+# budget_usd      = 5
+# alert_email     = "you@example.com"
+# public_base_url = "https://diagnostics.example.com"

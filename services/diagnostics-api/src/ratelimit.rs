@@ -1,6 +1,6 @@
 //! In-memory token buckets: per install id, per client IP (IPv6 by /64) and a global
-//! ceiling on creates. State lives in the process, which is fine for a single Fly machine
-//! (a restart refills every bucket). Each map holds at most [`MAX_KEYS`] buckets.
+//! ceiling on creates. State lives in the process, which is fine for a single instance
+//! (a restart or scale-to-zero refills every bucket). Each map holds at most [`MAX_KEYS`] buckets.
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -12,8 +12,13 @@ use uuid::Uuid;
 
 /// Most buckets one limiter keeps in memory.
 pub const MAX_KEYS: usize = 100_000;
-/// Creates accepted per hour across all clients.
-pub const GLOBAL_CREATES_PER_HOUR: u32 = 600;
+/// Creates accepted per hour across all clients (default of `GLOBAL_CREATES_PER_HOUR`).
+pub const GLOBAL_CREATES_PER_HOUR: u32 = 30;
+/// Creates one client IP may make per hour (default of `PER_IP_CREATES_PER_HOUR`), so a
+/// single client cannot use up the global ceiling.
+pub const PER_IP_CREATES_PER_HOUR: u32 = 6;
+/// `POST /internal/reap` calls per client IP per hour.
+pub const REAP_PER_IP_PER_HOUR: u32 = 10;
 
 /// The per-IP limiter key: an IPv4 address, or the /64 of an IPv6 address (one
 /// subscriber usually gets a whole /64). IPv4-mapped IPv6 counts as IPv4.
@@ -132,21 +137,51 @@ pub struct RateLimiter {
     pub per_install: TokenBuckets<Uuid>,
     /// Keyed by [`ip_key`].
     pub per_ip: TokenBuckets<String>,
+    /// Creates per client IP (on top of `per_ip`), keyed by [`ip_key`].
+    pub per_ip_create: TokenBuckets<String>,
     /// Creates across all clients.
     pub global_create: TokenBuckets<()>,
+    /// `POST /internal/reap` per client IP, separate from `per_ip`.
+    pub per_ip_reap: TokenBuckets<String>,
 }
 
 impl RateLimiter {
-    /// With the default global create ceiling ([`GLOBAL_CREATES_PER_HOUR`]).
+    /// With the default create limits ([`PER_IP_CREATES_PER_HOUR`], [`GLOBAL_CREATES_PER_HOUR`])
+    /// and reap limit ([`REAP_PER_IP_PER_HOUR`]).
     pub fn new(per_install_per_hour: u32, per_ip_per_hour: u32) -> Self {
-        Self::with_global(per_install_per_hour, per_ip_per_hour, GLOBAL_CREATES_PER_HOUR)
+        Self::with_limits(
+            per_install_per_hour,
+            per_ip_per_hour,
+            PER_IP_CREATES_PER_HOUR,
+            GLOBAL_CREATES_PER_HOUR,
+            REAP_PER_IP_PER_HOUR,
+        )
     }
 
+    /// A global create ceiling with no separate per-IP create limit (it equals the ceiling).
     pub fn with_global(per_install_per_hour: u32, per_ip_per_hour: u32, creates_per_hour: u32) -> Self {
+        Self::with_limits(
+            per_install_per_hour,
+            per_ip_per_hour,
+            creates_per_hour,
+            creates_per_hour,
+            REAP_PER_IP_PER_HOUR,
+        )
+    }
+
+    pub fn with_limits(
+        per_install_per_hour: u32,
+        per_ip_per_hour: u32,
+        per_ip_creates_per_hour: u32,
+        global_creates_per_hour: u32,
+        reap_per_ip_per_hour: u32,
+    ) -> Self {
         RateLimiter {
             per_install: TokenBuckets::new(per_install_per_hour),
             per_ip: TokenBuckets::new(per_ip_per_hour),
-            global_create: TokenBuckets::new(creates_per_hour),
+            per_ip_create: TokenBuckets::new(per_ip_creates_per_hour),
+            global_create: TokenBuckets::new(global_creates_per_hour),
+            per_ip_reap: TokenBuckets::new(reap_per_ip_per_hour),
         }
     }
 
@@ -154,7 +189,9 @@ impl RateLimiter {
         let now = Instant::now();
         self.per_install.prune(now);
         self.per_ip.prune(now);
+        self.per_ip_create.prune(now);
         self.global_create.prune(now);
+        self.per_ip_reap.prune(now);
     }
 }
 
@@ -265,13 +302,26 @@ mod tests {
     }
 
     #[test]
-    fn global_create_ceiling_is_600_an_hour() {
+    fn a_client_ip_can_take_only_its_share_of_creates() {
+        assert_eq!(PER_IP_CREATES_PER_HOUR, 6);
+        let l = RateLimiter::new(30, 120);
+        let t0 = Instant::now();
+        let ip = "203.0.113.7".to_string();
+        for _ in 0..PER_IP_CREATES_PER_HOUR {
+            l.per_ip_create.check_at(&ip, t0).unwrap();
+        }
+        assert!(l.per_ip_create.check_at(&ip, t0).is_err());
+        assert!(l.per_ip_create.check_at(&"203.0.113.8".to_string(), t0).is_ok());
+    }
+
+    #[test]
+    fn global_create_ceiling_defaults_to_30_an_hour() {
         let l = RateLimiter::new(30, 120);
         let t0 = Instant::now();
         for _ in 0..GLOBAL_CREATES_PER_HOUR {
             l.global_create.check_at(&(), t0).unwrap();
         }
-        assert_eq!(GLOBAL_CREATES_PER_HOUR, 600);
+        assert_eq!(GLOBAL_CREATES_PER_HOUR, 30);
         assert!(l.global_create.check_at(&(), t0).is_err());
     }
 }

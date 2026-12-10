@@ -1,30 +1,75 @@
-variable "cloudflare_api_token" {
+variable "project_id" {
   type        = string
-  description = "Cloudflare API token that may edit R2 on the account (permission: Workers R2 Storage, Edit)."
-  sensitive   = true
+  description = "The dedicated GCP project for the diagnostics backend (it must already exist and be linked to billing)."
 }
 
-variable "cloudflare_account_id" {
+variable "billing_account" {
   type        = string
-  description = "Cloudflare account id (dashboard sidebar, or the R2 overview page)."
+  description = "Billing account id (XXXXXX-XXXXXX-XXXXXX) that pays for the project; the budget is created on it."
+
+  validation {
+    condition     = can(regex("^[0-9A-F]{6}-[0-9A-F]{6}-[0-9A-F]{6}$", var.billing_account))
+    error_message = "billing_account must look like 000000-000000-000000 (no \"billingAccounts/\" prefix)."
+  }
 }
 
-variable "neon_api_key" {
+variable "region" {
   type        = string
-  description = "Neon API key (Account settings, API keys)."
-  sensitive   = true
+  description = "Region for Cloud Run, the bucket, Artifact Registry and the kill switch. us-east4 is close to Neon's aws-us-east-1."
+  default     = "us-east4"
 }
 
-variable "r2_bucket_name" {
+variable "github_repository_id" {
   type        = string
-  description = "Name of the R2 bucket that holds report bundles."
+  description = "Immutable numeric id of the GitHub repository allowed to deploy (OIDC claim repository_id; ElvisOkereke/ClipLite). Ids survive renames and are never reused, unlike owner/name."
+  default     = "1226809013"
+}
+
+variable "github_repository_owner_id" {
+  type        = string
+  description = "Immutable numeric id of the repository owner (OIDC claim repository_owner_id)."
+  default     = "57872669"
+}
+
+variable "budget_usd" {
+  type        = number
+  description = "Monthly budget. When actual cost reaches it, the kill switch detaches billing from the project. Interpreted in the billing account's currency."
+  default     = 5
+
+  validation {
+    condition     = var.budget_usd >= 1 && floor(var.budget_usd) == var.budget_usd
+    error_message = "budget_usd must be a whole number, at least 1."
+  }
+}
+
+variable "alert_email" {
+  type        = string
+  description = "Extra address for budget alert emails (50/90/100%). Empty: only the billing account's admins and users get them."
+  default     = ""
+}
+
+variable "service_name" {
+  type        = string
+  description = "Cloud Run service name (the deploy workflow uses the same name)."
   default     = "cliplite-diagnostics"
 }
 
-variable "r2_location" {
+variable "image" {
   type        = string
-  description = "R2 location hint (honored only when the bucket is first created). enam is closest to the Fly iad region."
-  default     = "enam"
+  description = "Container image for the first apply only. CI deploys the real image with `gcloud run deploy`, and Terraform ignores later image changes."
+  default     = "us-docker.pkg.dev/cloudrun/container/hello"
+}
+
+variable "bucket_name" {
+  type        = string
+  description = "Bucket for report bundles. Empty: <project_id>-diag-bundles."
+  default     = ""
+}
+
+variable "public_base_url" {
+  type        = string
+  description = "PUBLIC_BASE_URL of the service. Empty: the default run.app URL (https://<service>-<project number>.<region>.run.app)."
+  default     = ""
 }
 
 variable "bundle_retention_days" {
@@ -33,26 +78,19 @@ variable "bundle_retention_days" {
   default     = 90
 }
 
-variable "neon_region_id" {
-  type        = string
-  description = "Neon region. aws-us-east-2 is close to the Fly iad region."
-  default     = "aws-us-east-2"
-}
-
-variable "neon_pg_version" {
+variable "global_creates_per_hour" {
   type        = number
-  description = "Postgres major version for the Neon project."
-  default     = 16
+  description = "GLOBAL_CREATES_PER_HOUR: new reports accepted per hour across all clients. The server refuses to start unless it is at least 5 x PER_IP_CREATES_PER_HOUR (default 6)."
+  default     = 30
+
+  validation {
+    condition     = var.global_creates_per_hour >= 30 && floor(var.global_creates_per_hour) == var.global_creates_per_hour
+    error_message = "global_creates_per_hour must be a whole number, at least 30 (5 x the server's default PER_IP_CREATES_PER_HOUR of 6)."
+  }
 }
 
-variable "neon_role_name" {
-  type        = string
-  description = "Role the API connects as (it owns the database and runs the migrations)."
-  default     = "cliplite_api"
-}
-
-variable "neon_database_name" {
-  type        = string
-  description = "Database the API uses."
-  default     = "cliplite_diagnostics"
+variable "killswitch_dry_run" {
+  type        = bool
+  description = "When true the kill switch only logs what it would do. Set false only after the dry-run test passes (infra/terraform/README.md, section The kill switch)."
+  default     = true
 }

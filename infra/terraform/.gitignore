@@ -1,4 +1,4 @@
-# Terraform state can contain secrets (the Neon role password): never commit it.
+# Terraform state can hold resource details: never commit it.
 *.tfstate
 *.tfstate.*
 crash.log
@@ -6,5 +6,7 @@ crash.*.log
 .terraform/
 *.tfvars
 *.tfvars.json
+# The kill-switch zip that archive_file builds.
+.build/
 # Keep the example and the provider lock file.
 !terraform.tfvars.example

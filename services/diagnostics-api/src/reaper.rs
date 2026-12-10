@@ -1,4 +1,5 @@
-//! Background clean-up, run hourly:
+//! Clean-up, run hourly in-process (`REAPER_MODE=internal`) or on demand through
+//! `POST /internal/reap` (`external`, see [`crate::routes::internal`]):
 //! - pending reports older than 24 h (uploads never completed) and their objects
 //! - bucket objects older than 24 h that no completed report references (abandoned or
 //!   repeated uploads, leftovers of a failed delete)
@@ -14,7 +15,7 @@ use sqlx::Row;
 use crate::grouping::refresh_counts;
 use crate::{AppState, PENDING_TTL_HOURS};
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ReapStats {
     pub pending_reports: u64,
     pub expired_reports: u64,

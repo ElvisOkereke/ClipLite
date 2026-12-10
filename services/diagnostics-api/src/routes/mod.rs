@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod dashboard_api;
 pub mod ingest;
+pub mod internal;
 pub mod static_files;
 
 use std::time::Duration;
@@ -20,6 +21,7 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
+use crate::config::ReaperMode;
 use crate::dashboard::{check_csrf, Session};
 use crate::error::AppError;
 use crate::AppState;
@@ -47,12 +49,19 @@ pub fn router(state: AppState) -> Router {
         .layer(timeout(COMPLETE_TIMEOUT));
     let rest = Router::new()
         .route("/healthz", get(healthz))
+        // Alias: Cloud Run's front end reserves paths ending in `z`, so external checks use this.
+        .route("/health", get(healthz))
         .route(cliplite_diag::PATH_REPORTS, post(ingest::create_report))
         .route(cliplite_diag::PATH_SEEN_AGAIN, post(ingest::seen_again))
         .route("/v1/installs/{id}", delete(ingest::delete_install))
         .layer(timeout(REQUEST_TIMEOUT));
     let mut app = complete.merge(rest).merge(dashboard(&state));
-    // Served over HTTPS (Fly terminates TLS): browsers must never fall back to HTTP.
+    // Only with `REAPER_MODE=external` and a token: otherwise the path does not exist
+    // (404 for every method). One pass lists and deletes objects, so it gets the longer timeout.
+    if state.reaper_mode == ReaperMode::External && state.reaper_token.is_some() {
+        app = app.merge(Router::new().route("/internal/reap", post(internal::reap)).layer(timeout(COMPLETE_TIMEOUT)));
+    }
+    // Served over HTTPS (the platform terminates TLS): browsers must never fall back to HTTP.
     if state.dashboard.public_base_url.scheme() == "https" {
         app = app.layer(SetResponseHeaderLayer::overriding(
             header::STRICT_TRANSPORT_SECURITY,

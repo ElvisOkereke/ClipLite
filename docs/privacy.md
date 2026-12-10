@@ -39,7 +39,7 @@ A report is a zip file of at most 5 MB:
 
 Before a report leaves your PC, ClipLite replaces your user name, home folder (including the short `C:\Users\NAME~1` form), PC name and audio device names with placeholders like `<user>`, `<home>`, `<machine>` and `<mic-1>`. Email addresses and IP addresses are masked too. The server checks every report again for anything that looks like a user folder, an email or an IP address and removes it.
 
-Like any internet service, the server sees your IP address when a report arrives. It uses it only to limit abuse (rate limits) and does not store it with reports.
+Like any internet service, the server sees your IP address when a report arrives. It uses it only to limit abuse (rate limits) and does not store it with reports. Google's front end necessarily handles the IP address in transit to route the request, and the hosting platform's per-request logs, which would otherwise record it, are excluded from storage.
 
 ## Why
 
@@ -47,7 +47,7 @@ Only to find and fix problems in ClipLite: to see which hardware, drivers and se
 
 ## How it is sent and kept
 
-- Reports go over an encrypted connection (HTTPS) to ClipLite's diagnostics server. The files are kept in private storage that only the developer can read after signing in.
+- Reports go over an encrypted connection (HTTPS) to ClipLite's diagnostics server. The files are kept in private storage (Google Cloud Storage, US region) that only the developer can read after signing in.
 - If you're offline, reports wait on your PC (at most 20 reports or 50 MB, oldest dropped first) in the `reports` folder of ClipLite's data folder (`%USERPROFILE%\.cliplite\reports`). Use **Open reports folder** to see them.
 - If the same problem happens again within 24 hours, ClipLite only sends a small "seen again" count instead of another full report.
 

@@ -1,10 +1,25 @@
-//! Install rows: registration and bearer verification.
+//! The connection pool settings, install rows: registration and bearer verification.
 
+use std::time::Duration;
+
+use sqlx::postgres::PgPoolOptions;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::auth::constant_time_eq;
 use crate::error::{AppError, AppResult};
+
+/// Pool settings for a serverless Postgres (Neon) behind a scale-to-zero service: no
+/// connection is kept warm, and idle ones close within a minute so the database compute
+/// can suspend. The longest lifetime is well under Neon's connection recycling.
+pub fn pool_options() -> PgPoolOptions {
+    PgPoolOptions::new()
+        .max_connections(10)
+        .min_connections(0)
+        .idle_timeout(Duration::from_secs(60))
+        .max_lifetime(Duration::from_secs(30 * 60))
+        .acquire_timeout(Duration::from_secs(10))
+}
 
 /// An install as stored.
 #[derive(Debug, Clone)]
@@ -78,4 +93,19 @@ pub async fn is_deleted_secret(conn: &mut PgConnection, secret_hash: &str) -> sq
         .bind(secret_hash)
         .fetch_one(conn)
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pool_lets_a_serverless_database_suspend() {
+        let o = pool_options();
+        assert_eq!(o.get_min_connections(), 0, "nothing is kept warm");
+        assert_eq!(o.get_idle_timeout(), Some(Duration::from_secs(60)), "idle connections close within 60 s");
+        assert_eq!(o.get_max_lifetime(), Some(Duration::from_secs(30 * 60)));
+        assert_eq!(o.get_acquire_timeout(), Duration::from_secs(10));
+        assert_eq!(o.get_max_connections(), 10);
+    }
 }

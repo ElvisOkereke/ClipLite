@@ -543,10 +543,10 @@ scrubbed bundle (zip: manifest, health, logs, settings, clip timing; ≤ 5 MB)
 local queue (≤ 20 reports / 50 MB, backoff, 24 h de-dup)   queue.rs
         │   only with consent; background task, never on the UI thread
         ▼
-HTTPS ──► services/diagnostics-api  (Axum on Fly.io)
+HTTPS ──► services/diagnostics-api  (Axum on Cloud Run)
         │      POST /v1/reports → presigned PUT (content-length signed) → complete
         │      server-side re-redaction, rule-based grouping by fingerprint
-        ├──► Cloudflare R2   bundles, deleted after 90 days (lifecycle rule)
+        ├──► Cloud Storage   bundles, deleted after 90 days (lifecycle rule)
         └──► Neon Postgres   installs, groups, reports metadata (kept 1 year)
                    │
                    ▼
@@ -556,5 +556,5 @@ owner-only dashboard (React + Vite, served by the same app; GitHub OAuth allowli
 - **Shared contract:** `crates/cliplite-diag` holds the report schema, API types, scrubber, fingerprint and clip-timing analysis. It has no `windows` dependency, so the server and the desktop app compile the same code.
 - **Privacy:** nothing is sent without consent; no video, screenshots or audio ever leave the machine; the user name (all spellings), home path, machine name, audio device names, emails and IPs are scrubbed on the client and again on the server. Policy text: [docs/privacy.md](docs/privacy.md), also served at `/privacy`.
 - **Service layout:** `services/diagnostics-api` is its own Cargo workspace (excluded from the root workspace). Its Docker build context is the repo root because of the path dependency and the embedded `docs/privacy.md`.
-- **Infrastructure:** `infra/terraform` manages the R2 bucket (with its lifecycle rule) and the Neon project, database and role. The Fly app is `services/diagnostics-api/fly.toml` (one always-on shared-cpu machine, `/healthz` check). CI (`.github/workflows/diagnostics-api.yml`, `terraform.yml`) tests the service, validates the Terraform, and deploys to Fly on `main` only when the `FLY_API_TOKEN` secret exists.
-- **Secrets:** only in Fly secrets and GitHub Actions secrets; the desktop client embeds none (the build-time `CLIPLITE_DIAG_URL` is the public API address).
+- **Infrastructure:** `infra/terraform` manages a dedicated Google Cloud project: the Cloud Run service `cliplite-diagnostics` (us-east4, max 1 / min 0 instances), the bucket (with its 90-day lifecycle rule), Secret Manager, Workload Identity Federation for deploys, and a $5 budget with a kill switch that detaches billing. An hourly Cloud Scheduler job calls `POST /internal/reap`. Postgres stays on Neon, created by hand. CI (`.github/workflows/diagnostics-api.yml`, `terraform.yml`) tests the service, validates the Terraform, and deploys to Cloud Run on `main` through the protected `production` environment once the `GCP_*` repository variables exist. Setup: [docs/diagnostics-setup.md](docs/diagnostics-setup.md).
+- **Secrets:** only in Secret Manager (deploys use keyless federation, so GitHub holds no cloud secret); the desktop client embeds none (the build-time `CLIPLITE_DIAG_URL` is the public API address).

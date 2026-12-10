@@ -1,73 +1,174 @@
-# ---------------------------------------------------------------------------
-# Cloudflare R2: report bundles
-# ---------------------------------------------------------------------------
+# ClipLite diagnostics backend on Google Cloud. One dedicated project; the
+# budget kill switch (budget.tf) detaches billing from it when the budget is hit.
+#
+# Secrets: Terraform creates the Secret Manager secrets EMPTY and never reads or
+# writes their values, so nothing secret lands in state. The values, the GCS
+# HMAC key and the Cloud Scheduler reaper job (its header carries REAPER_TOKEN)
+# are created out-of-band with gcloud; see README.md.
 
-resource "cloudflare_r2_bucket" "diagnostics" {
-  account_id = var.cloudflare_account_id
-  name       = var.r2_bucket_name
-  location   = var.r2_location
+data "google_project" "this" {
+  project_id = var.project_id
 }
 
-# Retention: bundles are deleted 90 days after upload (spec goal 12); orphaned
-# multipart uploads are cleaned up after a day. Metadata lives in Postgres and
-# is pruned by the API's reaper.
-resource "cloudflare_r2_bucket_lifecycle" "diagnostics" {
-  account_id  = var.cloudflare_account_id
-  bucket_name = cloudflare_r2_bucket.diagnostics.name
+locals {
+  bucket_name = var.bucket_name != "" ? var.bucket_name : "${var.project_id}-diag-bundles"
 
-  rules = [
-    {
-      id      = "expire-bundles"
-      enabled = true
+  # Cloud Run's deterministic default URL.
+  public_base_url = var.public_base_url != "" ? var.public_base_url : "https://${var.service_name}-${data.google_project.this.number}.${var.region}.run.app"
 
-      # Empty prefix = the whole bucket, so abandoned uploads/ objects expire too,
-      # not just finished reports/.
-      conditions = {
-        prefix = ""
-      }
+  services = toset([
+    "artifactregistry.googleapis.com",
+    "billingbudgets.googleapis.com",
+    "cloudbilling.googleapis.com",
+    "cloudbuild.googleapis.com",
+    "cloudfunctions.googleapis.com",
+    "cloudresourcemanager.googleapis.com",
+    "cloudscheduler.googleapis.com",
+    "eventarc.googleapis.com",
+    "iam.googleapis.com",
+    "iamcredentials.googleapis.com",
+    "logging.googleapis.com",
+    "monitoring.googleapis.com",
+    "pubsub.googleapis.com",
+    "run.googleapis.com",
+    "secretmanager.googleapis.com",
+    "storage.googleapis.com",
+    "sts.googleapis.com",
+  ])
+}
 
-      delete_objects_transition = {
-        condition = {
-          type    = "Age"
-          max_age = var.bundle_retention_days * 24 * 60 * 60
-        }
-      }
+resource "google_project_service" "enabled" {
+  for_each = local.services
 
-      abort_multipart_uploads_transition = {
-        condition = {
-          type    = "Age"
-          max_age = 24 * 60 * 60
-        }
-      }
+  project = var.project_id
+  service = each.value
+
+  # Destroying this configuration must not switch APIs off underneath anything else.
+  disable_on_destroy = false
+}
+
+# ---------------------------------------------------------------------------
+# Artifact Registry: the service image
+# ---------------------------------------------------------------------------
+
+resource "google_artifact_registry_repository" "cliplite" {
+  project       = var.project_id
+  location      = var.region
+  repository_id = "cliplite"
+  format        = "DOCKER"
+  description   = "ClipLite diagnostics API images (pushed by GitHub Actions)."
+
+  # Stay inside the free 0.5 GB: keep only the newest few images.
+  cleanup_policy_dry_run = false
+  cleanup_policies {
+    id     = "keep-recent"
+    action = "KEEP"
+    most_recent_versions {
+      keep_count = 5
     }
-  ]
-}
+  }
+  cleanup_policies {
+    id     = "delete-old"
+    action = "DELETE"
+    condition {
+      tag_state  = "ANY"
+      older_than = "604800s" # 7 days; the KEEP rule wins for the newest 5
+    }
+  }
 
-# No CORS configuration on purpose. Uploads are presigned PUTs sent by the desktop
-# app's native HTTP client, which sends no Origin header and does no preflight.
-# Dashboard downloads are plain navigations to a presigned GET, not fetch() calls.
-# Browsers never make a cross-origin request to the bucket, so CORS would only
-# widen the surface. Add a cloudflare_r2_bucket_cors resource if that changes.
+  depends_on = [google_project_service.enabled]
+}
 
 # ---------------------------------------------------------------------------
-# Neon: Postgres for report and group metadata
+# Cloud Storage: report bundles (S3-compatible XML API with an HMAC key)
 # ---------------------------------------------------------------------------
 
-resource "neon_project" "diagnostics" {
-  name       = "cliplite-diagnostics"
-  region_id  = var.neon_region_id
-  pg_version = var.neon_pg_version
+resource "google_storage_bucket" "bundles" {
+  project  = var.project_id
+  name     = local.bucket_name
+  location = upper(var.region)
+
+  uniform_bucket_level_access = true
+  public_access_prevention    = "enforced"
+  force_destroy               = false
+
+  # A deleted bundle is gone at once: no billed soft-delete copies.
+  soft_delete_policy {
+    retention_duration_seconds = 0
+  }
+
+  # Retention: bundles (and abandoned uploads/) expire 90 days after upload.
+  lifecycle_rule {
+    condition {
+      age = var.bundle_retention_days
+    }
+    action {
+      type = "Delete"
+    }
+  }
+
+  lifecycle_rule {
+    condition {
+      age = 1
+    }
+    action {
+      type = "AbortIncompleteMultipartUpload"
+    }
+  }
+
+  # No CORS on purpose: uploads are presigned PUTs from the desktop app's native
+  # HTTP client (no Origin, no preflight) and downloads are plain navigations.
+
+  depends_on = [google_project_service.enabled]
 }
 
-resource "neon_role" "api" {
-  project_id = neon_project.diagnostics.id
-  branch_id  = neon_project.diagnostics.default_branch_id
-  name       = var.neon_role_name
+# The identity behind the HMAC key the API signs S3 requests with. Its only role
+# anywhere is objectAdmin on this one bucket.
+resource "google_service_account" "storage" {
+  project      = var.project_id
+  account_id   = "diag-storage"
+  display_name = "ClipLite diagnostics: bucket access (HMAC key owner)"
+
+  depends_on = [google_project_service.enabled]
 }
 
-resource "neon_database" "diagnostics" {
-  project_id = neon_project.diagnostics.id
-  branch_id  = neon_project.diagnostics.default_branch_id
-  name       = var.neon_database_name
-  owner_name = neon_role.api.name
+resource "google_storage_bucket_iam_member" "storage_object_admin" {
+  bucket = google_storage_bucket.bundles.name
+  role   = "roles/storage.objectAdmin"
+  member = google_service_account.storage.member
+}
+
+# The HMAC key itself is NOT a Terraform resource: google_storage_hmac_key would
+# keep the secret in state. It is created with `gcloud storage hmac create` and
+# piped straight into the S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY secrets.
+
+# ---------------------------------------------------------------------------
+# Secret Manager: created empty; values are added with gcloud from a pipe
+# ---------------------------------------------------------------------------
+
+locals {
+  # Secret id = the env var name the service reads.
+  secret_ids = toset([
+    "DATABASE_URL",
+    "SESSION_KEY",
+    "GITHUB_CLIENT_ID",
+    "GITHUB_CLIENT_SECRET",
+    "S3_ACCESS_KEY_ID",
+    "S3_SECRET_ACCESS_KEY",
+    "REAPER_TOKEN",
+    "DASHBOARD_GITHUB_USER_IDS",
+  ])
+}
+
+resource "google_secret_manager_secret" "app" {
+  for_each = local.secret_ids
+
+  project   = var.project_id
+  secret_id = each.value
+
+  replication {
+    auto {}
+  }
+
+  depends_on = [google_project_service.enabled]
 }

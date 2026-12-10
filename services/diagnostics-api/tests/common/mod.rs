@@ -27,12 +27,12 @@ pub struct TestApp {
 }
 
 /// An app over the in-memory fake; `tune` adjusts the state. Tests trust `Fly-Client-IP`
-/// (as if behind Fly's proxy) unless `tune` turns it off.
+/// (as if behind Fly's proxy) unless `tune` changes the source.
 pub fn app_custom(db: PgPool, tune: impl FnOnce(&mut AppState)) -> TestApp {
     let storage = Arc::new(MemoryStorage::new());
     let mut state = AppState::new(db, storage.clone());
     state.limiter = Arc::new(RateLimiter::with_global(1000, 1000, 1000));
-    state.trust_fly_client_ip = true;
+    state.client_ip_source = cliplite_diagnostics_api::config::ClientIpSource::Fly;
     tune(&mut state);
     TestApp { router: cliplite_diagnostics_api::router(state.clone()), storage, state }
 }
