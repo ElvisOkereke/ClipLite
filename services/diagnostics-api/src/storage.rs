@@ -86,6 +86,23 @@ fn list_date(v: Option<&str>) -> DateTime<Utc> {
     v.and_then(|v| DateTime::parse_from_rfc3339(v).ok()).map_or(DateTime::<Utc>::UNIX_EPOCH, |d| d.with_timezone(&Utc))
 }
 
+/// The XML namespace S3 (and MinIO) put on a ListObjectsV2 response; rusty-s3 requires it.
+const S3_LIST_NAMESPACE: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
+/// Google Cloud Storage's XML API returns the same layout under its own namespace.
+const GCS_LIST_NAMESPACE: &str = "http://doc.s3.amazonaws.com/2006-03-01";
+
+/// Parse a ListObjectsV2 response from S3, MinIO or GCS. GCS's namespace (which it
+/// writes in single quotes) is swapped for S3's first. Only the first occurrence is
+/// replaced: the root element's `xmlns` comes before any object key.
+fn parse_list(text: &str) -> anyhow::Result<rusty_s3::actions::ListObjectsV2Response> {
+    let text = if text.contains(GCS_LIST_NAMESPACE) {
+        std::borrow::Cow::Owned(text.replacen(GCS_LIST_NAMESPACE, S3_LIST_NAMESPACE, 1))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    rusty_s3::actions::ListObjectsV2::parse_response(&text).map_err(|e| anyhow!("{e}"))
+}
+
 fn status_error(what: &str, status: reqwest::StatusCode) -> anyhow::Error {
     anyhow!("{what}: bucket returned HTTP {status}")
 }
@@ -177,8 +194,7 @@ impl Storage for S3Storage {
                 return Err(status_error("LIST objects", resp.status()));
             }
             let text = resp.text().await.map_err(|e| anyhow!("LIST objects: {}", e.without_url()))?;
-            let parsed = rusty_s3::actions::ListObjectsV2::parse_response(&text)
-                .map_err(|e| anyhow!("LIST objects: unreadable response: {e}"))?;
+            let parsed = parse_list(&text).map_err(|e| anyhow!("LIST objects: unreadable response: {e}"))?;
             for c in parsed.contents {
                 let last_modified = list_date(c.last_modified.as_deref());
                 out.push(ObjectInfo { key: c.key, size: c.size.unwrap_or(0), last_modified });
@@ -315,6 +331,35 @@ impl Storage for MemoryStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shape Google Cloud Storage's XML API returns for `list-type=2`: S3's
+    /// layout, but under GCS's own namespace in single quotes, plus GCS-only elements.
+    /// Captured from a real bucket (bucket name shortened).
+    const GCS_LIST: &str = r#"<?xml version='1.0' encoding='UTF-8'?><ListBucketResult xmlns='http://doc.s3.amazonaws.com/2006-03-01'><Name>b</Name><Prefix>pending/</Prefix><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><Contents><Key>pending/ns-probe.txt</Key><Generation>1796939479266887</Generation><MetaGeneration>1</MetaGeneration><LastModified>2026-12-10T21:51:19.272Z</LastModified><ETag>"9dd4e461268c8034f5c8564e155c67a6"</ETag><Size>1</Size></Contents></ListBucketResult>"#;
+
+    #[test]
+    fn parses_a_gcs_list_response() {
+        let parsed = parse_list(GCS_LIST).expect("GCS list parses");
+        assert_eq!(parsed.contents.len(), 1);
+        assert_eq!(parsed.contents[0].key, "pending/ns-probe.txt");
+        assert_eq!(parsed.contents[0].size, Some(1));
+        assert_eq!(parsed.next_continuation_token, None);
+    }
+
+    #[test]
+    fn parses_a_truncated_gcs_list_with_a_continuation_token() {
+        let page = GCS_LIST.replace(
+            "<IsTruncated>false</IsTruncated>",
+            "<IsTruncated>true</IsTruncated><NextContinuationToken>tok</NextContinuationToken>",
+        );
+        assert_eq!(parse_list(&page).expect("parses").next_continuation_token.as_deref(), Some("tok"));
+    }
+
+    #[test]
+    fn parses_an_s3_list_response_unchanged() {
+        let s3 = GCS_LIST.replace(GCS_LIST_NAMESPACE, S3_LIST_NAMESPACE);
+        assert_eq!(parse_list(&s3).expect("S3 list parses").contents[0].key, "pending/ns-probe.txt");
+    }
 
     #[test]
     fn unparsable_dates_fall_back_to_the_epoch() {
