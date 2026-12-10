@@ -2,7 +2,9 @@
   "bundle": {
     "resources": {
       "bin/*": "bin/",
-      "../../../target/release/cliplite-recorder.exe": "cliplite-recorder.exe"
+      "../../../target/release/cliplite-recorder.exe": "cliplite-recorder.exe",
+      "../../../LICENSE": "LICENSE.txt",
+      "../../../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md"
     }
   }
 }
