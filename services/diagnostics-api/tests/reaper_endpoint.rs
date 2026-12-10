@@ -9,7 +9,7 @@ use cliplite_diagnostics_api::config::{ClientIpSource, ReaperMode};
 use cliplite_diagnostics_api::RateLimiter;
 use common::*;
 
-const TOKEN: &str = "reaper-token-0123456789";
+const TOKEN: &str = "reaper-token-0123456789-abcdefghij";
 
 fn reap_req(token: Option<&str>) -> Request<Body> {
     let mut b = Request::builder().method("POST").uri("/internal/reap").header("fly-client-ip", "203.0.113.7");
@@ -70,10 +70,48 @@ async fn in_internal_mode_the_route_is_404_even_with_the_right_token() {
 }
 
 #[tokio::test]
-async fn only_post_is_routed() {
+async fn a_disabled_route_does_not_exist_for_any_method() {
+    for t in [
+        external(lazy_pool(), None),
+        app_custom(lazy_pool(), |s| {
+            s.reaper_mode = ReaperMode::Internal;
+            s.reaper_token = Some(Arc::from(TOKEN));
+        }),
+    ] {
+        for m in ["GET", "POST", "PUT", "DELETE"] {
+            let r = Request::builder().method(m).uri("/internal/reap").body(Body::empty()).unwrap();
+            assert_eq!(send(&t.router, r).await.0, StatusCode::NOT_FOUND, "{m}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_overlapping_pass_is_409_and_does_not_run() {
     let t = external(lazy_pool(), Some(TOKEN));
-    let get = Request::builder().method("GET").uri("/internal/reap").body(Body::empty()).unwrap();
-    assert_eq!(send(&t.router, get).await.0, StatusCode::METHOD_NOT_ALLOWED);
+    t.state.reap_running.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (st, v, _) = send(&t.router, reap_req(Some(TOKEN))).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    // The running pass still owns the flag.
+    assert!(t.state.reap_running.load(std::sync::atomic::Ordering::SeqCst));
+    // A wrong token is still 401, not 409: the guard sits behind authentication.
+    assert_eq!(send(&t.router, reap_req(Some("bad"))).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn reap_has_its_own_per_ip_limiter() {
+    // Spending the ingest per-IP budget does not touch the reap budget.
+    let t = app_custom(lazy_pool(), |s| {
+        s.reaper_mode = ReaperMode::External;
+        s.reaper_token = Some(Arc::from(TOKEN));
+        s.limiter = Arc::new(RateLimiter::with_limits(1000, 1, 1000, 1000, 3));
+    });
+    t.state.limiter.per_ip.check(&"203.0.113.7".to_string()).unwrap();
+    assert!(t.state.limiter.per_ip.check(&"203.0.113.7".to_string()).is_err());
+    for _ in 0..3 {
+        assert_eq!(send(&t.router, reap_req(Some("bad"))).await.0, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(send(&t.router, reap_req(Some("bad"))).await.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(cliplite_diagnostics_api::REAP_PER_IP_PER_HOUR, 10);
 }
 
 #[tokio::test]
@@ -81,7 +119,7 @@ async fn it_is_limited_per_ip_but_not_per_install() {
     let t = app_custom(lazy_pool(), |s| {
         s.reaper_mode = ReaperMode::External;
         s.reaper_token = Some(Arc::from(TOKEN));
-        s.limiter = Arc::new(RateLimiter::with_global(1, 2, 1000));
+        s.limiter = Arc::new(RateLimiter::with_limits(1000, 1000, 1000, 1000, 2));
     });
     assert_eq!(send(&t.router, reap_req(Some("bad"))).await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(send(&t.router, reap_req(Some("bad"))).await.0, StatusCode::UNAUTHORIZED);
@@ -103,7 +141,7 @@ async fn the_client_ip_source_applies_to_the_reap_limit() {
         s.client_ip_source = ClientIpSource::CloudRun;
         s.reaper_mode = ReaperMode::External;
         s.reaper_token = Some(Arc::from(TOKEN));
-        s.limiter = Arc::new(RateLimiter::with_global(1, 1, 1000));
+        s.limiter = Arc::new(RateLimiter::with_limits(1000, 1000, 1000, 1000, 1));
     });
     let with_xff = |xff: &str| {
         Request::builder()
@@ -137,5 +175,8 @@ mod with_db {
         assert_eq!(v["expired_reports"], 0);
         assert_eq!(v["empty_groups"], 0);
         assert_eq!(t.storage.keys(), vec!["uploads/x/new-orphan.zip".to_string()]);
+        assert!(!t.state.reap_running.load(std::sync::atomic::Ordering::SeqCst), "the guard is released");
+        // A second pass right after is fine.
+        assert_eq!(send(&t.router, reap_req(Some(TOKEN))).await.0, StatusCode::OK);
     }
 }

@@ -21,7 +21,7 @@ All settings come from the environment; a bad or missing required one stops star
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `DATABASE_URL` | required | Postgres connection string. The pool keeps no idle connections beyond 60 s (so a serverless Postgres such as Neon can suspend), recycles them after 30 min and waits at most 10 s for one. |
+| `DATABASE_URL` | required | Postgres connection string. With Neon, use the **direct** (unpooled) connection string, not the `-pooler` one: migrations take advisory locks, which a transaction-mode pooler does not support. The pool keeps no idle connections beyond 60 s (so a serverless Postgres such as Neon can suspend), recycles them after 30 min and waits at most 10 s for one. |
 | `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | required | S3-compatible storage (R2, GCS interoperability, MinIO). The old `R2_ENDPOINT`, `R2_BUCKET`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` still work as aliases; `S3_*` wins when both are set. |
 | `PUBLIC_BASE_URL` | required | Public http(s) URL of the service (OAuth callback, HSTS when https). |
 | `SESSION_KEY` | required | At least 32 bytes; signs dashboard sessions. |
@@ -30,18 +30,22 @@ All settings come from the environment; a bad or missing required one stops star
 | `DASHBOARD_DIR` | `dashboard/dist` | The built dashboard. |
 | `PORT` | `8080` | Listen port (Cloud Run sets it). |
 | `CLIENT_IP_SOURCE` | see below | `peer`, `fly` or `cloud_run`: where the per-IP rate limit gets the client address. |
+| `CLIENT_IP_TRUSTED_HOPS` | `1` | With `cloud_run`: which `X-Forwarded-For` entry from the right is the client; whole number, at least 1. |
 | `TRUST_FLY_CLIENT_IP` | unset | Legacy: `true` means `CLIENT_IP_SOURCE=fly`. |
-| `GLOBAL_CREATES_PER_HOUR` | `30` | New reports accepted per hour across all clients; whole number, at least 1. |
+| `GLOBAL_CREATES_PER_HOUR` | `30` | New reports accepted per hour across all clients; whole number, at least 1. Must be at least 5 times `PER_IP_CREATES_PER_HOUR`, or startup fails. |
+| `PER_IP_CREATES_PER_HOUR` | `6` | New reports one client IP may create per hour (on top of the general per-IP limit), so one client cannot use up the global ceiling; whole number, at least 1. |
 | `REAPER_MODE` | `internal` | `internal` runs the clean-up hourly in the process; `external` disables that loop and enables `POST /internal/reap`. |
-| `REAPER_TOKEN` | unset | Bearer token for `POST /internal/reap`. |
+| `REAPER_TOKEN` | unset | Bearer token for `POST /internal/reap`; at least 32 characters, and required (startup fails without it) when `REAPER_MODE=external`. |
+
+**Limits are per instance.** Every rate limiter (per install, per IP, the global create ceiling) lives in the memory of one process and resets on restart or scale-to-zero. The "all clients" guarantee of `GLOBAL_CREATES_PER_HOUR` therefore holds only with a **maximum of one instance** (Cloud Run `max-instances=1`); with N instances the effective ceiling is up to N times higher.
 
 **Client IP.** When `CLIENT_IP_SOURCE` is unset it is resolved in this order: legacy `TRUST_FLY_CLIENT_IP=true` gives `fly`; `K_SERVICE` set (Cloud Run) gives `cloud_run`; `FLY_APP_NAME` set gives `fly`; otherwise `peer`.
 
 - `peer` uses the TCP peer address and ignores every forwarding header.
 - `fly` uses `Fly-Client-IP`.
-- `cloud_run` uses the **last** parsable entry of `X-Forwarded-For`. Google's front end appends the address it saw, so earlier entries are client-supplied and are never used. A missing or unparsable header falls back to the peer address.
+- `cloud_run` uses the `CLIENT_IP_TRUSTED_HOPS`-th entry of `X-Forwarded-For` counting from the right. Each trusted proxy appends the address it saw, so entries further left are client-supplied and are never used; the count never skips past an unparsable entry. If that entry is missing or not an IP, the peer address is used. Direct Cloud Run (`run.app`) means hops=1; behind an external load balancer or CDN means hops=2 (`client-supplied..., client, lb`).
 
-**External reaper.** Cloud Run instances scale to zero, so an in-process hourly loop would not run. With `REAPER_MODE=external` and `REAPER_TOKEN` set, a scheduler calls `POST /internal/reap` with `Authorization: Bearer <REAPER_TOKEN>`. It runs one clean-up pass and returns the counts as JSON (`pending_reports`, `expired_reports`, `orphan_objects`, `empty_groups`). A wrong or missing token gets 401 (compared in constant time), and the route answers 404 when the mode is `internal` or no token is set. It is rate limited per client IP, not per install.
+**External reaper.** Cloud Run instances scale to zero, so an in-process hourly loop would not run. With `REAPER_MODE=external` and `REAPER_TOKEN` set, a scheduler calls `POST /internal/reap` with `Authorization: Bearer <REAPER_TOKEN>`. It runs one clean-up pass and returns the counts as JSON (`pending_reports`, `expired_reports`, `orphan_objects`, `empty_groups`). A wrong or missing token gets 401 (compared in constant time). The route is only registered when the mode is `external` and a token is set; otherwise every method on the path answers 404. It has its own per-IP limit (10 per hour, separate from the ingest limiter), and a pass that starts while another is still running gets 409.
 
 ### Tests
 

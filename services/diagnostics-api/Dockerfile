@@ -37,7 +37,7 @@ COPY --from=server /src/services/diagnostics-api/target/release/cliplite-diagnos
 COPY --from=dashboard /dashboard/dist /srv/dashboard
 
 # Secrets and connection settings (DATABASE_URL, S3_*, SESSION_KEY, ...) come from the
-# environment at run time (fly secrets); none are baked into the image.
+# environment at run time (the platform's secret store); none are baked into the image.
 ENV DASHBOARD_DIR=/srv/dashboard \
     PORT=8080 \
     RUST_LOG=info

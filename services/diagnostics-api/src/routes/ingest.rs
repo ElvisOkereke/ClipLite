@@ -41,6 +41,10 @@ fn limit_install(state: &AppState, id: Uuid) -> AppResult<()> {
     state.limiter.per_install.check(&id).map_err(AppError::rate_limited)
 }
 
+fn limit_ip_create(state: &AppState, ip: &str) -> AppResult<()> {
+    state.limiter.per_ip_create.check(&ip.to_string()).map_err(AppError::rate_limited)
+}
+
 fn limit_global_create(state: &AppState) -> AppResult<()> {
     state.limiter.global_create.check(&()).map_err(AppError::rate_limited)
 }
@@ -147,6 +151,8 @@ pub async fn create_report(
     // Only after the secret is verified, so a stranger cannot spend this install's budget
     // (on 429 the transaction rolls back, including a first registration).
     limit_install(&state, install_id)?;
+    // The per-IP share first, so a client over its own limit never spends the global ceiling.
+    limit_ip_create(&state, &ip)?;
     limit_global_create(&state)?;
     let group_id = upsert_group(&mut tx, fp_version, &fingerprint, &title(&title_inputs)).await?;
     sqlx::query(

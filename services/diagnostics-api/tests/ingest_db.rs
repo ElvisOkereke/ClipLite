@@ -765,3 +765,23 @@ async fn delete_keeps_the_title_of_a_group_others_still_report(db: PgPool) {
     let after: String = sqlx::query_scalar("SELECT title FROM groups").fetch_one(&db).await.unwrap();
     assert_eq!(after, title);
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn one_ip_cannot_take_more_than_its_share_of_creates(db: PgPool) {
+    let t = app_custom(db, |s| {
+        s.limiter = Arc::new(cliplite_diagnostics_api::RateLimiter::with_limits(1000, 1000, 6, 1000, 10));
+    });
+    for _ in 0..6 {
+        let i = Install::new();
+        create(&t, &i, 1000).await;
+    }
+    let i = Install::new();
+    let body = create_body(&manifest(&i.id), 1000, &i.hash());
+    let (st, v, h) = send(&t.router, req("POST", PATH_REPORTS, Some(&i.secret), Some(body.clone()))).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    assert!(h.contains_key("retry-after"));
+    // Another client (and the global ceiling) is unaffected.
+    let mut other = req("POST", PATH_REPORTS, Some(&i.secret), Some(body));
+    other.headers_mut().insert("fly-client-ip", "203.0.113.99".parse().unwrap());
+    assert_eq!(send(&t.router, other).await.0, StatusCode::OK);
+}

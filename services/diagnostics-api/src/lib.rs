@@ -26,7 +26,7 @@ use axum::Router;
 use sqlx::PgPool;
 use tokio::sync::Semaphore;
 
-pub use ratelimit::RateLimiter;
+pub use ratelimit::{RateLimiter, PER_IP_CREATES_PER_HOUR, REAP_PER_IP_PER_HOUR};
 pub use storage::Storage;
 
 /// Largest accepted `manifest` (serialized JSON).
@@ -54,10 +54,15 @@ pub struct AppState {
     pub limiter: Arc<RateLimiter>,
     /// Where the per-IP limiter reads the client address from (`CLIENT_IP_SOURCE`).
     pub client_ip_source: config::ClientIpSource,
+    /// With `CloudRun`: which `X-Forwarded-For` entry from the right is the client
+    /// (`CLIENT_IP_TRUSTED_HOPS`, at least 1).
+    pub client_ip_hops: usize,
     /// `REAPER_MODE`: with `External`, `POST /internal/reap` runs a pass.
     pub reaper_mode: config::ReaperMode,
     /// `REAPER_TOKEN`; the reap endpoint answers 404 while it is unset.
     pub reaper_token: Option<Arc<str>>,
+    /// Set while a reap pass runs, so passes never overlap.
+    pub reap_running: Arc<std::sync::atomic::AtomicBool>,
     /// Bounds concurrent bundle downloads and scans in `complete`.
     pub scan_permits: Arc<Semaphore>,
     pub scan_wait: std::time::Duration,
@@ -72,8 +77,10 @@ impl AppState {
             storage,
             limiter: Arc::new(RateLimiter::new(PER_INSTALL_PER_HOUR, PER_IP_PER_HOUR)),
             client_ip_source: config::ClientIpSource::Peer,
+            client_ip_hops: 1,
             reaper_mode: config::ReaperMode::Internal,
             reaper_token: None,
+            reap_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             scan_permits: Arc::new(Semaphore::new(SCAN_PERMITS)),
             scan_wait: SCAN_WAIT,
             dashboard: Arc::new(dashboard::Dashboard::disabled()),
@@ -81,8 +88,8 @@ impl AppState {
     }
 }
 
-/// A listener on `addr` (normally `[::]:PORT`) with `IPV6_V6ONLY` off: IPv6 peers (Fly's
-/// proxy on `fdaa::/16`) and IPv4 peers (as IPv4-mapped addresses) both reach the app,
+/// A listener on `addr` (normally `[::]:PORT`) with `IPV6_V6ONLY` off: IPv6 peers (e.g. a
+/// platform proxy on a private IPv6 network) and IPv4 peers (as IPv4-mapped addresses) both reach the app,
 /// with their real address as the peer.
 pub fn dual_stack_listener(addr: std::net::SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
     use socket2::{Domain, Socket, Type};

@@ -21,6 +21,7 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
+use crate::config::ReaperMode;
 use crate::dashboard::{check_csrf, Session};
 use crate::error::AppError;
 use crate::AppState;
@@ -52,9 +53,12 @@ pub fn router(state: AppState) -> Router {
         .route(cliplite_diag::PATH_SEEN_AGAIN, post(ingest::seen_again))
         .route("/v1/installs/{id}", delete(ingest::delete_install))
         .layer(timeout(REQUEST_TIMEOUT));
-    // One reaper pass lists and deletes objects, so it gets the longer timeout.
-    let reap = Router::new().route("/internal/reap", post(internal::reap)).layer(timeout(COMPLETE_TIMEOUT));
-    let mut app = complete.merge(rest).merge(reap).merge(dashboard(&state));
+    let mut app = complete.merge(rest).merge(dashboard(&state));
+    // Only with `REAPER_MODE=external` and a token: otherwise the path does not exist
+    // (404 for every method). One pass lists and deletes objects, so it gets the longer timeout.
+    if state.reaper_mode == ReaperMode::External && state.reaper_token.is_some() {
+        app = app.merge(Router::new().route("/internal/reap", post(internal::reap)).layer(timeout(COMPLETE_TIMEOUT)));
+    }
     // Served over HTTPS (the platform terminates TLS): browsers must never fall back to HTTP.
     if state.dashboard.public_base_url.scheme() == "https" {
         app = app.layer(SetResponseHeaderLayer::overriding(

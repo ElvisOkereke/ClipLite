@@ -4,9 +4,11 @@
 //! `PUBLIC_BASE_URL`, `SESSION_KEY`, `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`.
 //! Optional: `DASHBOARD_GITHUB_USER_IDS` (empty or unset means nobody may use the
 //! dashboard), `DASHBOARD_DIR` (default `dashboard/dist`), `PORT` (default 8080),
-//! `CLIENT_IP_SOURCE`, `TRUST_FLY_CLIENT_IP`, `GLOBAL_CREATES_PER_HOUR` (default 30),
-//! `REAPER_MODE` (`internal` default, or `external`) and `REAPER_TOKEN`. Startup fails
-//! with a list of every missing or invalid variable.
+//! `CLIENT_IP_SOURCE`, `CLIENT_IP_TRUSTED_HOPS` (default 1), `TRUST_FLY_CLIENT_IP`,
+//! `GLOBAL_CREATES_PER_HOUR` (default 30), `PER_IP_CREATES_PER_HOUR` (default 6),
+//! `REAPER_MODE` (`internal` default, or `external`) and `REAPER_TOKEN` (at least 32
+//! characters, required with `external`). Startup fails with a list of every missing or
+//! invalid variable.
 //!
 //! `CLIENT_IP_SOURCE` (`peer`, `fly` or `cloud_run`) decides where the per-IP rate limit
 //! gets the client address; see [`client_ip_source`] for how it is resolved when unset.
@@ -39,6 +41,14 @@ pub const DEFAULT_DASHBOARD_DIR: &str = "dashboard/dist";
 
 /// Default for `GLOBAL_CREATES_PER_HOUR`.
 pub const DEFAULT_GLOBAL_CREATES_PER_HOUR: u32 = crate::ratelimit::GLOBAL_CREATES_PER_HOUR;
+/// Default for `PER_IP_CREATES_PER_HOUR`.
+pub const DEFAULT_PER_IP_CREATES_PER_HOUR: u32 = crate::ratelimit::PER_IP_CREATES_PER_HOUR;
+
+/// The global create ceiling must be at least this many times the per-IP one.
+pub const MIN_GLOBAL_TO_PER_IP_RATIO: u32 = 5;
+
+/// Shortest accepted `REAPER_TOKEN` when the external reaper is on.
+pub const MIN_REAPER_TOKEN_LEN: usize = 32;
 
 /// Shortest accepted `SESSION_KEY` (bytes).
 pub const MIN_SESSION_KEY_LEN: usize = 32;
@@ -60,8 +70,12 @@ pub struct Config {
     pub dashboard_dir: String,
     pub port: u16,
     pub client_ip_source: ClientIpSource,
+    /// With `CloudRun`: the Nth `X-Forwarded-For` entry from the right is the client.
+    pub client_ip_trusted_hops: u32,
     /// Creates accepted per hour across all clients (`GLOBAL_CREATES_PER_HOUR`).
     pub global_creates_per_hour: u32,
+    /// Creates accepted per hour from one client IP (`PER_IP_CREATES_PER_HOUR`).
+    pub per_ip_creates_per_hour: u32,
     pub reaper_mode: ReaperMode,
     /// Bearer token for `POST /internal/reap`; unset disables the endpoint.
     pub reaper_token: Option<String>,
@@ -163,16 +177,26 @@ impl Config {
             problems.push(e);
             ClientIpSource::Peer
         });
-        let global_creates_per_hour = match trimmed("GLOBAL_CREATES_PER_HOUR") {
-            None => DEFAULT_GLOBAL_CREATES_PER_HOUR,
+        let mut positive = |k: &str, default: u32| match trimmed(k) {
+            None => default,
             Some(v) => match v.parse::<u32>() {
                 Ok(n) if n >= 1 => n,
                 _ => {
-                    problems.push("GLOBAL_CREATES_PER_HOUR must be a whole number, at least 1".into());
-                    DEFAULT_GLOBAL_CREATES_PER_HOUR
+                    problems.push(format!("{k} must be a whole number, at least 1"));
+                    default
                 }
             },
         };
+        let client_ip_trusted_hops = positive("CLIENT_IP_TRUSTED_HOPS", 1);
+        let global_creates_per_hour = positive("GLOBAL_CREATES_PER_HOUR", DEFAULT_GLOBAL_CREATES_PER_HOUR);
+        let per_ip_creates_per_hour = positive("PER_IP_CREATES_PER_HOUR", DEFAULT_PER_IP_CREATES_PER_HOUR);
+        if u64::from(global_creates_per_hour)
+            < u64::from(MIN_GLOBAL_TO_PER_IP_RATIO) * u64::from(per_ip_creates_per_hour)
+        {
+            problems.push(format!(
+                "GLOBAL_CREATES_PER_HOUR must be at least {MIN_GLOBAL_TO_PER_IP_RATIO} times PER_IP_CREATES_PER_HOUR"
+            ));
+        }
         let reaper_mode = match trimmed("REAPER_MODE").map(|v| v.to_ascii_lowercase()).as_deref() {
             None | Some("internal") => ReaperMode::Internal,
             Some("external") => ReaperMode::External,
@@ -182,6 +206,15 @@ impl Config {
             }
         };
         let reaper_token = trimmed("REAPER_TOKEN");
+        if reaper_mode == ReaperMode::External {
+            match &reaper_token {
+                None => problems.push("REAPER_TOKEN is required when REAPER_MODE=external".into()),
+                Some(t) if t.len() < MIN_REAPER_TOKEN_LEN => {
+                    problems.push(format!("REAPER_TOKEN must be at least {MIN_REAPER_TOKEN_LEN} characters"))
+                }
+                Some(_) => {}
+            }
+        }
         if !problems.is_empty() {
             return Err(ConfigError(problems));
         }
@@ -199,7 +232,9 @@ impl Config {
             dashboard_dir,
             port,
             client_ip_source,
+            client_ip_trusted_hops,
             global_creates_per_hour,
+            per_ip_creates_per_hour,
             reaper_mode,
             reaper_token,
         })
@@ -245,6 +280,16 @@ pub fn client_ip_source(
     })
 }
 
+/// A startup warning when the service runs on Cloud Run (`K_SERVICE` set) but the client
+/// address would not come from `X-Forwarded-For`: every client would then share the
+/// proxy's rate-limit key (peer) or be trusted on a header Google does not set (fly).
+pub fn source_warning(k_service: Option<&str>, source: ClientIpSource) -> Option<&'static str> {
+    let on_cloud_run = k_service.is_some_and(|v| !v.trim().is_empty());
+    (on_cloud_run && source != ClientIpSource::CloudRun).then_some(
+        "K_SERVICE is set (Cloud Run) but CLIENT_IP_SOURCE is not cloud_run: per-IP rate limits will not key on the real client address",
+    )
+}
+
 /// Never prints secrets.
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -262,7 +307,9 @@ impl fmt::Debug for Config {
             .field("dashboard_dir", &self.dashboard_dir)
             .field("port", &self.port)
             .field("client_ip_source", &self.client_ip_source)
+            .field("client_ip_trusted_hops", &self.client_ip_trusted_hops)
             .field("global_creates_per_hour", &self.global_creates_per_hour)
+            .field("per_ip_creates_per_hour", &self.per_ip_creates_per_hour)
             .field("reaper_mode", &self.reaper_mode)
             .field("reaper_token", &self.reaper_token.as_ref().map(|_| "<redacted>"))
             .finish()
@@ -364,17 +411,76 @@ mod tests {
     #[test]
     fn reaper_mode_and_token() {
         let mut m = full();
+        let tok = "t".repeat(32);
         m.insert("REAPER_MODE", "external".into());
-        m.insert("REAPER_TOKEN", "  tok-123 ".into());
+        m.insert("REAPER_TOKEN", format!("  {tok} "));
         let c = load(&m).unwrap();
         assert_eq!(c.reaper_mode, ReaperMode::External);
-        assert_eq!(c.reaper_token.as_deref(), Some("tok-123"));
+        assert_eq!(c.reaper_token.as_deref(), Some(tok.as_str()));
         m.insert("REAPER_MODE", "Internal".into());
         m.insert("REAPER_TOKEN", "".into());
         let c = load(&m).unwrap();
         assert_eq!((c.reaper_mode, c.reaper_token), (ReaperMode::Internal, None));
         m.insert("REAPER_MODE", "cron".into());
         assert!(load(&m).unwrap_err().to_string().contains("REAPER_MODE"));
+    }
+
+    #[test]
+    fn external_reaper_needs_a_long_token() {
+        let mut m = full();
+        m.insert("REAPER_MODE", "external".into());
+        let e = load(&m).unwrap_err().to_string();
+        assert!(e.contains("REAPER_TOKEN"), "missing: {e}");
+        m.insert("REAPER_TOKEN", "t".repeat(31));
+        let e = load(&m).unwrap_err().to_string();
+        assert!(e.contains("REAPER_TOKEN") && e.contains("32"), "short: {e}");
+        m.insert("REAPER_TOKEN", "t".repeat(32));
+        assert!(load(&m).is_ok());
+        // Internal mode does not need one (the endpoint does not exist).
+        let mut m = full();
+        m.insert("REAPER_MODE", "internal".into());
+        assert!(load(&m).is_ok());
+    }
+
+    #[test]
+    fn trusted_hops_default_to_one_and_must_be_positive() {
+        let mut m = full();
+        assert_eq!(load(&m).unwrap().client_ip_trusted_hops, 1);
+        m.insert("CLIENT_IP_TRUSTED_HOPS", "2".into());
+        assert_eq!(load(&m).unwrap().client_ip_trusted_hops, 2);
+        for bad in ["0", "-1", "two", "1.5"] {
+            m.insert("CLIENT_IP_TRUSTED_HOPS", bad.into());
+            assert!(load(&m).unwrap_err().to_string().contains("CLIENT_IP_TRUSTED_HOPS"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn per_ip_creates_are_configurable_and_the_global_ceiling_must_cover_five_ips() {
+        let mut m = full();
+        let c = load(&m).unwrap();
+        assert_eq!((c.per_ip_creates_per_hour, c.global_creates_per_hour), (6, 30));
+        m.insert("PER_IP_CREATES_PER_HOUR", "2".into());
+        assert_eq!(load(&m).unwrap().per_ip_creates_per_hour, 2);
+        for bad in ["0", "x", "-2"] {
+            m.insert("PER_IP_CREATES_PER_HOUR", bad.into());
+            assert!(load(&m).unwrap_err().to_string().contains("PER_IP_CREATES_PER_HOUR"), "{bad}");
+        }
+        // global >= 5 * per-IP, so one client can never take the whole ceiling.
+        m.insert("PER_IP_CREATES_PER_HOUR", "7".into());
+        let e = load(&m).unwrap_err().to_string();
+        assert!(e.contains("GLOBAL_CREATES_PER_HOUR") && e.contains("PER_IP_CREATES_PER_HOUR"), "{e}");
+        m.insert("GLOBAL_CREATES_PER_HOUR", "35".into());
+        assert!(load(&m).is_ok());
+    }
+
+    #[test]
+    fn warns_when_cloud_run_is_not_using_the_cloud_run_source() {
+        use ClientIpSource::*;
+        assert!(source_warning(Some("svc"), Peer).is_some());
+        assert!(source_warning(Some("svc"), Fly).is_some());
+        assert!(source_warning(Some("svc"), CloudRun).is_none());
+        assert!(source_warning(None, Peer).is_none());
+        assert!(source_warning(Some(" "), Peer).is_none());
     }
 
     #[test]
