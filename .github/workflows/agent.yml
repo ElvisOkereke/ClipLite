@@ -131,6 +131,9 @@ jobs:
       outcome: ${{ steps.collect.outputs.outcome }}
       reason: ${{ steps.collect.outputs.reason }}
       cost_json: ${{ steps.collect.outputs.cost_json }}
+      # From the runner's own step outcome, not from files the agent could rewrite. A
+      # missing cost is charged the run cap unless this is 'false'.
+      agent_ran: ${{ steps.claude.outcome == 'success' || steps.claude.outcome == 'failure' || steps.claude.outcome == 'cancelled' }}
       checks: ${{ steps.checks.outputs.checks }}
       notes_b64: ${{ steps.handoff.outputs.notes_b64 }}
       patch_sha256: ${{ steps.handoff.outputs.patch_sha256 }}
@@ -254,6 +257,7 @@ jobs:
       # no user settings).
       # The agent's output goes to a file and is never printed (it may quote evidence).
       - name: Run Claude Code
+        id: claude
         env:
           ANTHROPIC_BASE_URL: http://127.0.0.1:8787
           ANTHROPIC_AUTH_TOKEN: dummy
@@ -320,13 +324,16 @@ jobs:
           set -euo pipefail
           T="$RUNNER_TEMP"
           git add -A
-          git diff --cached --binary --no-renames --full-index "$GITHUB_SHA" > "$T/agent-run/patch.diff"
+          # Text diff only: binary files show up as "Binary files ... differ", which the
+          # guard (here and in publish) rejects.
+          git diff --cached --no-renames --full-index --no-ext-diff --no-textconv "$GITHUB_SHA" > "$T/agent-run/patch.diff"
           if [ ! -s "$T/agent-run/patch.diff" ]; then echo "no changes"; exit 1; fi
+          # RAW notes (length cap only): leak checks run before any escaping.
           node "$T/trusted/compose.mjs" notes --in "$T/agent-out/notes.md" --out "$T/agent-run/notes.md"
           rc=0
           node "$T/trusted/guard.mjs" --patch "$T/agent-run/patch.diff" --label "$LABEL" \
             --evidence "$T/agent-in/evidence.json" --text "$T/agent-run/notes.md" \
-            --out "$T/agent-run/guard.json" || rc=$?
+            --public-rev "$GITHUB_SHA" --out "$T/agent-run/guard.json" || rc=$?
           if [ "$rc" -ne 0 ]; then
             leaks=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).leaks' "$T/agent-run/guard.json" 2>/dev/null || echo 0)
             if [ "$leaks" != "0" ]; then echo leak_detected > "$T/agent-run/reason"; else echo guard_rejected > "$T/agent-run/reason"; fi
@@ -465,8 +472,18 @@ jobs:
           fi
           echo "ok=true" >> "$GITHUB_OUTPUT"
 
-      - name: Fetch evidence for the leak check
+      # Shape check on the raw patch, fail closed: no binary, rename/copy, symlink or
+      # submodule modes, .git* paths, mismatched names or unexpected lines.
+      - name: Precheck patch
+        id: precheck
         if: steps.receive.outputs.ok == 'true'
+        run: |
+          echo guard_rejected > "$RUNNER_TEMP/reason"
+          node "$RUNNER_TEMP/trusted/guard.mjs" precheck --patch "$RUNNER_TEMP/patch.diff"
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch evidence for the leak check
+        if: steps.precheck.outputs.ok == 'true'
         env:
           AGENT_EVIDENCE_TOKEN: ${{ secrets.AGENT_EVIDENCE_TOKEN }}
           DIAG_API_URL: ${{ vars.DIAG_API_URL || 'https://cliplite-diagnostics-259831913953.us-east4.run.app' }}
@@ -474,11 +491,13 @@ jobs:
           echo evidence_unavailable > "$RUNNER_TEMP/reason"
           node "$RUNNER_TEMP/trusted/api.mjs" evidence --issue "$ISSUE" --out "$RUNNER_TEMP/evidence.json"
 
-      # The PR body is built from structured data; the agent's notes are sanitised and
-      # leak-checked with the patch before anything is published.
-      - name: Build PR body and guard
+      # Apply to the clean checkout (persist-credentials: false; no hooks or filters run),
+      # then judge git's own view of the index, not our parse of the patch text. The PR body
+      # is built from structured data. The leak check covers the added lines, the RAW agent
+      # notes (before escaping) and the final body (decoded the way GitHub renders it).
+      - name: Apply, build PR body and guard
         id: guard
-        if: steps.receive.outputs.ok == 'true'
+        if: steps.precheck.outputs.ok == 'true'
         env:
           MODEL: ${{ needs.preflight.outputs.model }}
           CAP_USD: ${{ needs.preflight.outputs.cap_usd }}
@@ -488,16 +507,21 @@ jobs:
         run: |
           set -euo pipefail
           T="$RUNNER_TEMP"
+          echo patch_apply_failed > "$T/reason"
+          git apply --check "$T/patch.diff"
+          git apply --index "$T/patch.diff"
           echo guard_rejected > "$T/reason"
+          git diff --cached --no-renames --text --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ > "$T/applied.diff"
+          node -e 'require("fs").writeFileSync(process.argv[1], Buffer.from(process.env.NOTES_B64 || "", "base64"))' "$T/notes-raw.md"
           rc=0
-          node "$T/trusted/guard.mjs" --patch "$T/patch.diff" --label "$LABEL" --out "$T/guard-pre.json" || rc=$?
+          node "$T/trusted/guard.mjs" staged --label "$LABEL" --out "$T/guard-pre.json" || rc=$?
           export HARDWARE
           HARDWARE=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).hardware === true' "$T/guard-pre.json")
           node "$T/trusted/compose.mjs" pr-body --template "$T/trusted/pull_request_template.md" \
-            --patch "$T/patch.diff" --out "$T/pr-body.md"
+            --patch "$T/applied.diff" --notes "$T/notes-raw.md" --out "$T/pr-body.md"
           rc=0
-          node "$T/trusted/guard.mjs" --patch "$T/patch.diff" --label "$LABEL" \
-            --evidence "$T/evidence.json" --text "$T/pr-body.md" --out "$T/guard.json" || rc=$?
+          node "$T/trusted/guard.mjs" staged --label "$LABEL" --evidence "$T/evidence.json" \
+            --text "$T/notes-raw.md" --text "$T/pr-body.md" --public-rev HEAD --out "$T/guard.json" || rc=$?
           if [ "$rc" -ne 0 ]; then
             leaks=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).leaks' "$T/guard.json" 2>/dev/null || echo 0)
             if [ "$leaks" != "0" ]; then echo leak_detected > "$T/reason"; else echo guard_rejected > "$T/reason"; fi
@@ -541,8 +565,8 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           gh auth setup-git
           if git ls-remote --exit-code --heads origin "refs/heads/$branch" > /dev/null; then fail branch_exists; fi
+          # The guarded change is already staged (previous step); commit exactly that index.
           git switch -c "$branch"
-          git apply --index --binary "$T/patch.diff" || fail patch_apply_failed
           git commit -q -F "$T/commit-msg.txt" || fail patch_apply_failed
           git push origin "HEAD:refs/heads/$branch" || fail publish_failed
           url=$(gh pr create --draft --base "$BASE" --head "$branch" --title "[agent] ${KIND} for #${ISSUE}" --body-file "$T/pr-body.md" | tail -n 1) || fail publish_failed
@@ -594,7 +618,18 @@ jobs:
           OUTCOME: ${{ steps.final.outputs.outcome }}
           PR_URL: ${{ steps.pr.outputs.pr_url }}
           COST_JSON: ${{ needs.agent.outputs.cost_json }}
+          AGENT_RAN: ${{ needs.agent.outputs.agent_ran }}
+          AGENT_RESULT: ${{ needs.agent.result }}
+          CAP_USD: ${{ needs.preflight.outputs.cap_usd }}
+          MODEL: ${{ needs.preflight.outputs.model }}
         run: |
           T="$RUNNER_TEMP"
-          node "$T/trusted/compose.mjs" finish-body --outcome "${OUTCOME:-error}" --pr-url "$PR_URL" --out "$T/finish.json"
-          node "$T/trusted/api.mjs" finish-run --id "$RUN_ID" --body "$T/finish.json"
+          # Fail closed: only "the Claude step never ran" (runner step outcome) or a skipped
+          # agent job may record $0 for a missing cost; otherwise it is charged the run cap.
+          ran=true
+          if [ "$AGENT_RAN" = false ] || [ "$AGENT_RESULT" = skipped ]; then ran=false; fi
+          node "$T/trusted/compose.mjs" finish-body --outcome "${OUTCOME:-error}" --pr-url "$PR_URL" \
+            --cap "$CAP_USD" --agent-ran "$ran" --out "$T/finish.json"
+          # A 409 (re-run of an already finished row) opens a new "<label>:rerun" row charged the cap.
+          node "$T/trusted/api.mjs" finish-run --id "$RUN_ID" --body "$T/finish.json" \
+            --issue "$ISSUE" --label "$LABEL" --model "$MODEL" --cap "$CAP_USD"

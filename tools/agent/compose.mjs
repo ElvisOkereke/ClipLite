@@ -12,6 +12,7 @@ const CHECK_VALUES = new Set(['pass', 'fail', 'skipped']);
 const OUTCOMES = new Set(['pr', 'blocked', 'over_budget', 'error']);
 const MAX_BODY = 20000;
 const MAX_NOTES = 2000;
+const MAX_RAW_NOTES = 8000;
 
 export const REASONS = {
   over_budget: 'The monthly agent budget does not cover this run.',
@@ -136,7 +137,7 @@ export function buildPrBody({ template, issue, kind, model, capUsd, files, check
       : 'No hardware-sensitive paths changed.',
     cost: [
       `- model: ${code(model)}, run cap $${num(capUsd)}`,
-      `- estimated cost: $${c.total_usd.toFixed(4)}`,
+      costValid(cost) ? `- estimated cost: $${c.total_usd.toFixed(4)}` : '- estimated cost: unknown (the ledger charges the full run cap)',
       `- tokens: input ${c.tokens.input_tokens}, output ${c.tokens.output_tokens}, cache read ${c.tokens.cache_read_input_tokens}, cache write ${c.tokens.cache_creation_input_tokens}`,
       runUrl ? `- run: ${runUrl}` : '',
     ].filter(Boolean).join('\n'),
@@ -163,14 +164,30 @@ export function blockedComment(reason, runUrl) {
   return lines.join('\n');
 }
 
-export function finishBody({ outcome, prUrl, summary }) {
+// True when the summary carries a finite numeric total (the proxy's own format).
+export function costValid(json) {
+  let c;
+  try { c = typeof json === 'string' ? JSON.parse(json) : json; } catch { return false; }
+  return !!c && typeof c === 'object' && typeof c.total_usd === 'number' && Number.isFinite(c.total_usd);
+}
+
+export const MAX_RUN_CAP = 20; // the largest label cap, used when the run cap itself is unknown
+
+// Fail closed: a missing, unparsable or non-finite cost is charged the full run cap. Only
+// agentRan === false (the Claude step never started, from the runner's step outcome) may
+// record $0 for a missing cost.
+export function finishBody({ outcome, prUrl, summary, capUsd, agentRan = true }) {
   const c = parseCost(summary);
+  const cap = Number.isFinite(Number(capUsd)) && Number(capUsd) > 0 ? Number(capUsd) : MAX_RUN_CAP;
+  let est;
+  if (costValid(summary)) est = Math.max(0, c.total_usd);
+  else est = agentRan === false ? 0 : cap;
   const body = {
     input_tokens: c.tokens.input_tokens,
     output_tokens: c.tokens.output_tokens,
     cache_read_tokens: c.tokens.cache_read_input_tokens,
     cache_write_tokens: c.tokens.cache_creation_input_tokens,
-    est_usd: Math.min(c.total_usd, 99999),
+    est_usd: Math.min(est, 99999),
     outcome: OUTCOMES.has(outcome) ? outcome : 'error',
   };
   if (typeof prUrl === 'string' && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(prUrl)) body.pr_url = prUrl;
@@ -215,16 +232,17 @@ function main() {
       break;
     }
     case 'notes': {
-      // Sanitised agent notes as base64 (one output line), or empty.
+      // RAW agent notes, length-capped only. The leak check runs on this raw text before
+      // any escaping; sanitizeNotes runs later, when the PR body is built.
       let raw = '';
       try { raw = fs.readFileSync(a.in, 'utf8'); } catch { raw = ''; }
-      fs.writeFileSync(a.out, sanitizeNotes(raw));
+      fs.writeFileSync(a.out, raw.slice(0, MAX_RAW_NOTES));
       break;
     }
     case 'pr-body': {
       const files = parsePatch(fs.readFileSync(a.patch, 'utf8')).map((f) => ({ path: f.path, status: f.status }));
       let notes = '';
-      try { notes = sanitizeNotes(Buffer.from(env.NOTES_B64 || '', 'base64').toString('utf8')); } catch { notes = ''; }
+      try { notes = sanitizeNotes(fs.readFileSync(a.notes, 'utf8')); } catch { notes = ''; }
       const body = buildPrBody({
         template: fs.readFileSync(a.template, 'utf8'),
         issue: env.ISSUE,
@@ -245,7 +263,9 @@ function main() {
       fs.writeFileSync(a.out, blockedComment(a.reason, a['run-url']));
       break;
     case 'finish-body':
-      fs.writeFileSync(a.out, JSON.stringify(finishBody({ outcome: a.outcome, prUrl: a['pr-url'], summary: env.COST_JSON })));
+      fs.writeFileSync(a.out, JSON.stringify(finishBody({
+        outcome: a.outcome, prUrl: a['pr-url'], summary: env.COST_JSON, capUsd: a.cap, agentRan: a['agent-ran'] !== 'false',
+      })));
       break;
     case 'chunks': {
       const b64 = fs.readFileSync(a.in).toString('base64');
@@ -266,7 +286,8 @@ function main() {
       let s = null;
       try { s = JSON.parse(fs.readFileSync(a.in, 'utf8')); } catch { s = null; }
       const c = parseCost(s);
-      appendOutput([`cost_json=${JSON.stringify(c)}`, `capped=${s?.capped === true}`]);
+      // An invalid summary is handed on as {} so the ledger charges the cap.
+      appendOutput([`cost_json=${costValid(s) ? JSON.stringify(c) : '{}'}`, `capped=${s?.capped === true}`]);
       console.log(`cost: $${c.total_usd.toFixed(4)} over ${int(s?.requests)} request(s)`);
       break;
     }
