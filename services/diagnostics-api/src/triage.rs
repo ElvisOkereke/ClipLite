@@ -182,12 +182,29 @@ fn plural(n: i64, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// Plain version strings only (`1.4.0`, `1.5.0-beta.1`).
+/// A strict version: `N.N`, `N.N.N` or `N.N.N.N` (each N 1-9 digits), optionally followed by
+/// `-alpha`, `-beta` or `-rc` and an optional `.N`. Anything else (a client can send any
+/// `[A-Za-z0-9._+-]` string as its app version) is not printed publicly.
 fn safe_version(v: &str) -> Option<&str> {
-    let ok = !v.is_empty()
-        && v.len() <= 32
-        && v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'));
-    ok.then_some(v)
+    let num = |s: &str| !s.is_empty() && s.len() <= 9 && s.bytes().all(|b| b.is_ascii_digit());
+    let (core, pre) = match v.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (v, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if !(2..=4).contains(&parts.len()) || !parts.iter().all(|p| num(p)) {
+        return None;
+    }
+    if let Some(pre) = pre {
+        let (tag, n) = match pre.split_once('.') {
+            Some((t, n)) => (t, Some(n)),
+            None => (pre, None),
+        };
+        if !matches!(tag, "alpha" | "beta" | "rc") || n.is_some_and(|n| !num(n)) {
+            return None;
+        }
+    }
+    Some(v)
 }
 
 /// The public issue title, built only from enums and fixed lists. The stored group title is
@@ -561,6 +578,36 @@ mod tests {
             assert!(!body.contains(banned), "{banned} in {body}");
         }
         assert!(body.contains("5 reports"), "{body}");
+    }
+
+    #[test]
+    fn only_strict_versions_reach_the_body() {
+        let mut g = group();
+        g.versions = [
+            "VALORANT",
+            "1.4.0-VALORANT",
+            "1.4.0",
+            "1.5.0-beta.2",
+            "1.4",
+            "1.2.3.4.5",
+            "1.x",
+            "1.0.0-rc",
+            "1.0.0-beta.",
+        ]
+        .map(String::from)
+        .to_vec();
+        let body = issue_body(&g, FP, &Histogram::default(), "u");
+        assert!(!body.contains("VALORANT"), "{body}");
+        assert!(
+            body.contains(
+                "App versions: 1.4.0, 1.5.0-beta.2, 1.4, 1.0.0-rc
+"
+            ),
+            "{body}"
+        );
+        g.versions = vec!["VALORANT".into()];
+        let body = issue_body(&g, FP, &Histogram::default(), "u");
+        assert!(!body.contains("VALORANT") && !body.contains("App versions"), "{body}");
     }
 
     #[test]

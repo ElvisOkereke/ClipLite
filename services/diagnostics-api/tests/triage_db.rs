@@ -211,6 +211,21 @@ async fn regressed_group_gets_one_comment(db: PgPool) {
 }
 
 #[sqlx::test]
+async fn a_hostile_regressed_on_never_reaches_the_comment(db: PgPool) {
+    let fake = Arc::new(FakeIssues::new(REPO));
+    let t = triage_app(db.clone(), Some(fake.clone()));
+    for _ in 0..3 {
+        upload(&t).await;
+    }
+    triage(&t).await;
+    sqlx::query("UPDATE groups SET status = 'regressed', regressed_on = '1.6.0-VALORANT'").execute(&db).await.unwrap();
+    let (_, v) = triage(&t).await;
+    assert_eq!(v["commented"].as_i64(), Some(1), "{v}");
+    let comments = fake.comments.lock().unwrap();
+    assert_eq!(comments[0].1, "Seen again on a newer version. See the dashboard.");
+}
+
+#[sqlx::test]
 async fn regressed_group_without_an_issue_is_not_commented(db: PgPool) {
     let fake = Arc::new(FakeIssues::new(REPO));
     let t = triage_app(db.clone(), Some(fake.clone()));
