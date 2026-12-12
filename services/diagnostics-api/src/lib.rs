@@ -14,6 +14,7 @@ pub mod dashboard;
 pub mod db;
 pub mod error;
 pub mod evidence;
+pub mod github;
 pub mod grouping;
 pub mod logs;
 pub mod ratelimit;
@@ -21,6 +22,7 @@ pub mod reaper;
 pub mod regress;
 pub mod routes;
 pub mod storage;
+pub mod triage;
 
 use std::sync::Arc;
 
@@ -28,7 +30,7 @@ use axum::Router;
 use sqlx::PgPool;
 use tokio::sync::Semaphore;
 
-pub use ratelimit::{RateLimiter, PER_IP_CREATES_PER_HOUR, REAP_PER_IP_PER_HOUR};
+pub use ratelimit::{RateLimiter, PER_IP_CREATES_PER_HOUR, REAP_PER_IP_PER_HOUR, TRIAGE_PER_IP_PER_HOUR};
 pub use storage::Storage;
 
 /// Largest accepted `manifest` (serialized JSON).
@@ -71,6 +73,16 @@ pub struct AppState {
     pub agent_min_consent_version: i32,
     /// `GITHUB_REPO` (`owner/name`): the repository whose issues groups are linked to.
     pub github_repo: String,
+    /// The issue tracker `POST /internal/triage` uses (set when `GITHUB_ISSUES_TOKEN` is);
+    /// the route answers 404 while it is `None`.
+    pub issues: Option<Arc<dyn github::IssueTracker>>,
+    /// Installs and reports a group needs before triage opens an issue for it.
+    pub triage_min_installs: i64,
+    pub triage_min_reports: i64,
+    /// The dashboard's base URL without a trailing slash, for links in issue bodies.
+    pub dashboard_base: String,
+    /// Set while a triage pass runs, so passes never overlap.
+    pub triage_running: Arc<std::sync::atomic::AtomicBool>,
     /// Monthly agent spending cap (USD).
     pub agent_monthly_cap_usd: f64,
     /// Set while a reap pass runs, so passes never overlap.
@@ -96,6 +108,11 @@ impl AppState {
             agent_ledger_token: None,
             agent_min_consent_version: config::DEFAULT_AGENT_MIN_CONSENT_VERSION,
             github_repo: config::DEFAULT_GITHUB_REPO.to_string(),
+            issues: None,
+            triage_min_installs: config::DEFAULT_TRIAGE_MIN_INSTALLS,
+            triage_min_reports: config::DEFAULT_TRIAGE_MIN_REPORTS,
+            dashboard_base: String::new(),
+            triage_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             agent_monthly_cap_usd: config::DEFAULT_AGENT_MONTHLY_CAP_USD,
             reap_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             scan_permits: Arc::new(Semaphore::new(SCAN_PERMITS)),

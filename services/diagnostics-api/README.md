@@ -41,6 +41,7 @@ All settings come from the environment; a bad or missing required one stops star
 | `AGENT_MIN_CONSENT_VERSION` | `2` | Evidence only includes complete reports whose consent version is at least this (legacy reports with none are never included). |
 | `AGENT_MONTHLY_CAP_USD` | `50` | Monthly agent spend cap reported by the budget route (UTC calendar month); must be greater than 0. |
 | `GITHUB_REPO` | `ElvisOkereke/ClipLite` | `owner/name`. The evidence route only matches groups whose `issue_url` is exactly `https://github.com/<repo>/issues/<n>`. |
+| `GITHUB_ISSUES_TOKEN` | unset | A GitHub token that may open issues and comment in `GITHUB_REPO`. With `REAPER_MODE=external` and `REAPER_TOKEN`, it enables `POST /internal/triage` (same bearer, 10/h per IP): groups with status `new`, no `issue_url` and at least `TRIAGE_MIN_INSTALLS` (default 2) installs and `TRIAGE_MIN_REPORTS` (default 3) reports get an issue with a privacy-safe summary (counts and a hardware histogram, never game names or ids); regressed groups with an issue get one comment per regression. Returns `{created, commented, failed}`. |
 
 **Limits are per instance.** Every rate limiter (per install, per IP, the global create ceiling) lives in the memory of one process and resets on restart or scale-to-zero. The "all clients" guarantee of `GLOBAL_CREATES_PER_HOUR` therefore holds only with a **maximum of one instance** (Cloud Run `max-instances=1`); with N instances the effective ceiling is up to N times higher.
 

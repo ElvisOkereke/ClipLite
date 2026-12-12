@@ -10,7 +10,9 @@
 //! characters, required with `external`), `AGENT_EVIDENCE_TOKEN` and `AGENT_LEDGER_TOKEN`
 //! (each at least 32 characters; each enables its own `/api/agent/*` routes),
 //! `AGENT_MIN_CONSENT_VERSION` (default 2), `AGENT_MONTHLY_CAP_USD` (default 50) and
-//! `GITHUB_REPO` (`owner/name`, default `ElvisOkereke/ClipLite`).
+//! `GITHUB_REPO` (`owner/name`, default `ElvisOkereke/ClipLite`), `GITHUB_ISSUES_TOKEN`
+//! (a token that may open issues in that repository; enables `POST /internal/triage` with the
+//! external reaper), `TRIAGE_MIN_INSTALLS` (default 2) and `TRIAGE_MIN_REPORTS` (default 3).
 //! Startup fails with a list of every missing or
 //! invalid variable.
 //!
@@ -61,6 +63,10 @@ pub const MIN_AGENT_TOKEN_LEN: usize = 32;
 pub const DEFAULT_AGENT_MIN_CONSENT_VERSION: i32 = 2;
 /// Default for `GITHUB_REPO`.
 pub const DEFAULT_GITHUB_REPO: &str = "ElvisOkereke/ClipLite";
+/// Defaults for `TRIAGE_MIN_INSTALLS` and `TRIAGE_MIN_REPORTS`: a group needs at least this
+/// many installs and reports before it becomes a GitHub issue.
+pub const DEFAULT_TRIAGE_MIN_INSTALLS: i64 = 2;
+pub const DEFAULT_TRIAGE_MIN_REPORTS: i64 = 3;
 /// Default for `AGENT_MONTHLY_CAP_USD`.
 pub const DEFAULT_AGENT_MONTHLY_CAP_USD: f64 = 50.0;
 
@@ -103,6 +109,15 @@ pub struct Config {
     pub agent_monthly_cap_usd: f64,
     /// The GitHub repository (`owner/name`) that groups' issue links must point into.
     pub github_repo: String,
+    /// Token for opening and commenting on issues in `github_repo`; unset disables
+    /// `POST /internal/triage`.
+    pub github_issues_token: Option<String>,
+    /// Installs a group needs before triage opens an issue for it.
+    pub triage_min_installs: i64,
+    /// Reports a group needs before triage opens an issue for it.
+    pub triage_min_reports: i64,
+    /// `PUBLIC_BASE_URL` without a trailing slash: where issue bodies link the dashboard.
+    pub dashboard_base: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,6 +281,17 @@ impl Config {
         if !valid_repo(&github_repo) {
             problems.push("GITHUB_REPO must look like owner/name".into());
         }
+        let github_issues_token = trimmed("GITHUB_ISSUES_TOKEN");
+        let mut min_count = |k: &str, default: i64| match trimmed(k) {
+            None => default,
+            Some(v) => v.parse::<i64>().ok().filter(|n| *n >= 1).unwrap_or_else(|| {
+                problems.push(format!("{k} must be a whole number, at least 1"));
+                default
+            }),
+        };
+        let triage_min_installs = min_count("TRIAGE_MIN_INSTALLS", DEFAULT_TRIAGE_MIN_INSTALLS);
+        let triage_min_reports = min_count("TRIAGE_MIN_REPORTS", DEFAULT_TRIAGE_MIN_REPORTS);
+        let dashboard_base = public_base_url.as_str().trim_end_matches('/').to_string();
         let tokens = [
             ("AGENT_EVIDENCE_TOKEN", &agent_evidence_token),
             ("AGENT_LEDGER_TOKEN", &agent_ledger_token),
@@ -305,6 +331,10 @@ impl Config {
             agent_min_consent_version,
             agent_monthly_cap_usd,
             github_repo,
+            github_issues_token,
+            triage_min_installs,
+            triage_min_reports,
+            dashboard_base,
         })
     }
 }
@@ -391,6 +421,10 @@ impl fmt::Debug for Config {
             .field("agent_min_consent_version", &self.agent_min_consent_version)
             .field("agent_monthly_cap_usd", &self.agent_monthly_cap_usd)
             .field("github_repo", &self.github_repo)
+            .field("github_issues_token", &self.github_issues_token.as_ref().map(|_| "<redacted>"))
+            .field("triage_min_installs", &self.triage_min_installs)
+            .field("triage_min_reports", &self.triage_min_reports)
+            .field("dashboard_base", &self.dashboard_base)
             .finish()
     }
 }
@@ -417,6 +451,25 @@ mod tests {
 
     fn load(m: &HashMap<&'static str, String>) -> Result<Config, ConfigError> {
         Config::from_lookup(|k| m.get(k).cloned())
+    }
+
+    #[test]
+    fn triage_settings_default_and_validate() {
+        let mut m = full();
+        let c = load(&m).unwrap();
+        assert_eq!((c.triage_min_installs, c.triage_min_reports), (2, 3));
+        assert_eq!((c.github_issues_token.as_deref(), c.dashboard_base.as_str()), (None, "https://diag.example.com"));
+        m.insert("GITHUB_ISSUES_TOKEN", " ghp_secret_value ".into());
+        m.insert("TRIAGE_MIN_INSTALLS", "5".into());
+        m.insert("TRIAGE_MIN_REPORTS", "9".into());
+        let c = load(&m).unwrap();
+        assert_eq!(c.github_issues_token.as_deref(), Some("ghp_secret_value"));
+        assert_eq!((c.triage_min_installs, c.triage_min_reports), (5, 9));
+        assert!(!format!("{c:?}").contains("ghp_secret_value"));
+        for bad in ["0", "x", "-1"] {
+            m.insert("TRIAGE_MIN_REPORTS", bad.into());
+            assert!(load(&m).unwrap_err().to_string().contains("TRIAGE_MIN_REPORTS"), "{bad}");
+        }
     }
 
     #[test]

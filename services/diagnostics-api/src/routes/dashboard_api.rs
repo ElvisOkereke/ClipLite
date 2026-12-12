@@ -50,10 +50,10 @@ pub struct GroupSummary {
     pub trend: Vec<i64>,
 }
 
-const GROUP_COLS: &str =
+pub(crate) const GROUP_COLS: &str =
     "id, title, status, note, issue_url, fixed_in, first_seen, last_seen, report_count, install_count";
 
-fn group_row(r: &sqlx::postgres::PgRow) -> GroupSummary {
+pub(crate) fn group_row(r: &sqlx::postgres::PgRow) -> GroupSummary {
     GroupSummary {
         id: r.get("id"),
         title: r.get("title"),

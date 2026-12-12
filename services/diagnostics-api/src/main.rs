@@ -10,6 +10,7 @@ use cliplite_diagnostics_api::config::Config;
 use cliplite_diagnostics_api::config::{source_warning, ReaperMode};
 use cliplite_diagnostics_api::dashboard::{Dashboard, HttpGitHub};
 use cliplite_diagnostics_api::db::pool_options;
+use cliplite_diagnostics_api::github::GitHubIssues;
 use cliplite_diagnostics_api::storage::S3Storage;
 use cliplite_diagnostics_api::{
     reaper, router, AppState, RateLimiter, PER_INSTALL_PER_HOUR, PER_IP_PER_HOUR, REAP_PER_IP_PER_HOUR,
@@ -58,6 +59,12 @@ async fn run(cfg: Config) -> anyhow::Result<()> {
     state.agent_ledger_token = cfg.agent_ledger_token.as_deref().map(Arc::from);
     state.agent_min_consent_version = cfg.agent_min_consent_version;
     state.github_repo = cfg.github_repo.clone();
+    state.triage_min_installs = cfg.triage_min_installs;
+    state.triage_min_reports = cfg.triage_min_reports;
+    state.dashboard_base = cfg.dashboard_base.clone();
+    if let Some(token) = &cfg.github_issues_token {
+        state.issues = Some(Arc::new(GitHubIssues::new(token.as_str(), cfg.github_repo.as_str())?));
+    }
     state.agent_monthly_cap_usd = cfg.agent_monthly_cap_usd;
     state.dashboard = Arc::new(dashboard(&cfg)?);
     match cfg.reaper_mode {

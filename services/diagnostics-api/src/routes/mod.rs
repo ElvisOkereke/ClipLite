@@ -70,6 +70,11 @@ pub fn router(state: AppState) -> Router {
     if state.reaper_mode == ReaperMode::External && state.reaper_token.is_some() {
         app = app.merge(Router::new().route("/internal/reap", post(internal::reap)).layer(timeout(COMPLETE_TIMEOUT)));
     }
+    // Triage needs the same token plus a GitHub token (the tracker).
+    if state.reaper_mode == ReaperMode::External && state.reaper_token.is_some() && state.issues.is_some() {
+        app =
+            app.merge(Router::new().route("/internal/triage", post(internal::triage)).layer(timeout(COMPLETE_TIMEOUT)));
+    }
     // Served over HTTPS (the platform terminates TLS): browsers must never fall back to HTTP.
     if state.dashboard.public_base_url.scheme() == "https" {
         app = app.layer(SetResponseHeaderLayer::overriding(

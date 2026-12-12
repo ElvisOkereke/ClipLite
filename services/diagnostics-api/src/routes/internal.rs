@@ -13,6 +13,7 @@ use crate::auth::{bearer_secret, constant_time_eq, secret_hash, ClientIp};
 use crate::config::ReaperMode;
 use crate::error::{AppError, AppResult};
 use crate::reaper::{reap_once, ReapStats};
+use crate::triage::{triage_once, TriageStats};
 use crate::AppState;
 
 /// Holds the "a pass is running" flag; releases it when dropped (also on cancellation).
@@ -59,5 +60,32 @@ pub async fn reap(
         groups = stats.empty_groups,
         "reaper run (external)"
     );
+    Ok(Json(stats))
+}
+
+/// `POST /internal/triage`: opens GitHub issues for qualifying groups and comments on
+/// regressions. Same gate as [`reap`] (404 unless external mode, `REAPER_TOKEN` and a GitHub
+/// token are set; 429 per client IP with its own limiter; 401 for a wrong token; 409 while
+/// another pass runs); any outcome but 200 does no work.
+pub async fn triage(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+) -> AppResult<Json<TriageStats>> {
+    let (token, issues) = match (&state.reaper_mode, &state.reaper_token, &state.issues) {
+        (ReaperMode::External, Some(t), Some(i)) => (t, i),
+        _ => return Err(AppError::not_found("endpoint")),
+    };
+    state.limiter.per_ip_triage.check(&ip).map_err(AppError::rate_limited)?;
+    let ok = bearer_secret(&headers).is_some_and(|s| constant_time_eq(&secret_hash(s), &secret_hash(token)));
+    if !ok {
+        return Err(AppError::new(StatusCode::UNAUTHORIZED, "unauthorized", "missing or invalid token"));
+    }
+    let Some(_running) = RunGuard::acquire(&state.triage_running) else {
+        return Err(AppError::new(StatusCode::CONFLICT, "busy", "a triage pass is already running"));
+    };
+    let stats =
+        triage_once(&state, issues.as_ref()).await.map_err(|e| AppError::internal("triage", format!("{e:#}")))?;
+    tracing::info!(created = stats.created, commented = stats.commented, failed = stats.failed, "triage run");
     Ok(Json(stats))
 }
