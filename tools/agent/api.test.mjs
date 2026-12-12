@@ -73,7 +73,7 @@ test('evidenceDisposition: the agent job treats any 404 as none; publish only th
   assert.equal(await evidenceDisposition(r(404, { code: 'not_found' }), { strictNone: false }), 'none');
   assert.equal(await evidenceDisposition(r(404, { code: 'no_evidence' }), { strictNone: true }), 'none');
   for (const res of [r(404, { code: 'not_found' }), r(404, {}), { status: 404, json: async () => { throw new SyntaxError('x'); } },
-    r(409, { code: 'no_session' }), r(409, { code: 'already_finished' }), r(401), r(500)]) {
+    r(409, { code: 'evidence_cleared' }), r(409, { code: 'no_session' }), r(409, { code: 'already_finished' }), r(401), r(500)]) {
     assert.equal(await evidenceDisposition(res, { strictNone: true }), 'fail', JSON.stringify(res.status));
   }
   assert.equal(await evidenceDisposition(r(401), { strictNone: false }), 'fail');

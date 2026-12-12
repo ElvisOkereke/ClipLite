@@ -68,12 +68,14 @@ async fn evidence(t: &TestApp, n: i32) -> (StatusCode, Value) {
     let snapshot = cliplite_diagnostics_api::routes::agent::issue_evidence_snapshot(&t.state, n).await.unwrap();
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO agent_runs (issue_number, label, model, github_run_id, cap_usd, token_hash, token_expires_at,
-                                 session_opened_at, evidence_snapshot)
-         VALUES ($1, 'agent:fix', 'm', 1, 5, $2, now() + interval '3 hours', now(), $3) RETURNING id",
+                                 session_opened_at, evidence_snapshot, evidence_state, evidence_install_ids)
+         VALUES ($1, 'agent:fix', 'm', 1, 5, $2, now() + interval '3 hours', now(), $3, $4, $5) RETURNING id",
     )
     .bind(n)
     .bind(cliplite_diagnostics_api::auth::secret_hash(&token))
-    .bind(&snapshot)
+    .bind(snapshot.as_ref().map(|s| &s.evidence))
+    .bind(if snapshot.is_some() { "present" } else { "none" })
+    .bind(snapshot.as_ref().map(|s| &s.install_ids))
     .fetch_one(&t.state.db)
     .await
     .unwrap();

@@ -71,7 +71,8 @@ pub async fn reap_once(state: &AppState, now: DateTime<Utc>) -> anyhow::Result<R
     // 3b. Agent evidence snapshots outlive neither their run nor its token window (finish
     // clears them; this catches runs whose publish job never finished them).
     sqlx::query(
-        "UPDATE agent_runs SET evidence_snapshot = NULL
+        "UPDATE agent_runs SET evidence_snapshot = NULL, evidence_install_ids = NULL,
+                evidence_state = CASE WHEN evidence_state = 'present' THEN 'cleared' ELSE evidence_state END
          WHERE evidence_snapshot IS NOT NULL
            AND (finished_at IS NOT NULL OR started_at < $1 - make_interval(hours => $2))",
     )

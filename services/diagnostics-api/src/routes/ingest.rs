@@ -432,6 +432,15 @@ pub async fn delete_install(
     }
     // A title built from this install's error text does not outlive its reports.
     clear_empty_titles(&mut tx, &groups).await?;
+    // Nor do agent evidence snapshots holding its reports. 'cleared' (not 'none') makes a
+    // run in progress fail closed instead of looking as if it had no evidence.
+    sqlx::query(
+        "UPDATE agent_runs SET evidence_snapshot = NULL, evidence_install_ids = NULL, evidence_state = 'cleared'
+         WHERE $1 = ANY(evidence_install_ids)",
+    )
+    .bind(install_id)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
 
     // Objects after the commit: anything a racing request writes later has no row and is

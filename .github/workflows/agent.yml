@@ -503,8 +503,9 @@ jobs:
       # Fetched from the server with the ledger token, never taken from the agent job: the
       # evidence snapshot frozen when the agent's session opened, i.e. exactly what the
       # agent saw. Only the server's 404 `no_evidence` (the session opened without
-      # evidence) lets the leak check run with no evidence file; anything else (no session,
-      # finished run, unknown run, network) fails closed with evidence_unavailable.
+      # evidence) lets the leak check run with no evidence file; anything else (snapshot cleared by
+      # the reaper or a "Delete my data", no session, finished run, unknown run, network)
+      # fails closed with evidence_unavailable.
       - name: Fetch evidence for the leak check
         if: steps.precheck.outputs.ok == 'true'
         env:

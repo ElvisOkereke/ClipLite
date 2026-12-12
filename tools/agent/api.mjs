@@ -158,7 +158,8 @@ export async function openSession({ id, oidcToken, call, mask }) {
 
 // What to do with an evidence response: 'write' (200), 'none' or 'fail'. With
 // `strictNone`, only the server's 404 `no_evidence` (the session opened without evidence)
-// counts as none; an unknown run, no session or a finished run fails closed.
+// counts as none; 409 `evidence_cleared` (reaper,
+// "Delete my data"), an unknown run, no session or a finished run fails closed.
 export async function evidenceDisposition(res, { strictNone }) {
   if (res.status === 200) return 'write';
   if (res.status !== 404) return 'fail';

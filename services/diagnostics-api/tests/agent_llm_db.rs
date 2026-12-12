@@ -1018,7 +1018,7 @@ async fn link_issue(db: &PgPool, n: i32) {
 }
 
 /// Uploads and completes one current-consent report.
-async fn upload(t: &TestApp) {
+async fn upload(t: &TestApp) -> Install {
     let i = Install::new();
     let mut m = manifest(&i.id);
     m.consent_version = Some(2);
@@ -1033,6 +1033,7 @@ async fn upload(t: &TestApp) {
     let (st, _, _) =
         send(&t.router, req("POST", &cliplite_diag::complete_path(&id), Some(&i.secret), Some(json!({})))).await;
     assert_eq!(st, StatusCode::OK);
+    i
 }
 
 #[sqlx::test]
@@ -1095,7 +1096,7 @@ async fn the_session_freezes_the_evidence_and_later_reports_do_not_change_it(db:
     upload(&t).await;
     link_issue(&db, 42).await;
     let fresh = cliplite_diagnostics_api::routes::agent::issue_evidence_snapshot(&t.state, 42).await.unwrap().unwrap();
-    assert_eq!(fresh["reports"].as_array().unwrap().len(), 2);
+    assert_eq!(fresh.evidence["reports"].as_array().unwrap().len(), 2);
     // The agent (run token) and publish (ledger token) both get the snapshot, unchanged.
     let (st, agent_view, _) =
         send(&t.router, bearer_req("GET", &format!("/api/agent/runs/{id}/evidence"), &token, None)).await;
@@ -1170,19 +1171,133 @@ async fn the_reaper_clears_snapshots_of_stale_unfinished_runs(db: PgPool) {
     .fetch_one(&db)
     .await
     .unwrap();
+    sqlx::query("UPDATE agent_runs SET evidence_state = 'present'").execute(&db).await.unwrap();
     cliplite_diagnostics_api::reaper::reap_once(&t.state, chrono::Utc::now()).await.unwrap();
-    let kept = |id: i64| {
+    let state = |id: i64| {
         let db = db.clone();
         async move {
-            sqlx::query_scalar::<_, bool>("SELECT evidence_snapshot IS NOT NULL FROM agent_runs WHERE id = $1")
-                .bind(id)
-                .fetch_one(&db)
-                .await
-                .unwrap()
+            sqlx::query_as::<_, (bool, Option<String>)>(
+                "SELECT evidence_snapshot IS NOT NULL, evidence_state FROM agent_runs WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap()
         }
     };
-    assert!(kept(fresh).await, "a run inside its window keeps its snapshot");
-    assert!(!kept(stale).await, "a run past its window loses it");
+    assert_eq!(state(fresh).await, (true, Some("present".into())), "a run inside its window keeps its snapshot");
+    assert_eq!(state(stale).await, (false, Some("cleared".into())), "a run past its window loses it: 'cleared'");
+}
+
+/// Opens a run for `issue` and its session; returns (run id, run token).
+async fn run_with_session(t: &TestApp, issue: i32, github_run_id: i64) -> (i64, String) {
+    let id = open_run(t, issue, github_run_id).await;
+    let (st, v, _) = send(&t.router, session_req(id, &mint(key1(), &oidc::claims(github_run_id)))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    (id, v["run_token"].as_str().unwrap().to_string())
+}
+
+/// (status, error code) of the ledger snapshot route and of the run-token evidence route.
+async fn both_views(t: &TestApp, id: i64, token: &str) -> [(StatusCode, Option<String>); 2] {
+    let mut out = Vec::new();
+    for (path, tok) in [("evidence-snapshot", LEDGER), ("evidence", token)] {
+        let (st, v, _) = send(&t.router, bearer_req("GET", &format!("/api/agent/runs/{id}/{path}"), tok, None)).await;
+        out.push((st, v["code"].as_str().map(str::to_string)));
+    }
+    [out[0].clone(), out[1].clone()]
+}
+
+#[sqlx::test]
+async fn a_snapshot_the_reaper_dropped_reads_as_cleared_not_as_no_evidence(db: PgPool) {
+    let t = llm_app(db.clone(), &dead_base().await);
+    upload(&t).await;
+    link_issue(&db, 42).await;
+    let (with, token_with) = run_with_session(&t, 42, 911).await;
+    let (without, token_without) = run_with_session(&t, 43, 912).await;
+    let states: Vec<(i64, Option<String>, bool)> =
+        sqlx::query_as("SELECT id, evidence_state, evidence_install_ids IS NOT NULL FROM agent_runs ORDER BY id")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert_eq!(states, vec![(with, Some("present".into()), true), (without, Some("none".into()), false)]);
+    // Both runs outlive the reaper's window while still unfinished (their tokens still work).
+    sqlx::query("UPDATE agent_runs SET started_at = now() - interval '5 hours'").execute(&db).await.unwrap();
+    cliplite_diagnostics_api::reaper::reap_once(&t.state, chrono::Utc::now()).await.unwrap();
+    let cleared = (StatusCode::CONFLICT, Some("evidence_cleared".to_string()));
+    assert_eq!(both_views(&t, with, &token_with).await, [cleared.clone(), cleared]);
+    // 'none' stays 'none': still 404 no_evidence, so publish may run without evidence.
+    let none = (StatusCode::NOT_FOUND, Some("no_evidence".to_string()));
+    assert_eq!(both_views(&t, without, &token_without).await, [none.clone(), none]);
+    // Finish keeps 'none' and turns 'present' into 'cleared' (the second run, re-made).
+    let fin = json!({"outcome": "blocked"});
+    let (st, _, _) =
+        send(&t.router, bearer_req("POST", &format!("/api/agent/runs/{without}/finish"), LEDGER, Some(fin))).await;
+    assert_eq!(st, StatusCode::OK);
+    let s: Option<String> = sqlx::query_scalar("SELECT evidence_state FROM agent_runs WHERE id = $1")
+        .bind(without)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(s.as_deref(), Some("none"));
+    let (fresh, _) = run_with_session(&t, 42, 913).await;
+    let fin = json!({"outcome": "pr"});
+    let (st, _, _) =
+        send(&t.router, bearer_req("POST", &format!("/api/agent/runs/{fresh}/finish"), LEDGER, Some(fin))).await;
+    assert_eq!(st, StatusCode::OK);
+    let s: (Option<String>, bool) =
+        sqlx::query_as("SELECT evidence_state, evidence_install_ids IS NULL FROM agent_runs WHERE id = $1")
+            .bind(fresh)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(s, (Some("cleared".into()), true));
+}
+
+#[sqlx::test]
+async fn delete_my_data_purges_snapshots_holding_the_install_and_no_others(db: PgPool) {
+    let t = llm_app(db.clone(), &dead_base().await);
+    // Run A sees only install Y's report; run B (later) sees X's and Y's.
+    let y = upload(&t).await;
+    link_issue(&db, 42).await;
+    let (a, token_a) = run_with_session(&t, 42, 921).await;
+    let x = upload(&t).await;
+    link_issue(&db, 42).await;
+    let (b, token_b) = run_with_session(&t, 42, 922).await;
+    let ids = |id: i64| {
+        let db = db.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<Vec<uuid::Uuid>>>(
+                "SELECT evidence_install_ids FROM agent_runs WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+            .unwrap_or_default()
+        }
+    };
+    let (xid, yid) = (uuid::Uuid::parse_str(&x.id).unwrap(), uuid::Uuid::parse_str(&y.id).unwrap());
+    assert_eq!(ids(a).await, vec![yid]);
+    let mut both = vec![xid, yid];
+    both.sort_unstable();
+    assert_eq!(ids(b).await, both);
+    // X deletes its data.
+    let (st, _, _) =
+        send(&t.router, req("DELETE", &cliplite_diag::delete_install_path(&x.id), Some(&x.secret), None)).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let cleared = (StatusCode::CONFLICT, Some("evidence_cleared".to_string()));
+    assert_eq!(both_views(&t, b, &token_b).await, [cleared.clone(), cleared]);
+    let row: (bool, Option<String>) =
+        sqlx::query_as("SELECT evidence_snapshot IS NULL, evidence_state FROM agent_runs WHERE id = $1")
+            .bind(b)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(row, (true, Some("cleared".into())));
+    // Run A never held X's report: untouched.
+    let [ledger, agent] = both_views(&t, a, &token_a).await;
+    assert_eq!((ledger.0, agent.0), (StatusCode::OK, StatusCode::OK));
+    assert_eq!(ids(a).await, vec![yid]);
 }
 
 #[sqlx::test]
@@ -1252,7 +1367,12 @@ async fn a_run_token_cannot_read_another_runs_evidence(db: PgPool) {
     let (b, token_b) = make_run_for(&db, 5.0, 7).await;
     // make_run_for skips the session; freeze the evidence the way a session open does.
     let snap = cliplite_diagnostics_api::routes::agent::issue_evidence_snapshot(&t.state, 7).await.unwrap();
-    sqlx::query("UPDATE agent_runs SET evidence_snapshot = $1").bind(&snap).execute(&db).await.unwrap();
+    let snap = snap.map(|s| s.evidence);
+    sqlx::query("UPDATE agent_runs SET evidence_snapshot = $1, evidence_state = 'present'")
+        .bind(&snap)
+        .execute(&db)
+        .await
+        .unwrap();
     let ev = |id: i64, tok: &str| bearer_req("GET", &format!("/api/agent/runs/{id}/evidence"), tok, None);
     assert_eq!(send(&t.router, ev(a, &token_a)).await.0, StatusCode::OK);
     assert_eq!(send(&t.router, ev(b, &token_b)).await.0, StatusCode::OK);
