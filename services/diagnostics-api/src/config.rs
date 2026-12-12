@@ -14,9 +14,11 @@
 //! (default `https://api.fuelix.ai`), `AGENT_PRICES_JSON` (a price table replacing the
 //! built-in one), `GITHUB_REPOSITORY_ID` (default `1226809013`), `OIDC_AUDIENCE` (default
 //! `PUBLIC_BASE_URL` without a trailing slash) and
-//! `GITHUB_REPO` (`owner/name`, default `ElvisOkereke/ClipLite`), `GITHUB_ISSUES_TOKEN`
-//! (a token that may open issues in that repository; enables `POST /internal/triage` with the
-//! external reaper), `TRIAGE_MIN_INSTALLS` (default 2) and `TRIAGE_MIN_REPORTS` (default 3).
+//! `GITHUB_REPO` (`owner/name`, default `ElvisOkereke/ClipLite`), the GitHub App that opens
+//! issues there: `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID` (both numeric) and
+//! `GITHUB_APP_PRIVATE_KEY` (a PKCS#1 or PKCS#8 PEM; literal `\n` escapes are accepted). All
+//! three enable `POST /internal/triage` with the external reaper; setting only some is an
+//! error. `TRIAGE_MIN_INSTALLS` (default 2) and `TRIAGE_MIN_REPORTS` (default 3).
 //! Startup fails with a list of every missing or
 //! invalid variable. The retired `AGENT_EVIDENCE_TOKEN` is ignored (with a startup warning).
 //!
@@ -128,9 +130,12 @@ pub struct Config {
     pub agent_monthly_cap_usd: f64,
     /// The GitHub repository (`owner/name`) that groups' issue links must point into.
     pub github_repo: String,
-    /// Token for opening and commenting on issues in `github_repo`; unset disables
-    /// `POST /internal/triage`.
-    pub github_issues_token: Option<String>,
+    /// The GitHub App (id, installation id and private key PEM) that opens and comments on
+    /// issues in `github_repo`. All three are set or none; unset disables
+    /// `POST /internal/triage`. The key has real newlines and is known to parse.
+    pub github_app_id: Option<u64>,
+    pub github_app_installation_id: Option<u64>,
+    pub github_app_private_key: Option<String>,
     /// Installs a group needs before triage opens an issue for it.
     pub triage_min_installs: i64,
     /// Reports a group needs before triage opens an issue for it.
@@ -324,7 +329,41 @@ impl Config {
         if !valid_repo(&github_repo) {
             problems.push("GITHUB_REPO must look like owner/name".into());
         }
-        let github_issues_token = trimmed("GITHUB_ISSUES_TOKEN");
+        let mut app_number = |k: &str| {
+            let v = trimmed(k)?;
+            match v.parse::<u64>().ok().filter(|n| *n >= 1) {
+                Some(n) => Some(n),
+                None => {
+                    problems.push(format!("{k} must be a whole number, at least 1"));
+                    None
+                }
+            }
+        };
+        let github_app_id = app_number("GITHUB_APP_ID");
+        let github_app_installation_id = app_number("GITHUB_APP_INSTALLATION_ID");
+        // Not `trimmed`: the PEM is multi-line, and the key's text must never reach an error.
+        let github_app_private_key = match get("GITHUB_APP_PRIVATE_KEY").filter(|v| !v.trim().is_empty()) {
+            None => None,
+            Some(v) => match crate::github::parse_private_key(&v) {
+                Ok(_) => Some(crate::github::normalize_pem(&v)),
+                Err(e) => {
+                    problems.push(format!("GITHUB_APP_PRIVATE_KEY is {e}"));
+                    None
+                }
+            },
+        };
+        let app_set = [
+            ("GITHUB_APP_ID", trimmed("GITHUB_APP_ID").is_some()),
+            ("GITHUB_APP_INSTALLATION_ID", trimmed("GITHUB_APP_INSTALLATION_ID").is_some()),
+            ("GITHUB_APP_PRIVATE_KEY", get("GITHUB_APP_PRIVATE_KEY").is_some_and(|v| !v.trim().is_empty())),
+        ];
+        if app_set.iter().any(|(_, set)| *set) && !app_set.iter().all(|(_, set)| *set) {
+            let missing: Vec<&str> = app_set.iter().filter(|(_, set)| !*set).map(|(k, _)| *k).collect();
+            problems.push(format!(
+                "the GitHub App needs GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID and GITHUB_APP_PRIVATE_KEY together; missing {}",
+                missing.join(", ")
+            ));
+        }
         let mut min_count = |k: &str, default: i64| match trimmed(k) {
             None => default,
             Some(v) => v.parse::<i64>().ok().filter(|n| *n >= 1).unwrap_or_else(|| {
@@ -380,7 +419,9 @@ impl Config {
             agent_min_consent_version,
             agent_monthly_cap_usd,
             github_repo,
-            github_issues_token,
+            github_app_id,
+            github_app_installation_id,
+            github_app_private_key,
             triage_min_installs,
             triage_min_reports,
             dashboard_base,
@@ -475,7 +516,9 @@ impl fmt::Debug for Config {
             .field("agent_min_consent_version", &self.agent_min_consent_version)
             .field("agent_monthly_cap_usd", &self.agent_monthly_cap_usd)
             .field("github_repo", &self.github_repo)
-            .field("github_issues_token", &self.github_issues_token.as_ref().map(|_| "<redacted>"))
+            .field("github_app_id", &self.github_app_id)
+            .field("github_app_installation_id", &self.github_app_installation_id)
+            .field("github_app_private_key", &self.github_app_private_key.as_ref().map(|_| "<redacted>"))
             .field("triage_min_installs", &self.triage_min_installs)
             .field("triage_min_reports", &self.triage_min_reports)
             .field("dashboard_base", &self.dashboard_base)
@@ -512,17 +555,67 @@ mod tests {
         let mut m = full();
         let c = load(&m).unwrap();
         assert_eq!((c.triage_min_installs, c.triage_min_reports), (2, 3));
-        assert_eq!((c.github_issues_token.as_deref(), c.dashboard_base.as_str()), (None, "https://diag.example.com"));
-        m.insert("GITHUB_ISSUES_TOKEN", " ghp_secret_value ".into());
+        assert_eq!((c.github_app_id, c.github_app_private_key.as_deref()), (None, None));
+        assert_eq!(c.dashboard_base.as_str(), "https://diag.example.com");
         m.insert("TRIAGE_MIN_INSTALLS", "5".into());
         m.insert("TRIAGE_MIN_REPORTS", "9".into());
         let c = load(&m).unwrap();
-        assert_eq!(c.github_issues_token.as_deref(), Some("ghp_secret_value"));
         assert_eq!((c.triage_min_installs, c.triage_min_reports), (5, 9));
-        assert!(!format!("{c:?}").contains("ghp_secret_value"));
         for bad in ["0", "x", "-1"] {
             m.insert("TRIAGE_MIN_REPORTS", bad.into());
             assert!(load(&m).unwrap_err().to_string().contains("TRIAGE_MIN_REPORTS"), "{bad}");
+        }
+    }
+
+    fn with_app(m: &mut HashMap<&'static str, String>) {
+        m.insert("GITHUB_APP_ID", " 12345 ".into());
+        m.insert("GITHUB_APP_INSTALLATION_ID", "678".into());
+        m.insert("GITHUB_APP_PRIVATE_KEY", crate::github::tests::test_key().pkcs1.clone());
+    }
+
+    #[test]
+    fn github_app_settings_load_and_the_key_is_redacted() {
+        let k = crate::github::tests::test_key();
+        let mut m = full();
+        with_app(&mut m);
+        let c = load(&m).unwrap();
+        assert_eq!((c.github_app_id, c.github_app_installation_id), (Some(12345), Some(678)));
+        assert_eq!(c.github_app_private_key.as_deref(), Some(k.pkcs1.trim()));
+        let dbg = format!("{c:?}");
+        let body = k.pkcs1.lines().nth(1).unwrap();
+        assert!(!dbg.contains(body) && dbg.contains("<redacted>"));
+        // PKCS#8, and a key whose newlines arrive as literal `\n` escapes.
+        m.insert("GITHUB_APP_PRIVATE_KEY", k.pkcs8.replace('\n', "\\n"));
+        let c = load(&m).unwrap();
+        assert_eq!(c.github_app_private_key.as_deref(), Some(k.pkcs8.trim()));
+    }
+
+    #[test]
+    fn github_app_settings_are_all_or_none_and_validated() {
+        let k = crate::github::tests::test_key();
+        for drop in ["GITHUB_APP_ID", "GITHUB_APP_INSTALLATION_ID", "GITHUB_APP_PRIVATE_KEY"] {
+            let mut m = full();
+            with_app(&mut m);
+            m.remove(drop);
+            let e = load(&m).unwrap_err().to_string();
+            assert!(e.contains("together") && e.contains(drop), "{drop}: {e}");
+        }
+        for (name, bad) in [("GITHUB_APP_ID", "abc"), ("GITHUB_APP_ID", "0"), ("GITHUB_APP_INSTALLATION_ID", "-3")] {
+            let mut m = full();
+            with_app(&mut m);
+            m.insert(name, bad.into());
+            assert!(load(&m).unwrap_err().to_string().contains(name), "{name}={bad}");
+        }
+        let body = k.pkcs1.lines().nth(1).unwrap().to_string();
+        let corrupt = k.pkcs1.replace(&body, "AAAA");
+        let junk = "-----BEGIN RSA PRIVATE KEY-----\\nQUJD\\n-----END RSA PRIVATE KEY-----".to_string();
+        for bad in ["not a pem".to_string(), junk, corrupt] {
+            let mut m = full();
+            with_app(&mut m);
+            m.insert("GITHUB_APP_PRIVATE_KEY", bad);
+            let e = load(&m).unwrap_err().to_string();
+            assert!(e.contains("GITHUB_APP_PRIVATE_KEY"), "{e}");
+            assert!(!e.contains(&body) && !e.contains("QUJD") && !e.contains("not a pem"), "key echoed: {e}");
         }
     }
 

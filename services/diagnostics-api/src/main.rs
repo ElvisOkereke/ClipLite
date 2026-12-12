@@ -10,7 +10,7 @@ use cliplite_diagnostics_api::config::Config;
 use cliplite_diagnostics_api::config::{source_warning, ReaperMode};
 use cliplite_diagnostics_api::dashboard::{Dashboard, HttpGitHub};
 use cliplite_diagnostics_api::db::pool_options;
-use cliplite_diagnostics_api::github::GitHubIssues;
+use cliplite_diagnostics_api::github::{GitHubIssues, GITHUB_API};
 use cliplite_diagnostics_api::llm_proxy::{self, LlmProxy};
 use cliplite_diagnostics_api::oidc::{HttpJwks, OidcPolicy, OidcVerifier};
 use cliplite_diagnostics_api::storage::S3Storage;
@@ -82,8 +82,11 @@ async fn run(cfg: Config) -> anyhow::Result<()> {
     state.triage_min_installs = cfg.triage_min_installs;
     state.triage_min_reports = cfg.triage_min_reports;
     state.dashboard_base = cfg.dashboard_base.clone();
-    if let Some(token) = &cfg.github_issues_token {
-        state.issues = Some(Arc::new(GitHubIssues::new(token.as_str(), cfg.github_repo.as_str())?));
+    if let (Some(app_id), Some(installation_id), Some(key)) =
+        (cfg.github_app_id, cfg.github_app_installation_id, &cfg.github_app_private_key)
+    {
+        let gh = GitHubIssues::new(GITHUB_API, app_id, installation_id, key, cfg.github_repo.as_str())?;
+        state.issues = Some(Arc::new(gh));
     }
     state.agent_monthly_cap_usd = cfg.agent_monthly_cap_usd;
     state.dashboard = Arc::new(dashboard(&cfg)?);

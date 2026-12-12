@@ -83,7 +83,7 @@ pub struct AppState {
     pub agent_min_consent_version: i32,
     /// `GITHUB_REPO` (`owner/name`): the repository whose issues groups are linked to.
     pub github_repo: String,
-    /// The issue tracker `POST /internal/triage` uses (set when `GITHUB_ISSUES_TOKEN` is);
+    /// The issue tracker `POST /internal/triage` uses (set when the GitHub App settings are);
     /// the route answers 404 while it is `None`.
     pub issues: Option<Arc<dyn github::IssueTracker>>,
     /// Installs and reports a group needs before triage opens an issue for it.
