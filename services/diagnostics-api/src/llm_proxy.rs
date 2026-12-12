@@ -63,10 +63,29 @@ use crate::AppState;
 /// Largest accepted request body (1M tokens of text is about 4 MB; the rest is headroom
 /// for images).
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
-/// Most JSON values a metered body may contain (counted before parsing, see
-/// [`json_value_count`]). A parsed `Value` is 32 bytes, so this bounds the parse at about
-/// 32-64 MiB however the body is shaped; Claude Code's bodies are mostly long strings.
+/// Most weighted JSON values a metered body may contain (counted before parsing, see
+/// [`json_value_count`]: `{` weighs [`OBJECT_WEIGHT`], `[` weighs [`ARRAY_WEIGHT`], `,` and
+/// `:` weigh 1). A parsed `Value` is 32 bytes (serde_json without `preserve_order`, so an
+/// object is a `BTreeMap<String, Value>` whose leaf node is about 640 B once allocated).
+/// Worst cases, for one parse at a time:
+/// - single-key objects, `[{"":0},...]`: 22 units each, so about 45k objects of about
+///   700 B (node, outer slot, key) = about 32 MiB;
+/// - a flat array, `[0,0,...]`: 1M x 32 B = 32 MiB (about 48 MiB during the last `Vec`
+///   doubling); 1-byte strings, `["a",...]`, add a small heap string each: about 64 MiB;
+/// - wide objects: each key/value pair weighs 2 and costs its share of a half-to-full node
+///   (56 B slot, about 90-110 B at B-tree fill) plus its key's heap string: about 60-75 MiB;
+/// - nested arrays, `[[0],...]`: 3 units for a 4-slot `Vec` (128 B) plus its slot: about
+///   50 MiB.
+///
+/// So a parse stays under about 75 MiB of `Value`, about 95 MiB with the 16 MiB raw body and
+/// the re-serialised copy. A realistic Claude Code request (a 200 KB system prompt, 40 tools,
+/// 100 messages) weighs about 20k: its bulk is long strings, which count nothing.
 pub const MAX_JSON_VALUES: usize = 1_000_000;
+/// Weight of `{` in [`json_value_count`]: a map allocates a whole B-tree node (about 640 B,
+/// 20 `Value`s' worth) for its first key.
+pub const OBJECT_WEIGHT: usize = 20;
+/// Weight of `[` in [`json_value_count`]: an array's first push allocates 4 slots.
+pub const ARRAY_WEIGHT: usize = 2;
 /// `max_tokens` assumed when a request does not give a usable one.
 pub const DEFAULT_MAX_TOKENS: f64 = 32000.0;
 /// Prices of models nobody recognises (the most expensive one).
@@ -343,6 +362,13 @@ pub struct Iteration {
 }
 
 impl Usage {
+    /// Whether the call or any of its iterations is flagged (a non-message iteration, or a
+    /// non-standard speed or server tool use anywhere). Such a call costs at least its
+    /// reservation.
+    pub fn any_flagged(&self) -> bool {
+        self.flagged || self.iterations.iter().any(|it| it.usage.flagged)
+    }
+
     /// The token counts that were billed: the sum of the iterations when there are any.
     pub fn totals(&self) -> Usage {
         if self.iterations.is_empty() {
@@ -652,10 +678,11 @@ pub fn request_policy(body: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// An upper bound on the number of values `bytes` would parse into: one, plus one per `[`,
-/// `{`, `,` and `:` outside strings (string contents, escapes included, are skipped). `None`
-/// as soon as it passes `limit`. Linear, allocation-free, and never fooled by brackets or
-/// quotes inside strings.
+/// An upper bound on the memory `bytes` would parse into, in `Value`-sized units: one, plus
+/// [`OBJECT_WEIGHT`] per `{`, [`ARRAY_WEIGHT`] per `[` and one per `,` and `:` outside
+/// strings (string contents, escapes included, are skipped). Every value but the first
+/// follows one of those, so it also bounds the value count. `None` as soon as it passes
+/// `limit`. Linear, allocation-free, and never fooled by brackets or quotes inside strings.
 pub fn json_value_count(bytes: &[u8], limit: usize) -> Option<usize> {
     let mut n = 1usize;
     let mut in_string = false;
@@ -673,8 +700,12 @@ pub fn json_value_count(bytes: &[u8], limit: usize) -> Option<usize> {
         }
         match b {
             b'"' => in_string = true,
-            b'[' | b'{' | b',' | b':' => {
-                n += 1;
+            b'{' | b'[' | b',' | b':' => {
+                n += match b {
+                    b'{' => OBJECT_WEIGHT,
+                    b'[' => ARRAY_WEIGHT,
+                    _ => 1,
+                };
                 if n > limit {
                     return None;
                 }
@@ -1157,13 +1188,16 @@ impl Metered {
             _ => self.usage(),
         };
         let actual = usage.as_ref().map(|(u, m)| {
+            // Flagged iterations are already 6x inside `usage_cost`; a top-level flag
+            // multiplies the whole call. Either way the call costs at least its reservation.
             let c = self.usage_cost(u, m.as_deref());
-            if u.flagged {
+            let c = if u.flagged { c * FLAGGED_USAGE_FACTOR } else { c };
+            if u.any_flagged() {
                 tracing::warn!(
                     run_id = self.run_id,
-                    "llm proxy: usage reports a refused feature; charged {FLAGGED_USAGE_FACTOR}x"
+                    "llm proxy: usage reports a refused feature; charged {FLAGGED_USAGE_FACTOR}x, at least the reservation"
                 );
-                (c * FLAGGED_USAGE_FACTOR).max(self.reservation)
+                c.max(self.reservation)
             } else {
                 c
             }
@@ -1636,18 +1670,98 @@ mod tests {
 
     #[test]
     fn the_value_counter_skips_strings_and_escapes() {
-        assert_eq!(json_value_count(b"{}", 10), Some(2));
-        assert_eq!(json_value_count(br#"{"a":1,"b":[1,2]}"#, 100), Some(7));
+        // `{` weighs 20 and `[` weighs 2 (their allocations); `,` and `:` weigh 1.
+        assert_eq!(json_value_count(b"{}", 100), Some(21));
+        assert_eq!(json_value_count(b"[]", 100), Some(3));
+        assert_eq!(json_value_count(br#"{"a":1,"b":[1,2]}"#, 100), Some(27));
         // Brackets, separators and escaped quotes inside strings do not count.
-        assert_eq!(json_value_count(br#"{"a":"[[{,,:}]] \" ,,, [ \\"}"#, 100), Some(3));
-        assert_eq!(json_value_count(br#"["\\\"[", "x"]"#, 100), Some(3));
+        assert_eq!(json_value_count(br#"{"a":"[[{,,:}]] \" ,,, [ \\"}"#, 100), Some(22));
+        assert_eq!(json_value_count(br#"["\\\"[", "x"]"#, 100), Some(4));
         // An unterminated string swallows the rest.
-        assert_eq!(json_value_count(br#"{"a":"[,,,,"#, 100), Some(3));
+        assert_eq!(json_value_count(br#"{"a":"[,,,,"#, 100), Some(22));
         // The limit stops the scan.
         let zeros = format!("[{}]", vec!["0"; 1_000_001].join(","));
         assert_eq!(json_value_count(zeros.as_bytes(), 1_000_000), None);
         let fine = format!("[{}]", vec!["0"; 999_998].join(","));
-        assert_eq!(json_value_count(fine.as_bytes(), 1_000_000), Some(999_999));
+        assert_eq!(json_value_count(fine.as_bytes(), 1_000_000), Some(1_000_000));
+    }
+
+    #[test]
+    fn object_heavy_bodies_are_weighted_by_their_allocations() {
+        // 50,001 single-key objects: about 1.1M weighted units, refused.
+        let objects = format!("[{}]", vec![r#"{"":0}"#; 50_001].join(","));
+        assert_eq!(json_value_count(objects.as_bytes(), MAX_JSON_VALUES), None);
+        // 45,000 of them fit (22 units each).
+        let fewer = format!("[{}]", vec![r#"{"":0}"#; 45_000].join(","));
+        assert!(json_value_count(fewer.as_bytes(), MAX_JSON_VALUES).is_some());
+    }
+
+    /// A Claude Code-sized request: a 200 KB system prompt, 40 tool definitions with nested
+    /// schemas and 100 messages of mixed blocks.
+    fn realistic_request() -> Value {
+        let tools: Vec<Value> = (0..40)
+            .map(|i| {
+                let props: serde_json::Map<String, Value> = (0..8)
+                    .map(|p| {
+                        (
+                            format!("param_{p}"),
+                            json!({"type": "string", "description": "d".repeat(200),
+                                                     "enum": ["a", "b", "c"]}),
+                        )
+                    })
+                    .collect();
+                json!({"name": format!("Tool{i}"), "description": "x".repeat(2000), "input_schema": {
+                    "type": "object", "properties": props, "required": ["param_0", "param_1"],
+                    "additionalProperties": false, "$schema": "http://json-schema.org/draft-07/schema#"}})
+            })
+            .collect();
+        let messages: Vec<Value> = (0..100)
+            .map(|i| match i % 4 {
+                0 => json!({"role": "user", "content": [{"type": "text", "text": "q".repeat(3000)}]}),
+                1 => json!({"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "", "signature": "s".repeat(400)},
+                    {"type": "text", "text": "a".repeat(500)},
+                    {"type": "tool_use", "id": format!("toolu_{i}"), "name": "Read",
+                     "input": {"file_path": "/repo/src/main.rs", "offset": 1, "limit": 2000}}]}),
+                2 => json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": format!("toolu_{}", i - 1),
+                    "content": [{"type": "text", "text": "r".repeat(8000)}], "cache_control": {"type": "ephemeral"}}]}),
+                _ => json!({"role": "system", "output_config": {"effort": "medium"},
+                    "content": [{"type": "text", "text": "y".repeat(300), "cache_control": {"type": "ephemeral"}}]}),
+            })
+            .collect();
+        json!({"model": "claude-sonnet-5-5", "max_tokens": 128000, "stream": true,
+               "thinking": {"type": "adaptive", "display": "omitted"},
+               "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
+               "output_config": {"effort": "medium"}, "metadata": {"user_id": "u"},
+               "system": [{"type": "text", "text": "S".repeat(200_000), "cache_control": {"type": "ephemeral"}}],
+               "tools": tools, "messages": messages})
+    }
+
+    #[test]
+    fn a_realistic_claude_code_request_is_well_under_the_value_limit() {
+        let req = realistic_request();
+        assert_eq!(request_policy(&req), Ok(()));
+        let body = serde_json::to_vec(&req).unwrap();
+        assert!(body.len() > 200_000);
+        let n = json_value_count(&body, MAX_JSON_VALUES).unwrap();
+        assert!(n < MAX_JSON_VALUES / 20, "{n} weighted units");
+    }
+
+    #[test]
+    fn a_flagged_iteration_flags_the_call_for_the_floor() {
+        let (u, _) = usage_from_json(
+            br#"{"usage":{"iterations":[{"type":"compaction","input_tokens":5},{"type":"message","input_tokens":1}]}}"#,
+        )
+        .unwrap();
+        assert!(u.any_flagged() && !u.flagged);
+        let (u, _) = usage_from_json(
+            br#"{"usage":{"iterations":[{"type":"message","input_tokens":1,
+            "server_tool_use":{"web_search_requests":1}}]}}"#,
+        )
+        .unwrap();
+        assert!(u.any_flagged(), "a server tool inside an iteration");
+        let (u, _) = usage_from_json(br#"{"usage":{"iterations":[{"type":"message","input_tokens":1}]}}"#).unwrap();
+        assert!(!u.any_flagged());
     }
 
     #[test]

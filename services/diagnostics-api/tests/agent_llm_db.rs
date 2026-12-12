@@ -777,7 +777,10 @@ async fn a_non_message_iteration_is_charged_six_times(db: PgPool) {
     let (id, token) = make_run(&db, 5.0).await;
     call(&t, llm_req("/v1/messages", Auth::Bearer(&token), SONNET_BODY)).await;
     settled(&t).await;
-    let expected = 6.0 * (10_000.0 * 0.1) / 1e6 + (10.0 * 2.0 + 5.0 * 10.0) / 1e6;
+    // The advisor pass at 6x, the message at its price; a flagged call costs at least its
+    // reservation, which is more here.
+    let six_x: f64 = 6.0 * (10_000.0 * 0.1) / 1e6 + (10.0 * 2.0 + 5.0 * 10.0) / 1e6;
+    let expected = six_x.max(sonnet_reservation());
     let sp = spend(&db, id).await;
     assert!(close(sp.usd, expected), "{sp:?} vs {expected}");
 }
@@ -818,6 +821,34 @@ async fn a_body_with_too_many_json_values_gets_413_before_parsing(db: PgPool) {
     assert_eq!(up.count(), 1);
     settled(&t).await;
     assert_eq!(spend(&db, id).await.requests, 1);
+}
+
+#[sqlx::test]
+async fn a_body_of_50001_single_key_objects_gets_413(db: PgPool) {
+    let up = upstream(sse_handler()).await;
+    let t = llm_app(db.clone(), &up.base);
+    let (_, token) = make_run(&db, 5.0).await;
+    // Only about 150K raw values, but each object is a BTreeMap node: weighted, over the limit.
+    let objects = vec![r#"{"":0}"#; 50_001].join(",");
+    let body = format!(r#"{{"model":"claude-sonnet-5-5","max_tokens":10,"messages":[{objects}]}}"#);
+    let (st, _, out) = call(&t, llm_req("/v1/messages", Auth::Bearer(&token), body)).await;
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE, "{out}");
+    assert!(out.contains("too many JSON values"), "{out}");
+    assert_eq!(up.count(), 0);
+}
+
+#[sqlx::test]
+async fn a_flagged_iteration_with_tiny_usage_is_charged_at_least_the_reservation(db: PgPool) {
+    let body = r#"{"model":"claude-sonnet-5-5","usage":{"input_tokens":1,"output_tokens":1,"iterations":[
+        {"type":"compaction","input_tokens":1,"output_tokens":1},
+        {"type":"message","input_tokens":1,"output_tokens":1}]}}"#;
+    let up = upstream(json_reply(200, body)).await;
+    let t = llm_app(db.clone(), &up.base);
+    let (id, token) = make_run(&db, 5.0).await;
+    call(&t, llm_req("/v1/messages", Auth::Bearer(&token), SONNET_BODY)).await;
+    settled(&t).await;
+    let sp = spend(&db, id).await;
+    assert!(sp.usd >= sonnet_reservation() - 1e-9, "{sp:?} vs {}", sonnet_reservation());
 }
 
 #[sqlx::test]
