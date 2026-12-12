@@ -417,3 +417,108 @@ test('a forward that throws returns 502 and the proxy keeps serving', async () =
     assert.equal((await request(port, { url: '/nope' })).status, 404);
   } finally { proxy.closeAllConnections?.(); upstream.closeAllConnections?.(); proxy.close(); upstream.close(); }
 });
+
+// ---- fix round 2: abort accounting ----
+const SONNET_BODY = '{"model":"claude-sonnet-5-5","max_tokens":1000}';
+const sonnetReservation = ((Buffer.byteLength(SONNET_BODY) / 4) * 2 + 1000 * 10) / 1e6; // about 0.01
+
+function abortingClient(port, body, { when }) {
+  return new Promise((resolve) => {
+    const req = http.request({ host: '127.0.0.1', port, method: 'POST', path: '/v1/messages' }, (res) => {
+      res.on('error', () => {});
+      res.on('close', resolve);
+      if (when === 'data') res.once('data', () => req.destroy());
+    });
+    req.on('error', () => resolve());
+    req.end(body);
+    if (when === 'early') setTimeout(() => { req.destroy(); resolve(); }, 60);
+  });
+}
+
+test('C1: client abort before upstream headers charges the reservation and releases it', async () => {
+  let calls = 0;
+  const t = await setup({ capUsd: sonnetReservation * 2.5, handler: (q, res) => {
+    calls += 1;
+    const delay = calls === 1 ? 300 : 0;
+    setTimeout(() => {
+      if (res.destroyed) return;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"model":"claude-sonnet-5-5","usage":{"input_tokens":1,"output_tokens":1}}');
+    }, delay);
+  } });
+  try {
+    await abortingClient(t.port, SONNET_BODY, { when: 'early' });
+    await sleep(150);
+    const s = t.usages.at(-1);
+    assert.ok(s, 'abort was charged');
+    assert.ok(s.total_usd >= sonnetReservation - 1e-12, `${s.total_usd}`);
+    // had the reservation leaked, 3 x reservation > cap and this would be 429
+    const r = await request(t.port, { body: SONNET_BODY });
+    assert.equal(r.status, 200);
+  } finally { t.close(); }
+});
+
+test('C2: abort after message_start but before message_delta charges at least the reservation', async () => {
+  const t = await setup({ capUsd: 100, handler: (q, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(SSE.slice(0, SSE.indexOf('event: message_delta')));
+    // never finishes
+  } });
+  try {
+    await abortingClient(t.port, SONNET_BODY, { when: 'data' });
+    await sleep(150);
+    const s = t.usages.at(-1);
+    assert.ok(s, 'abort was charged');
+    assert.ok(s.total_usd >= sonnetReservation - 1e-12, `${s.total_usd} < ${sonnetReservation}`);
+  } finally { t.close(); }
+});
+
+test('I1: slow client closing after upstream finished still settles', async () => {
+  const pad = (': ' + 'x'.repeat(1000) + '\n').repeat(32 * 1024); // about 32 MB of SSE comments
+  const t = await setup({ capUsd: sonnetReservation * 2.5, handler: (q, res) => {
+    if (t.seen.length > 1) { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"model":"claude-sonnet-5-5","usage":{"input_tokens":1,"output_tokens":1}}'); return; }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(SSE.slice(0, SSE.indexOf('event: content_block_delta')) + pad);
+  } });
+  try {
+    await new Promise((resolve) => {
+      const req = http.request({ host: '127.0.0.1', port: t.port, method: 'POST', path: '/v1/messages' }, (res) => {
+        res.pause(); // never read: proxy backs up
+        res.on('error', () => {});
+        setTimeout(() => { req.destroy(); resolve(); }, 300);
+      });
+      req.on('error', () => {});
+      req.end(SONNET_BODY);
+    });
+    await sleep(200);
+    const s = t.usages.at(-1);
+    assert.ok(s, 'close was charged');
+    assert.ok(s.total_usd >= sonnetReservation - 1e-12);
+    const r = await request(t.port, { body: SONNET_BODY });
+    assert.equal(r.status, 200);
+  } finally { t.close(); }
+});
+
+test('connect refused is free and releases the reservation', async () => {
+  const dead = http.createServer();
+  const deadPort = await listen(dead);
+  dead.close();
+  const usages = [];
+  const proxy = createProxy({ upstream: `http://127.0.0.1:${deadPort}`, apiKey: REAL_KEY, capUsd: sonnetReservation * 1.5, prices, onUsage: (s) => usages.push(s) });
+  const port = await listen(proxy);
+  try {
+    // two requests would both be refused with 429 if the first reservation leaked
+    assert.equal((await request(port, { body: SONNET_BODY })).status, 502);
+    assert.equal((await request(port, { body: SONNET_BODY })).status, 502);
+    assert.equal(usages.length, 0);
+  } finally { proxy.closeAllConnections?.(); proxy.close(); }
+});
+
+test('a 33 MiB body gets 413 without contacting upstream', async () => {
+  const t = await setup({ capUsd: 100, handler: sseHandler });
+  try {
+    const r = await request(t.port, { body: Buffer.alloc(33 * 1024 * 1024, 0x20) });
+    assert.equal(r.status, 413);
+    assert.equal(t.seen.length, 0);
+  } finally { t.close(); }
+});

@@ -119,6 +119,7 @@ function emptyTokens() {
 const ROUTE_MESSAGES = '/v1/messages';
 const ROUTE_COUNT = '/v1/messages/count_tokens';
 const DEFAULT_MAX_TOKENS = 32000;
+const MAX_BODY_BYTES = 32 * 1024 * 1024;
 const BUDGET_BODY = '{"type":"error","error":{"type":"rate_limit_error","message":"agent run budget reached"}}';
 
 export function createProxy({ upstream, apiKey, capUsd, prices, onUsage }) {
@@ -143,18 +144,22 @@ export function createProxy({ upstream, apiKey, capUsd, prices, onUsage }) {
     res.end(body);
   }
 
-  // usage === null means "no usage observed": charge the reservation instead.
-  function settle(usage, modelKey, reservation, chargeReservationIfMissing) {
+  // A metered request settles exactly once (see settleOnce). It is free ONLY for a
+  // connect-phase failure, before any bytes of the request were written upstream
+  // (mode 'free'). Every other incomplete outcome (client abort, upstream reset, timeout,
+  // paused stream closed early) is charged max(actual, reservation): the gateway may
+  // already have billed for output we never saw.
+  //   'free'       release the reservation, charge nothing
+  //   'incomplete' charge max(actual cost, reservation)
+  //   'complete'   charge actual cost; with no usage, charge the reservation only for 2xx
+  function settle(usage, modelKey, reservation, mode) {
     reserved = Math.max(0, reserved - reservation);
+    if (mode === 'free') return;
+    const actual = usage ? costOf(usage, modelKey, prices) : 0;
     let cost;
-    if (usage) {
-      cost = costOf(usage, modelKey, prices);
-      for (const k of USAGE_KEYS) state.tokens[k] += usage[k] || 0;
-    } else if (chargeReservationIfMissing) {
-      cost = reservation;
-    } else {
-      return;
-    }
+    if (mode === 'incomplete') cost = Math.max(actual, reservation);
+    else cost = usage ? actual : reservation;
+    if (usage) for (const k of USAGE_KEYS) state.tokens[k] += usage[k] || 0;
     state.model_costs[modelKey] = (state.model_costs[modelKey] || 0) + cost;
     state.total_usd += cost;
     state.requests += 1;
@@ -177,9 +182,23 @@ export function createProxy({ upstream, apiKey, capUsd, prices, onUsage }) {
     }
     const metered = pathname === ROUTE_MESSAGES;
     const chunks = [];
-    req.on('data', (c) => chunks.push(c));
+    let size = 0;
+    let tooBig = false;
+    req.on('data', (c) => {
+      size += c.length;
+      if (tooBig) return;
+      if (size > MAX_BODY_BYTES) {
+        tooBig = true;
+        chunks.length = 0;
+        res.setHeader('connection', 'close');
+        reply(res, 413, '{"type":"error","error":{"type":"request_too_large","message":"request body too large"}}');
+        return; // keep draining so the client can finish writing
+      }
+      chunks.push(c);
+    });
     req.on('error', () => { try { res.destroy(); } catch { /* ignore */ } });
     req.on('end', () => {
+      if (tooBig) return;
       const body = Buffer.concat(chunks);
       let reqModel;
       let maxTokens = DEFAULT_MAX_TOKENS;
@@ -201,15 +220,15 @@ export function createProxy({ upstream, apiKey, capUsd, prices, onUsage }) {
       }
       reserved += reservation;
       let released = false;
-      const settleOnce = (usage, modelKey, charge) => {
+      const settleOnce = (usage, modelKey, mode) => {
         if (released) return;
         released = true;
-        settle(usage, modelKey, reservation, charge);
+        settle(usage, modelKey, reservation, mode);
       };
       try {
         forward(req, res, body, { pathname, query, metered, reqKey, settleOnce });
       } catch {
-        settleOnce(null, reqKey, false);
+        settleOnce(null, reqKey, 'free'); // nothing was sent upstream
         reply(res, 502, '{"type":"error","error":{"type":"api_error","message":"proxy forward failed"}}');
       }
     });
@@ -258,9 +277,9 @@ export function createProxy({ upstream, apiKey, capUsd, prices, onUsage }) {
           }
         } catch { usage = null; }
         const key = resolveModel(respModel, prices) || reqKey;
-        // No usage: charge the reservation for aborted or successful-but-unparsable
-        // responses; a complete non-2xx without usage is a rejection and costs nothing.
-        settleOnce(usage, key, !complete || ok);
+        // Incomplete: max(actual, reservation). Complete 2xx without usage: reservation.
+        // A complete non-2xx without usage is an upstream rejection and costs nothing.
+        settleOnce(usage, key, complete ? (ok || usage ? 'complete' : 'free') : 'incomplete');
       };
 
       ures.on('data', (chunk) => {
@@ -276,14 +295,18 @@ export function createProxy({ upstream, apiKey, capUsd, prices, onUsage }) {
       ures.on('end', () => { finish(true); res.end(); });
       ures.on('error', () => { finish(false); res.destroy(); });
       ures.on('aborted', () => { finish(false); res.destroy(); });
-      res.on('close', () => { if (!ures.complete) { finish(false); ures.destroy(); } });
+      res.on('close', () => { finish(false); ures.destroy(); }); // no-op if already settled
     });
 
-    up.on('error', () => {
-      settleOnce(null, reqKey, false);
+    up.on('error', (err) => {
+      // Free only if the connection was never established. Any later error (reset,
+      // hang up after the client aborted, timeout) may still have been billed.
+      const connectFailure = ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN'].includes(err?.code) && !clientAborted;
+      settleOnce(null, reqKey, connectFailure ? 'free' : 'incomplete');
       reply(res, 502, '{"type":"error","error":{"type":"api_error","message":"upstream connection failed"}}');
     });
-    res.on('close', () => { if (!res.writableFinished) up.destroy(); });
+    let clientAborted = false;
+    res.on('close', () => { if (!res.writableFinished) { clientAborted = true; up.destroy(); } });
     up.end(body);
   }
 
