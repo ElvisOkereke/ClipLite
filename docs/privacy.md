@@ -61,7 +61,7 @@ No other service receives report contents.
 - If you're offline, reports wait on your PC (at most 20 reports or 50 MB, oldest dropped first) in the `reports` folder of ClipLite's data folder (`%USERPROFILE%\.cliplite\reports`). Use **Open reports folder** to see them.
 - If the same problem happens again within 24 hours, ClipLite only sends a small "seen again" count instead of another full report.
 
-**Retention:** report files are deleted after **90 days**. The summary data (the fields listed above, without logs) is deleted after **1 year**. A temporary copy made while working on a bug fix is deleted when that work ends, and within about 4 hours at most.
+**Retention:** report files are deleted after **90 days**. The summary data (the fields listed above, without logs) is deleted after **1 year**. A temporary copy made while working on a bug fix is deleted when that work ends, and within about 5 hours at most.
 
 ## When this policy changes
 
