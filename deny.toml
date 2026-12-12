@@ -6,16 +6,16 @@
 ignore = [
     { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.37/0.39 quadratic duplicate-attribute check; transitive via tauri-winrt-notification/notify-rust (and tauri on other targets), parses only local trusted XML, no compatible fix" },
     { id = "RUSTSEC-2026-0195", reason = "quick-xml NsReader unbounded namespace allocation; transitive via notify-rust/tauri, trusted local input only, no compatible fix" },
-    { id = "RUSTSEC-2026-0367", reason = "zip 2.x extract() SUID/SGID; we never call extract(), only ZipArchive in-memory reads/ZipWriter, fix needs zip major bump (follow-up)" },
+    { id = "RUSTSEC-2026-0367", reason = "zip 2.x extract() SUID/SGID; we never call extract() (enforced by clippy disallowed-methods in services/diagnostics-api), only ZipArchive in-memory reads/ZipWriter, fix needs zip major bump (follow-up)" },
     { id = "RUSTSEC-2026-0368", reason = "zip 2.x extract() symlink targets; we never call extract(), fix needs zip major bump (follow-up)" },
     { id = "RUSTSEC-2026-0369", reason = "zip 2.x extract() permissions via symlinks; we never call extract(), fix needs zip major bump (follow-up)" },
     { id = "RUSTSEC-2026-0429", reason = "zip 2.x extract() abort on large symlink; we never call extract(), fix needs zip major bump (follow-up)" },
     { id = "RUSTSEC-2026-0545", reason = "zip AES entries auth check; aes-crypto feature is not enabled and we never decrypt, fix needs zip major bump (follow-up)" },
     { id = "RUSTSEC-2026-0548", reason = "zip ZipStreamReader header mismatch; we only use ZipArchive (central directory), never ZipStreamReader, fix needs zip major bump (follow-up)" },
-    { id = "RUSTSEC-2026-0459", reason = "libsqlite3-sys bundled SQLite CVE via rusqlite 0.31 (local diagnostics queue DB, no untrusted SQL); needs rusqlite major bump (follow-up)" },
+    { id = "RUSTSEC-2026-0459", reason = "libsqlite3-sys bundled SQLite CVE via rusqlite 0.31 (local diagnostics queue DB, no untrusted SQL); needs rusqlite major bump, which also raises MSRV to 1.89 (follow-up)" },
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice; no drop-in replacement yet, widely used transitively (sqlx, tauri)" },
-    { id = "RUSTSEC-2023-0071", reason = "rsa Marvin timing attack; transitive via jsonwebtoken, no fixed version available, service only verifies tokens (no RSA decryption)" },
-    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint timing issues; transitive via jsonwebtoken ECDSA/RSA deps, fix needs upstream major bump (follow-up)" },
+    { id = "RUSTSEC-2023-0071", reason = "patched rsa 0.10 exists but jsonwebtoken 10 pins rsa 0.9; the server signs GitHub App JWTs over server-chosen claims (blinded) and verifies OIDC tokens; low risk; revisit when jsonwebtoken supports rsa 0.10" },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 comes in only via p256/p384 (elliptic-curve) under jsonwebtoken; the service pins RS256 so ECDSA never handles secrets; fix needs upstream major bump (follow-up)" },
     { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 backend bug; only affects nightly/avx512 backend builds, we build on stable; transitive via jsonwebtoken, pinned ^4 by ed25519-dalek" },
 ]
 

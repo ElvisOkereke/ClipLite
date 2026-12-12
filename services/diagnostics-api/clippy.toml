@@ -1,0 +1,6 @@
+# deny.toml ignores several zip advisories on the premise that we only read
+# archives with ZipArchive (central directory) and never extract to disk.
+disallowed-methods = [
+    { path = "zip::read::ZipArchive::extract", reason = "zip advisories ignored in deny.toml assume no extract(); see deny.toml" },
+    { path = "zip::read::ZipArchive::extract_unwrapped_root_dir", reason = "zip advisories ignored in deny.toml assume no extract(); see deny.toml" },
+]
