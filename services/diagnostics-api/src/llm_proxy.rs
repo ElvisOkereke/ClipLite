@@ -1179,9 +1179,10 @@ impl Metered {
         sum.max(top)
     }
 
-    fn settle(&mut self, outcome: Outcome) {
+    /// Computes what to persist for `outcome`; `None` when already settled (exactly once).
+    fn prepare(&mut self, outcome: Outcome) -> Option<Option<(f64, Usage)>> {
         if std::mem::replace(&mut self.settled, true) {
-            return;
+            return None;
         }
         let usage = match outcome {
             Outcome::Free => None,
@@ -1211,7 +1212,12 @@ impl Metered {
                 None => None, // an upstream rejection
             },
         };
-        let charge = cost.map(|c| (round_up(c), usage.map(|(u, _)| u.totals()).unwrap_or_default()));
+        Some(cost.map(|c| (round_up(c), usage.map(|(u, _)| u.totals()).unwrap_or_default())))
+    }
+
+    /// Settles in the background: for streaming bodies and drops, which outlive the handler.
+    fn settle(&mut self, outcome: Outcome) {
+        let Some(charge) = self.prepare(outcome) else { return };
         let (meter, db, run_id, reservation) =
             (self.state.meter.clone(), self.state.db.clone(), self.run_id, self.reservation);
         match tokio::runtime::Handle::try_current() {
@@ -1221,6 +1227,16 @@ impl Metered {
             // The reservation stays in the database and is charged at the next startup.
             Err(_) => tracing::error!(run_id, "llm proxy: no runtime to settle a call on"),
         }
+    }
+
+    /// Settles before returning, for responses the proxy itself produces: the reservation is
+    /// released in the database before the client sees the reply, so a follow-up request
+    /// cannot find it still counted.
+    async fn settle_now(&mut self, outcome: Outcome) {
+        let Some(charge) = self.prepare(outcome) else { return };
+        let (meter, db, run_id, reservation) =
+            (self.state.meter.clone(), self.state.db.clone(), self.run_id, self.reservation);
+        persist(meter, db, run_id, reservation, charge).await;
     }
 }
 
@@ -1401,8 +1417,9 @@ async fn proxy(
         Err(e) => {
             // Free only if the connection was never made (nothing was sent).
             let outcome = if e.is_connect() { Outcome::Free } else { Outcome::Incomplete };
-            if let Some(m) = meter.as_mut() {
-                m.settle(outcome);
+            if let Some(mut m) = meter.take() {
+                m.settle_now(outcome).await;
+                drop(m); // frees the in-flight slot before the reply
             }
             tracing::warn!(run_id = run.id, "llm proxy: upstream request failed: {}", e.without_url());
             return json(StatusCode::BAD_GATEWAY, BAD_GATEWAY_BODY);

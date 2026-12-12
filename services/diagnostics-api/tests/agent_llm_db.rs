@@ -295,6 +295,13 @@ async fn a_refused_connection_is_free_and_releases_the_reservation(db: PgPool) {
         let (st, _, out) = call(&t, llm_req("/v1/messages", Auth::Bearer(&token), SONNET_BODY)).await;
         assert_eq!(st, StatusCode::BAD_GATEWAY, "{out}");
         assert!(!out.contains(KEY));
+        // No settled() wait: the reply must already have released the reservation.
+        let reserved: f64 = sqlx::query_scalar("SELECT reserved_usd::float8 FROM agent_runs WHERE id = $1")
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(reserved, 0.0, "reservation still held when the 502 was returned");
     }
     settled(&t).await;
     assert_eq!(
