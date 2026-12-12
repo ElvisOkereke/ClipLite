@@ -18,9 +18,11 @@ export const REASONS = {
   over_budget: 'The monthly agent budget does not cover this run.',
   budget_unavailable: 'The budget ledger could not be read, so the run did not start.',
   design_not_merged: '`agent:build` needs a merged design PR from branch `agent/design-<issue>` first.',
+  session_failed: 'The run could not open its server-side model session.',
+  rerun_needs_all_jobs: 'A re-run of only the failed jobs cannot open a new model session. Use "Re-run all jobs" instead.',
   evidence_unavailable: 'The private evidence for this issue could not be fetched.',
   setup_failed: 'The runner setup failed before the agent started.',
-  agent_failed: 'The agent stopped with an error or ran out of its per-run budget.',
+  agent_failed: 'The agent stopped with an error or ran out of its per-run or monthly budget.',
   no_changes: 'The agent finished without changing any files.',
   guard_rejected: 'The change touched protected paths or removed or disabled tests.',
   leak_detected: 'The change or its description contained private diagnostics data.',
@@ -102,26 +104,10 @@ export function parseChecks(s) {
   return out;
 }
 
-export function parseCost(json) {
-  let c;
-  try { c = typeof json === 'string' ? JSON.parse(json) : json; } catch { c = null; }
-  const t = c?.tokens || {};
-  return {
-    total_usd: num(c?.total_usd),
-    tokens: {
-      input_tokens: int(t.input_tokens),
-      output_tokens: int(t.output_tokens),
-      cache_read_input_tokens: int(t.cache_read_input_tokens),
-      cache_creation_input_tokens: int(t.cache_creation_input_tokens),
-    },
-  };
-}
-
 const TEST_PATH = /(_tests?\.rs$|\/tests\/|\.test\.[cm]?[jt]sx?$|\.spec\.[cm]?[jt]sx?$)/;
 const code = (p) => '`' + String(p).replace(/`/g, "'").replace(/[\r\n]/g, ' ') + '`';
 
-export function buildPrBody({ template, issue, kind, model, capUsd, files, checks, cost, hardware, notes, runUrl }) {
-  const c = parseCost(cost);
+export function buildPrBody({ template, issue, kind, model, capUsd, files, checks, hardware, notes, runUrl }) {
   const list = (files || []).slice(0, 200);
   const tests = list.filter((f) => TEST_PATH.test(f.path) && f.status !== 'deleted');
   const checkLines = CHECK_NAMES.map((k) => `- ${k}: ${checks?.[k] || 'skipped'}`);
@@ -137,8 +123,7 @@ export function buildPrBody({ template, issue, kind, model, capUsd, files, check
       : 'No hardware-sensitive paths changed.',
     cost: [
       `- model: ${code(model)}, run cap $${num(capUsd)}`,
-      costValid(cost) ? `- estimated cost: $${c.total_usd.toFixed(4)}` : '- estimated cost: unknown (the ledger charges the full run cap)',
-      `- tokens: input ${c.tokens.input_tokens}, output ${c.tokens.output_tokens}, cache read ${c.tokens.cache_read_input_tokens}, cache write ${c.tokens.cache_creation_input_tokens}`,
+      '- spend: metered per call by the diagnostics server; the agent ledger holds the total',
       runUrl ? `- run: ${runUrl}` : '',
     ].filter(Boolean).join('\n'),
     closes: `Closes #${int(issue)}\n\nOpened by the agent workflow (\`agent:${KINDS.has(kind) ? kind : 'fix'}\`). Draft: the agent never merges.`,
@@ -164,32 +149,10 @@ export function blockedComment(reason, runUrl) {
   return lines.join('\n');
 }
 
-// True when the summary carries a finite numeric total (the proxy's own format).
-export function costValid(json) {
-  let c;
-  try { c = typeof json === 'string' ? JSON.parse(json) : json; } catch { return false; }
-  return !!c && typeof c === 'object' && typeof c.total_usd === 'number' && Number.isFinite(c.total_usd);
-}
-
-export const MAX_RUN_CAP = 20; // the largest label cap, used when the run cap itself is unknown
-
-// Fail closed: a missing, unparsable or non-finite cost is charged the full run cap. Only
-// agentRan === false (the Claude step never started, from the runner's step outcome) may
-// record $0 for a missing cost.
-export function finishBody({ outcome, prUrl, summary, capUsd, agentRan = true }) {
-  const c = parseCost(summary);
-  const cap = Number.isFinite(Number(capUsd)) && Number(capUsd) > 0 ? Number(capUsd) : MAX_RUN_CAP;
-  let est;
-  if (costValid(summary)) est = Math.max(0, c.total_usd);
-  else est = agentRan === false ? 0 : cap;
-  const body = {
-    input_tokens: c.tokens.input_tokens,
-    output_tokens: c.tokens.output_tokens,
-    cache_read_tokens: c.tokens.cache_read_input_tokens,
-    cache_write_tokens: c.tokens.cache_creation_input_tokens,
-    est_usd: Math.min(est, 99999),
-    outcome: OUTCOMES.has(outcome) ? outcome : 'error',
-  };
+// The ledger finish body: outcome and pr_url only. The server meters every model call
+// itself, so no cost or token count is taken from the runner.
+export function finishBody({ outcome, prUrl }) {
+  const body = { outcome: OUTCOMES.has(outcome) ? outcome : 'error' };
   if (typeof prUrl === 'string' && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(prUrl)) body.pr_url = prUrl;
   return body;
 }
@@ -251,7 +214,6 @@ function main() {
         capUsd: env.CAP_USD,
         files,
         checks: parseChecks(env.CHECKS),
-        cost: env.COST_JSON,
         hardware: env.HARDWARE === 'true',
         notes,
         runUrl: env.RUN_URL,
@@ -263,9 +225,7 @@ function main() {
       fs.writeFileSync(a.out, blockedComment(a.reason, a['run-url']));
       break;
     case 'finish-body':
-      fs.writeFileSync(a.out, JSON.stringify(finishBody({
-        outcome: a.outcome, prUrl: a['pr-url'], summary: env.COST_JSON, capUsd: a.cap, agentRan: a['agent-ran'] !== 'false',
-      })));
+      fs.writeFileSync(a.out, JSON.stringify(finishBody({ outcome: a.outcome, prUrl: a['pr-url'] })));
       break;
     case 'chunks': {
       const b64 = fs.readFileSync(a.in).toString('base64');
@@ -281,18 +241,8 @@ function main() {
       fs.writeFileSync(a.out, Buffer.from(b64, 'base64'));
       break;
     }
-    case 'cost': {
-      // Proxy summary -> one-line, coerced JSON for a job output.
-      let s = null;
-      try { s = JSON.parse(fs.readFileSync(a.in, 'utf8')); } catch { s = null; }
-      const c = parseCost(s);
-      // An invalid summary is handed on as {} so the ledger charges the cap.
-      appendOutput([`cost_json=${costValid(s) ? JSON.stringify(c) : '{}'}`, `capped=${s?.capped === true}`]);
-      console.log(`cost: $${c.total_usd.toFixed(4)} over ${int(s?.requests)} request(s)`);
-      break;
-    }
     default:
-      console.error('usage: compose.mjs prompt|notes|pr-body|comment|finish-body|chunks|join|cost ...');
+      console.error('usage: compose.mjs prompt|notes|pr-body|comment|finish-body|chunks|join ...');
       process.exit(2);
   }
 }

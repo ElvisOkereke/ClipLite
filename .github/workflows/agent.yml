@@ -7,9 +7,14 @@ name: agent
 # Rules this file keeps (do not break them when editing):
 # - Untrusted text (issue title and body, label name, evidence, agent output) is never put
 #   into a script with ${{ }}. Scripts read it from the event file, env vars or files.
-# - The Claude step holds no secrets: the model key lives only in the budget proxy
-#   process, the evidence and ledger tokens only in their own steps, and the agent job's
-#   GITHUB_TOKEN is contents: read with no credentials left in .git/config.
+# - The agent job (where agent-written code runs) holds no secrets. The model key lives
+#   only in the diagnostics API (Cloud Run); the ledger token only in preflight and publish,
+#   which run on Ubuntu and execute no agent code. The agent job exchanges a GitHub OIDC
+#   token for a per-run token (masked) that works only for this run's evidence and its
+#   server-metered model calls, and dies when publish finishes the run. Its GITHUB_TOKEN
+#   is contents: read with no credentials left in .git/config.
+# - Spend is metered by the server, per call, against the run cap and the monthly cap.
+#   No cost is taken from the runner.
 # - Only the publish job can push, and it re-checks the patch itself (guard, evidence leak
 #   scan) from a trusted copy of the tooling before pushing.
 # - Evidence is never printed, uploaded or committed, and is deleted in always() steps.
@@ -49,7 +54,11 @@ jobs:
       timeout_minutes: ${{ steps.decide.outputs.timeout_minutes }}
       issue: ${{ steps.decide.outputs.issue }}
       design_files: ${{ steps.decide.outputs.design_files }}
+      # The ledger row (not secret), the GitHub run attempt it was opened for, and the
+      # public key the agent job seals its run token to for the publish job.
       run_id: ${{ steps.ledger.outputs.run_id }}
+      row_attempt: ${{ steps.ledger.outputs.row_attempt }}
+      handoff_pub: ${{ steps.ledger.outputs.handoff_pub }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -76,6 +85,8 @@ jobs:
           BUDGET_FILE: ${{ runner.temp }}/budget.json
         run: node tools/agent/preflight.mjs decide
 
+      # One row per GitHub run attempt (the server refuses a duplicate with 409). A later
+      # attempt ("Re-run all jobs") opens its own "<label>:rerun" row with the same cap.
       - name: Open ledger row
         id: ledger
         if: steps.decide.outputs.run == 'true'
@@ -85,7 +96,11 @@ jobs:
           ISSUE: ${{ steps.decide.outputs.issue }}
           LABEL: ${{ steps.decide.outputs.label }}
           MODEL: ${{ steps.decide.outputs.model }}
-        run: node tools/agent/api.mjs create-run --issue "$ISSUE" --label "$LABEL" --model "$MODEL"
+          GH_RUN_ID: ${{ github.run_id }}
+          GH_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          node tools/agent/api.mjs create-run --issue "$ISSUE" --label "$LABEL" --model "$MODEL" \
+            --gh-run-id "$GH_RUN_ID" --gh-attempt "$GH_RUN_ATTEMPT"
 
       - name: Mark running
         if: steps.decide.outputs.run == 'true'
@@ -118,22 +133,25 @@ jobs:
     needs: preflight
     if: needs.preflight.outputs.run == 'true'
     runs-on: windows-latest
+    # The server only issues a run token to an OIDC token from this workflow on main in
+    # environment "agent". This job references no secrets, so none are in its env.
     environment: agent
     # fix/upkeep 60, design 30, build 120 (from preflight). Claude Code 2.1.333 has no
-    # --max-turns; time and --max-budget-usd bound the run, and the proxy enforces the cap.
+    # --max-turns; time and --max-budget-usd bound the run, and the server enforces the
+    # run and monthly caps on every model call.
     timeout-minutes: ${{ fromJSON(needs.preflight.outputs.timeout_minutes) }}
     permissions:
       contents: read
+      id-token: write
     defaults:
       run:
         shell: bash
     outputs:
       outcome: ${{ steps.collect.outputs.outcome }}
       reason: ${{ steps.collect.outputs.reason }}
-      cost_json: ${{ steps.collect.outputs.cost_json }}
-      # From the runner's own step outcome, not from files the agent could rewrite. A
-      # missing cost is charged the run cap unless this is 'false'.
-      agent_ran: ${{ steps.claude.outcome == 'success' || steps.claude.outcome == 'failure' || steps.claude.outcome == 'cancelled' }}
+      # The run token sealed to preflight's handoff key: only a job holding the ledger
+      # token can open it. Publish uses it for its own evidence fetch.
+      run_token_sealed: ${{ steps.session.outputs.run_token_sealed }}
       checks: ${{ steps.checks.outputs.checks }}
       notes_b64: ${{ steps.handoff.outputs.notes_b64 }}
       patch_sha256: ${{ steps.handoff.outputs.patch_sha256 }}
@@ -157,30 +175,43 @@ jobs:
           T="$RUNNER_TEMP"
           mkdir -p "$T/agent-in" "$T/agent-out" "$T/agent-run" "$T/trusted"
           cp tools/agent/guard.mjs tools/agent/compose.mjs tools/agent/contain.ps1 tools/agent/prompt.md "$T/trusted/"
-          echo budget_unavailable > "$T/agent-run/reason"
+          echo session_failed > "$T/agent-run/reason"
 
-      - name: Re-check budget
+      # No separate budget re-check here: this job holds no ledger token, and the server
+      # refuses any model call that would pass the run cap or the monthly cap (it counts
+      # spend plus open reservations), so a run that no longer fits stops at its first call.
+      #
+      # Runs before any agent code exists on this runner, and uses up the run's only
+      # session, so code that runs later cannot open another one. The OIDC token and the
+      # run token are masked before anything else happens with them.
+      - name: Open the run session
+        id: session
         env:
-          AGENT_LEDGER_TOKEN: ${{ secrets.AGENT_LEDGER_TOKEN }}
           DIAG_API_URL: ${{ vars.DIAG_API_URL || 'https://cliplite-diagnostics-259831913953.us-east4.run.app' }}
-          CAP_USD: ${{ needs.preflight.outputs.cap_usd }}
+          RUN_ID: ${{ needs.preflight.outputs.run_id }}
+          ROW_ATTEMPT: ${{ needs.preflight.outputs.row_attempt }}
+          GH_RUN_ATTEMPT: ${{ github.run_attempt }}
+          HANDOFF_PUB: ${{ needs.preflight.outputs.handoff_pub }}
         run: |
           T="$RUNNER_TEMP"
-          node tools/agent/api.mjs budget --out "$T/agent-run/budget.json"
-          if ! node tools/agent/preflight.mjs recheck --budget "$T/agent-run/budget.json" --cap "$CAP_USD"; then
-            echo over_budget > "$T/agent-run/reason"
+          # "Re-run failed jobs" reuses preflight's row from an earlier attempt; the server
+          # binds a session to the row's own attempt, so this attempt cannot open one.
+          if [ "$ROW_ATTEMPT" != "$GH_RUN_ATTEMPT" ]; then
+            echo rerun_needs_all_jobs > "$T/agent-run/reason"
+            echo "the ledger row belongs to attempt $ROW_ATTEMPT; use Re-run all jobs"
             exit 1
           fi
+          node tools/agent/api.mjs session --id "$RUN_ID" --handoff-pub "$HANDOFF_PUB"
           echo evidence_unavailable > "$T/agent-run/reason"
 
       - name: Fetch evidence
         env:
-          AGENT_EVIDENCE_TOKEN: ${{ secrets.AGENT_EVIDENCE_TOKEN }}
           DIAG_API_URL: ${{ vars.DIAG_API_URL || 'https://cliplite-diagnostics-259831913953.us-east4.run.app' }}
-          ISSUE: ${{ needs.preflight.outputs.issue }}
+          RUN_ID: ${{ needs.preflight.outputs.run_id }}
+          AGENT_RUN_TOKEN: ${{ steps.session.outputs.run_token }}
         run: |
           T="$RUNNER_TEMP"
-          node tools/agent/api.mjs evidence --issue "$ISSUE" --out "$T/agent-in/evidence.json"
+          node tools/agent/api.mjs evidence --id "$RUN_ID" --out "$T/agent-in/evidence.json"
           echo setup_failed > "$T/agent-run/reason"
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -209,34 +240,6 @@ jobs:
       - name: Install Claude Code
         run: npm install -g @anthropic-ai/claude-code@2.1.333
 
-      # The only step that sees the model key. It starts the proxy and exits; the proxy
-      # is stopped right after the agent step.
-      - name: Start budget proxy
-        shell: pwsh
-        env:
-          FUELIX_API_KEY: ${{ secrets.FUELIX_API_KEY }}
-          FUELIX_BASE_URL: ${{ vars.FUELIX_BASE_URL }}
-          CAP_USD: ${{ needs.preflight.outputs.cap_usd }}
-        run: |
-          $run = Join-Path $env:RUNNER_TEMP 'agent-run'
-          $log = Join-Path $run 'proxy.log'
-          $proxyArgs = @('tools/agent/proxy.mjs', '--port', '8787', '--upstream', $env:FUELIX_BASE_URL,
-            '--cap-usd', $env:CAP_USD, '--prices', 'tools/agent/prices.json',
-            '--summary', (Join-Path $run 'proxy-summary.json'))
-          $p = Start-Process -FilePath node -ArgumentList $proxyArgs -NoNewWindow -PassThru `
-            -RedirectStandardOutput $log -RedirectStandardError (Join-Path $run 'proxy.err')
-          Set-Content -Path (Join-Path $run 'proxy.pid') -Value $p.Id -Encoding ascii
-          for ($i = 0; $i -lt 60; $i++) {
-            if ((Test-Path $log) -and (Select-String -Path $log -Pattern '^listening 8787' -Quiet)) {
-              Write-Output 'proxy ready on 127.0.0.1:8787'
-              exit 0
-            }
-            if ($p.HasExited) { break }
-            Start-Sleep -Milliseconds 500
-          }
-          Write-Output 'proxy did not start'
-          exit 1
-
       - name: Build the agent prompt
         env:
           KIND: ${{ needs.preflight.outputs.kind }}
@@ -250,17 +253,25 @@ jobs:
             --design-files "$DESIGN_FILES" --out "$T/agent-run/prompt.txt"
           echo agent_failed > "$T/agent-run/reason"
 
-      # No secrets here: the model key is in the proxy, the job token is read-only and not
-      # in the env, and the runner's file-command paths are removed from the agent's env.
+      # No secrets here. Claude Code talks to the diagnostics API's metered model route
+      # with the run token (this run only, capped server-side, dead once the run is
+      # finished). The job token is read-only and not in the env, and the runner's
+      # file-command and OIDC request variables are removed from the agent's env.
       # --setting-sources user: settings files can override env (ANTHROPIC_BASE_URL) and
       # permissions, so project/local settings in the checkout are ignored (the runner has
       # no user settings).
+      # Background (haiku) calls are pinned to claude-haiku-5-5: the server refuses models
+      # it has no price for. WebSearch/WebFetch are disallowed: the server refuses server
+      # tools.
       # The agent's output goes to a file and is never printed (it may quote evidence).
       - name: Run Claude Code
         id: claude
         env:
-          ANTHROPIC_BASE_URL: http://127.0.0.1:8787
-          ANTHROPIC_AUTH_TOKEN: dummy
+          DIAG_API_URL: ${{ vars.DIAG_API_URL || 'https://cliplite-diagnostics-259831913953.us-east4.run.app' }}
+          ANTHROPIC_AUTH_TOKEN: ${{ steps.session.outputs.run_token }}
+          ANTHROPIC_MODEL: ${{ needs.preflight.outputs.model }}
+          ANTHROPIC_DEFAULT_HAIKU_MODEL: claude-haiku-5-5
+          ANTHROPIC_SMALL_FAST_MODEL: claude-haiku-5-5
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
           DISABLE_AUTOUPDATER: "1"
           MODEL: ${{ needs.preflight.outputs.model }}
@@ -268,6 +279,7 @@ jobs:
         run: |
           set +e -uo pipefail
           T="$RUNNER_TEMP"
+          export ANTHROPIC_BASE_URL="${DIAG_API_URL%/}/api/agent/llm"
           pwsh -NoProfile -File "$T/trusted/contain.ps1" -Mode snapshot -File "$T/agent-run/pids-agent.txt"
           allowed=(
             Read Edit Write Glob Grep
@@ -291,28 +303,20 @@ jobs:
               --setting-sources user \
               --tools "Read,Edit,Write,Glob,Grep,Bash" \
               --allowedTools "${allowed[@]}" \
+              --disallowedTools WebSearch WebFetch \
               --permission-mode dontAsk \
               --add-dir "$T/agent-in" "$T/agent-out" \
               --append-system-prompt "$(cat "$T/trusted/prompt.md")" \
             < "$T/agent-run/prompt.txt" > "$T/agent-run/claude.json" 2> "$T/agent-run/claude.err" || rc=$?
           # Stop anything the agent left running, then wipe anything it wrote to this
           # step's summary file before the runner publishes it.
-          pwsh -NoProfile -File "$T/trusted/contain.ps1" -Mode stop -File "$T/agent-run/pids-agent.txt" -Keep "$(tr -dc '0-9' < "$T/agent-run/proxy.pid")"
+          pwsh -NoProfile -File "$T/trusted/contain.ps1" -Mode stop -File "$T/agent-run/pids-agent.txt"
           : > "$GITHUB_STEP_SUMMARY"
           # Fixed fields only (never the result text).
           node -e 'try { const j = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log(`claude: ${String(j.subtype).replace(/\W/g, "")} turns=${Number(j.num_turns) || 0} error=${j.is_error === true}`); } catch { console.log("claude: no result"); }' "$T/agent-run/claude.json"
           echo "claude exit code: $rc"
           if [ "$rc" -ne 0 ]; then exit 1; fi
           echo no_changes > "$T/agent-run/reason"
-
-      - name: Stop budget proxy
-        if: always()
-        shell: pwsh
-        run: |
-          $pidFile = Join-Path $env:RUNNER_TEMP 'agent-run/proxy.pid'
-          if (Test-Path $pidFile) {
-            try { Stop-Process -Id ([int](Get-Content $pidFile)) -Force -ErrorAction Stop; Write-Output 'proxy stopped' } catch { Write-Output 'proxy not running' }
-          }
 
       # Advisory: the agent had code execution on this runner, so the publish job repeats
       # this check from a fresh checkout before pushing anything.
@@ -359,6 +363,7 @@ jobs:
             local name="$1"; shift
             local r=fail
             if env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STATE -u GITHUB_STEP_SUMMARY \
+                -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
                 "$@" > "$T/agent-run/check-$name.log" 2>&1; then r=pass; fi
             checks+="$name=$r,"
             echo "$name: $r"
@@ -387,22 +392,17 @@ jobs:
             "$T/agent-run/patch.diff" "$T/agent-run/notes.md"
           echo ready > "$T/agent-run/reason"
 
-      - name: Record cost and clean up
+      - name: Record outcome and clean up
         id: collect
         if: always()
         run: |
           T="$RUNNER_TEMP"
-          if [ -f "$T/trusted/compose.mjs" ]; then
-            node "$T/trusted/compose.mjs" cost --in "$T/agent-run/proxy-summary.json" || echo 'cost_json={}' >> "$GITHUB_OUTPUT"
-          else
-            echo 'cost_json={}' >> "$GITHUB_OUTPUT"
-          fi
           reason=$(cat "$T/agent-run/reason" 2>/dev/null || echo error)
           [[ "$reason" =~ ^[a-z_]{1,40}$ ]] || reason=error
           case "$reason" in
             ready) outcome=ready ;;
             over_budget) outcome=over_budget ;;
-            error|setup_failed|budget_unavailable) outcome=error ;;
+            error|setup_failed|budget_unavailable|session_failed) outcome=error ;;
             *) outcome=blocked ;;
           esac
           echo "outcome=$outcome" >> "$GITHUB_OUTPUT"
@@ -482,14 +482,20 @@ jobs:
           node "$RUNNER_TEMP/trusted/guard.mjs" precheck --patch "$RUNNER_TEMP/patch.diff"
           echo "ok=true" >> "$GITHUB_OUTPUT"
 
+      # Fetched again from the server, not taken from the agent job. The run token arrives
+      # sealed to the handoff key, which only a job holding the ledger token can derive; it
+      # is masked as soon as it is opened. It still works because the run is finished last.
+      # A missing or tampered token fails closed (evidence_unavailable).
       - name: Fetch evidence for the leak check
         if: steps.precheck.outputs.ok == 'true'
         env:
-          AGENT_EVIDENCE_TOKEN: ${{ secrets.AGENT_EVIDENCE_TOKEN }}
+          AGENT_LEDGER_TOKEN: ${{ secrets.AGENT_LEDGER_TOKEN }}
           DIAG_API_URL: ${{ vars.DIAG_API_URL || 'https://cliplite-diagnostics-259831913953.us-east4.run.app' }}
+          RUN_ID: ${{ needs.preflight.outputs.run_id }}
+          SEALED_RUN_TOKEN: ${{ needs.agent.outputs.run_token_sealed }}
         run: |
           echo evidence_unavailable > "$RUNNER_TEMP/reason"
-          node "$RUNNER_TEMP/trusted/api.mjs" evidence --issue "$ISSUE" --out "$RUNNER_TEMP/evidence.json"
+          node "$RUNNER_TEMP/trusted/api.mjs" evidence --id "$RUN_ID" --out "$RUNNER_TEMP/evidence.json"
 
       # Apply to the clean checkout (persist-credentials: false; no hooks or filters run),
       # then judge git's own view of the index, not our parse of the patch text. The PR body
@@ -502,7 +508,6 @@ jobs:
           MODEL: ${{ needs.preflight.outputs.model }}
           CAP_USD: ${{ needs.preflight.outputs.cap_usd }}
           CHECKS: ${{ needs.agent.outputs.checks }}
-          COST_JSON: ${{ needs.agent.outputs.cost_json }}
           NOTES_B64: ${{ needs.agent.outputs.notes_b64 }}
         run: |
           set -euo pipefail
@@ -597,7 +602,7 @@ jobs:
             [[ "$reason" =~ ^[a-z_]{1,40}$ ]] || reason=error
             case "$reason" in
               over_budget) outcome=over_budget; label=agent:over-budget ;;
-              error|setup_failed|budget_unavailable) outcome=error; label=agent:blocked ;;
+              error|setup_failed|budget_unavailable|session_failed) outcome=error; label=agent:blocked ;;
               *) outcome=blocked; label=agent:blocked ;;
             esac
             node "$T/trusted/compose.mjs" comment --reason "$reason" --run-url "$RUN_URL" --out "$T/comment.md"
@@ -609,6 +614,10 @@ jobs:
           echo "outcome=$outcome" >> "$GITHUB_OUTPUT"
 
       # Always closes the ledger row opened in preflight, even when everything above failed.
+      # Outcome and pr_url only: the server metered every call itself. Finishing also
+      # revokes the run token. A 409 means the row was already finished (a "Re-run failed
+      # jobs" attempt reuses preflight's row, and its agent job cannot open a session on
+      # it, so nothing more was spent); that counts as done.
       - name: Finish ledger row
         if: always() && needs.preflight.outputs.run_id != ''
         env:
@@ -617,19 +626,7 @@ jobs:
           RUN_ID: ${{ needs.preflight.outputs.run_id }}
           OUTCOME: ${{ steps.final.outputs.outcome }}
           PR_URL: ${{ steps.pr.outputs.pr_url }}
-          COST_JSON: ${{ needs.agent.outputs.cost_json }}
-          AGENT_RAN: ${{ needs.agent.outputs.agent_ran }}
-          AGENT_RESULT: ${{ needs.agent.result }}
-          CAP_USD: ${{ needs.preflight.outputs.cap_usd }}
-          MODEL: ${{ needs.preflight.outputs.model }}
         run: |
           T="$RUNNER_TEMP"
-          # Fail closed: only "the Claude step never ran" (runner step outcome) or a skipped
-          # agent job may record $0 for a missing cost; otherwise it is charged the run cap.
-          ran=true
-          if [ "$AGENT_RAN" = false ] || [ "$AGENT_RESULT" = skipped ]; then ran=false; fi
-          node "$T/trusted/compose.mjs" finish-body --outcome "${OUTCOME:-error}" --pr-url "$PR_URL" \
-            --cap "$CAP_USD" --agent-ran "$ran" --out "$T/finish.json"
-          # A 409 (re-run of an already finished row) opens a new "<label>:rerun" row charged the cap.
-          node "$T/trusted/api.mjs" finish-run --id "$RUN_ID" --body "$T/finish.json" \
-            --issue "$ISSUE" --label "$LABEL" --model "$MODEL" --cap "$CAP_USD"
+          node "$T/trusted/compose.mjs" finish-body --outcome "${OUTCOME:-error}" --pr-url "$PR_URL" --out "$T/finish.json"
+          node "$T/trusted/api.mjs" finish-run --id "$RUN_ID" --body "$T/finish.json"

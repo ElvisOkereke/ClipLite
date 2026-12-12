@@ -39,7 +39,6 @@ test('buildPrBody fills the template from structured data', () => {
     capUsd: 5,
     files: [{ path: 'src/a_tests.rs', status: 'modified' }, { path: 'src/a.rs', status: 'modified' }],
     checks: { fmt: 'pass', clippy: 'fail', rust_tests: 'pass', desktop_tests: 'skipped', typecheck: 'skipped' },
-    cost: { total_usd: 1.23456, tokens: { input_tokens: 10, output_tokens: 20, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } },
     hardware: true,
     notes: 'Added a guard.',
     runUrl: 'https://github.com/o/r/actions/runs/1',
@@ -48,7 +47,9 @@ test('buildPrBody fills the template from structured data', () => {
   assert.match(body, /`src\/a\.rs`/);
   assert.match(body, /src\/a_tests\.rs/);
   assert.match(body, /clippy.*fail/);
-  assert.match(body, /\$1\.2346/);
+  assert.match(body, /run cap \$5/);
+  assert.match(body, /metered per call by the diagnostics server/);
+  assert.ok(!/estimated cost|tokens:/.test(body), 'no runner-side cost in the PR body');
   assert.match(body, /needs-hardware-check/);
   assert.match(body, /Added a guard\./);
   assert.ok(!body.includes('<!-- agent:'));
@@ -62,26 +63,17 @@ test('blockedComment is fixed text with a whitelisted reason code', () => {
   assert.ok(!evil.includes('script'));
 });
 
-test('finishBody coerces untrusted numbers and outcome', () => {
-  const b = finishBody({ outcome: 'pr', prUrl: 'https://github.com/o/r/pull/3', summary: { total_usd: 2.5, tokens: { input_tokens: 5, output_tokens: '7', cache_read_input_tokens: -1, cache_creation_input_tokens: 2 } } });
-  assert.deepEqual(b, { input_tokens: 5, output_tokens: 7, cache_read_tokens: 0, cache_write_tokens: 2, est_usd: 2.5, outcome: 'pr', pr_url: 'https://github.com/o/r/pull/3' });
-  const bad = finishBody({ outcome: 'weird', prUrl: 'javascript:x', summary: null, capUsd: 5, agentRan: false });
-  assert.equal(bad.outcome, 'error');
-  assert.equal(bad.est_usd, 0, 'agent never started: nothing was spent');
-  assert.equal('pr_url' in bad, false);
+test('finishBody: outcome and pr_url only, never cost or tokens', () => {
+  const b = finishBody({ outcome: 'pr', prUrl: 'https://github.com/o/r/pull/3', summary: { total_usd: 2.5 }, capUsd: 5 });
+  assert.deepEqual(b, { outcome: 'pr', pr_url: 'https://github.com/o/r/pull/3' });
+  const bad = finishBody({ outcome: 'weird', prUrl: 'javascript:x' });
+  assert.deepEqual(bad, { outcome: 'error' });
+  assert.deepEqual(finishBody({ outcome: 'over_budget', prUrl: '' }), { outcome: 'over_budget' });
 });
 
-test('I6: a missing, unparsable or non-finite cost is charged the full run cap', () => {
-  for (const summary of [null, undefined, '', '{}', 'not json', { total_usd: 'NaN' }, { total_usd: Infinity }, { total_usd: '1.5' }, '{"total_usd":null}']) {
-    assert.equal(finishBody({ outcome: 'blocked', summary, capUsd: 5 }).est_usd, 5, JSON.stringify(summary));
-  }
-  assert.equal(finishBody({ outcome: 'error', summary: null, capUsd: 'x' }).est_usd, 20, 'unknown cap: the largest label cap');
-  assert.equal(finishBody({ outcome: 'error', summary: null, capUsd: 3, agentRan: true }).est_usd, 3);
-});
-
-test('I6: est_usd is clamped to at least 0 and a valid cost is used as is', () => {
-  assert.equal(finishBody({ outcome: 'pr', summary: { total_usd: -4 }, capUsd: 5 }).est_usd, 0);
-  assert.equal(finishBody({ outcome: 'pr', summary: '{"total_usd":1.25}', capUsd: 5 }).est_usd, 1.25);
+test('blockedComment knows the session reason codes', () => {
+  assert.match(blockedComment('session_failed', ''), /`session_failed`/);
+  assert.match(blockedComment('rerun_needs_all_jobs', ''), /Re-run all jobs/);
 });
 
 test('C1: the notes subcommand hands over RAW notes (no escaping)', async () => {

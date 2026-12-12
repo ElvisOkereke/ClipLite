@@ -102,3 +102,9 @@ test('budgetOk: exactly at the cap passes, a cent over fails', () => {
   assert.deepEqual(budgetOk(budget(45.01), 5), { ok: false, reason: 'over_budget' });
   assert.deepEqual(budgetOk(null, 5), { ok: false, reason: 'budget_unavailable' });
 });
+
+test('budgetOk: open reservations (calls in flight) count against the month', () => {
+  assert.deepEqual(budgetOk({ ...budget(40), reserved_usd: 5 }, 5), { ok: true, reason: 'ok' });
+  assert.deepEqual(budgetOk({ ...budget(40), reserved_usd: 5.01 }, 5), { ok: false, reason: 'over_budget' });
+  assert.deepEqual(budgetOk({ ...budget(40), reserved_usd: 'x' }, 5), { ok: false, reason: 'budget_unavailable' });
+});

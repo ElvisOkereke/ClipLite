@@ -2,7 +2,6 @@
 // Decides whether a label event may start an agent run. Node built-ins only.
 // CLI:
 //   preflight.mjs decide   env: GITHUB_EVENT_PATH, GITHUB_OUTPUT, BUDGET_FILE, GH_TOKEN (build only)
-//   preflight.mjs recheck --budget <file> --cap <usd>   exit 0 when the run still fits the month
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
@@ -16,11 +15,14 @@ const MICRO = 1e6;
 export function budgetOk(budget, capUsd) {
   const spent = budget?.spent_usd;
   const cap = budget?.cap_usd;
-  if (!Number.isFinite(spent) || !Number.isFinite(cap) || cap <= 0 || !Number.isFinite(capUsd)) {
+  // Reservations of model calls in flight (server-side meter); absent on older servers.
+  const reserved = budget?.reserved_usd === undefined ? 0 : budget.reserved_usd;
+  if (!Number.isFinite(spent) || !Number.isFinite(cap) || cap <= 0 || !Number.isFinite(capUsd)
+    || !Number.isFinite(reserved) || reserved < 0) {
     return { ok: false, reason: 'budget_unavailable' };
   }
   // Compare in micro-dollars so 45 + 5 <= 50 is not lost to float error.
-  if (Math.round((spent + capUsd) * MICRO) > Math.round(cap * MICRO)) return { ok: false, reason: 'over_budget' };
+  if (Math.round((spent + reserved + capUsd) * MICRO) > Math.round(cap * MICRO)) return { ok: false, reason: 'over_budget' };
   return { ok: true, reason: 'ok' };
 }
 
@@ -79,21 +81,9 @@ function writeOutputs(obj) {
   else console.log(lines.join('\n'));
 }
 
-function args(argv) {
-  const out = {};
-  for (let i = 0; i < argv.length; i++) if (argv[i].startsWith('--')) out[argv[i].slice(2)] = argv[++i];
-  return out;
-}
-
 function main() {
-  const [cmd = 'decide', ...rest] = process.argv.slice(2);
-  if (cmd === 'recheck') {
-    const a = args(rest);
-    const r = budgetOk(readJson(a.budget), Number(a.cap));
-    console.log(`budget recheck: ${r.reason}`);
-    process.exit(r.ok ? 0 : 1);
-  }
-  if (cmd !== 'decide') { console.error('usage: preflight.mjs decide | recheck --budget <file> --cap <usd>'); process.exit(2); }
+  const [cmd = 'decide'] = process.argv.slice(2);
+  if (cmd !== 'decide') { console.error('usage: preflight.mjs decide'); process.exit(2); }
   const event = readJson(process.env.GITHUB_EVENT_PATH || '');
   const budget = process.env.BUDGET_FILE ? readJson(process.env.BUDGET_FILE) : undefined;
   const ownerId = process.env.OWNER_ID ? Number(process.env.OWNER_ID) : OWNER_ID;
