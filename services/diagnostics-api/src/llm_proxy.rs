@@ -60,8 +60,13 @@ use crate::ratelimit::TokenBuckets;
 use crate::routes::agent::{authenticate_run, run_token};
 use crate::AppState;
 
-/// Largest accepted request body.
-pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// Largest accepted request body (1M tokens of text is about 4 MB; the rest is headroom
+/// for images).
+pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Most JSON values a metered body may contain (counted before parsing, see
+/// [`json_value_count`]). A parsed `Value` is 32 bytes, so this bounds the parse at about
+/// 32-64 MiB however the body is shaped; Claude Code's bodies are mostly long strings.
+pub const MAX_JSON_VALUES: usize = 1_000_000;
 /// `max_tokens` assumed when a request does not give a usable one.
 pub const DEFAULT_MAX_TOKENS: f64 = 32000.0;
 /// Prices of models nobody recognises (the most expensive one).
@@ -154,6 +159,8 @@ pub const COUNT_RATE_BODY: &str =
     r#"{"type":"error","error":{"type":"rate_limit_error","message":"too many count_tokens calls"}}"#;
 pub const BODY_TIMEOUT_BODY: &str =
     r#"{"type":"error","error":{"type":"timeout_error","message":"request body not received in time"}}"#;
+pub const TOO_MANY_VALUES_BODY: &str =
+    r#"{"type":"error","error":{"type":"request_too_large","message":"request body has too many JSON values"}}"#;
 pub const BUSY_BODY: &str = r#"{"type":"error","error":{"type":"overloaded_error","message":"agent proxy busy"}}"#;
 pub const NOT_FOUND_BODY: &str = r#"{"type":"error","error":{"type":"not_found_error","message":"not found"}}"#;
 pub const TOO_LARGE_BODY: &str =
@@ -384,9 +391,14 @@ impl PartialUsage {
             out.flagged = speed || server_tools;
             out.iterations = o.get("iterations").and_then(Value::as_array).filter(|a| !a.is_empty()).map(|a| {
                 a.iter()
-                    .map(|it| Iteration {
-                        usage: PartialUsage::merge(&PartialUsage::default(), &PartialUsage::pick(Some(it))),
-                        model: it.get("model").and_then(Value::as_str).map(str::to_string),
+                    .map(|it| {
+                        let mut usage = PartialUsage::merge(&PartialUsage::default(), &PartialUsage::pick(Some(it)));
+                        // Anything but the message itself (compaction, advisor, fallback
+                        // passes) is a feature the policy refuses: charged 6x.
+                        if it.get("type").and_then(Value::as_str) != Some("message") {
+                            usage.flagged = true;
+                        }
+                        Iteration { usage, model: it.get("model").and_then(Value::as_str).map(str::to_string) }
                     })
                     .collect()
             });
@@ -397,7 +409,8 @@ impl PartialUsage {
     fn merge(start: &Self, delta: &Self) -> Usage {
         let f = |i: usize| delta.vals[i].or(start.vals[i]).unwrap_or(0);
         let iterations = delta.iterations.clone().or_else(|| start.iterations.clone()).unwrap_or_default();
-        let flagged = start.flagged || delta.flagged || iterations.iter().any(|it| it.usage.flagged);
+        // A flagged iteration is charged 6x on its own (see `Metered::usage_cost`).
+        let flagged = start.flagged || delta.flagged;
         Usage {
             input_tokens: f(0),
             output_tokens: f(1),
@@ -639,6 +652,39 @@ pub fn request_policy(body: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// An upper bound on the number of values `bytes` would parse into: one, plus one per `[`,
+/// `{`, `,` and `:` outside strings (string contents, escapes included, are skipped). `None`
+/// as soon as it passes `limit`. Linear, allocation-free, and never fooled by brackets or
+/// quotes inside strings.
+pub fn json_value_count(bytes: &[u8], limit: usize) -> Option<usize> {
+    let mut n = 1usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'[' | b'{' | b',' | b':' => {
+                n += 1;
+                if n > limit {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(n)
+}
+
 fn policy_error(field: &str) -> Response {
     let body = json!({ "type": "error", "error": {
         "type": "invalid_request_error",
@@ -719,6 +765,8 @@ pub struct Meter {
     /// Admitted metered calls whose settlement has not been written yet.
     pending: AtomicUsize,
     bodies: Arc<Semaphore>,
+    /// One parse (and re-serialisation) of a metered body at a time.
+    parse: Arc<Semaphore>,
     body_wait: Duration,
     body_deadline: Duration,
     count_tokens: TokenBuckets<i64>,
@@ -803,6 +851,7 @@ impl Meter {
             next_call: AtomicU64::new(1),
             pending: AtomicUsize::new(0),
             bodies: Arc::new(Semaphore::new(body_permits)),
+            parse: Arc::new(Semaphore::new(1)),
             body_wait,
             body_deadline: BODY_DEADLINE,
             count_tokens: TokenBuckets::new(COUNT_TOKENS_PER_HOUR),
@@ -814,6 +863,11 @@ impl Meter {
     pub fn with_body_deadline(mut self, deadline: Duration) -> Self {
         self.body_deadline = deadline;
         self
+    }
+
+    /// Takes the parse permit (tests: shows that parses wait for it).
+    pub async fn parse_permit(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.parse.clone().acquire_owned().await.expect("the parse semaphore is never closed")
     }
 
     /// Metered calls admitted but not yet settled in the database.
@@ -1072,11 +1126,26 @@ impl Metered {
 
     /// The whole usage: the sum of `usage.iterations` (each at its own model, or the
     /// response's) when present, else the top-level counts (ruling R13).
+    /// Flagged iterations cost [`FLAGGED_USAGE_FACTOR`] times their price, and the sum is never
+    /// less than the top-level usage would cost.
     fn usage_cost(&self, u: &Usage, response_model: Option<&str>) -> f64 {
+        let top = self.flat_cost(u, response_model);
         if u.iterations.is_empty() {
-            return self.flat_cost(u, response_model);
+            return top;
         }
-        u.iterations.iter().map(|it| self.flat_cost(&it.usage, it.model.as_deref().or(response_model))).sum()
+        let sum: f64 = u
+            .iterations
+            .iter()
+            .map(|it| {
+                let c = self.flat_cost(&it.usage, it.model.as_deref().or(response_model));
+                if it.usage.flagged {
+                    c * FLAGGED_USAGE_FACTOR
+                } else {
+                    c
+                }
+            })
+            .sum();
+        sum.max(top)
     }
 
     fn settle(&mut self, outcome: Outcome) {
@@ -1211,7 +1280,17 @@ async fn proxy(
 
     // Metered: the body is parsed, checked and re-serialised, so the bytes checked are the
     // bytes sent (a duplicate key cannot hide a value from the policy).
+    // The parse is bounded: the value count is checked on the raw bytes first, and one parse
+    // (with its re-serialisation) runs at a time.
     let (request_model, reserve, forward) = if metered {
+        if json_value_count(&body, MAX_JSON_VALUES).is_none() {
+            return json(StatusCode::PAYLOAD_TOO_LARGE, TOO_MANY_VALUES_BODY);
+        }
+        let Ok(_parse_permit) =
+            tokio::time::timeout(state.meter.body_wait, state.meter.parse.clone().acquire_owned()).await
+        else {
+            return json(StatusCode::SERVICE_UNAVAILABLE, BUSY_BODY);
+        };
         let Ok(parsed) = serde_json::from_slice::<Value>(&body) else {
             return json(StatusCode::BAD_REQUEST, BAD_MODEL_BODY);
         };
@@ -1227,6 +1306,8 @@ async fn proxy(
             return json(StatusCode::BAD_REQUEST, BAD_MODEL_BODY);
         };
         let size = body.len().max(forward.len());
+        drop(parsed);
+        drop(body); // only the re-serialised bytes live on across the upstream wait
         (Some(key.to_string()), round_up(reservation(size, max_tokens, &proxy.prices[key])), Bytes::from(forward))
     } else {
         (None, 0.0, body)
@@ -1551,6 +1632,32 @@ mod tests {
         }
         let cm = json!({"context_management": {"edits": [{"type": "clear_tool_uses_20250919"}, {"type": "clear_thinking_20251015"}]}});
         assert_eq!(request_policy(&cm), Ok(()));
+    }
+
+    #[test]
+    fn the_value_counter_skips_strings_and_escapes() {
+        assert_eq!(json_value_count(b"{}", 10), Some(2));
+        assert_eq!(json_value_count(br#"{"a":1,"b":[1,2]}"#, 100), Some(7));
+        // Brackets, separators and escaped quotes inside strings do not count.
+        assert_eq!(json_value_count(br#"{"a":"[[{,,:}]] \" ,,, [ \\"}"#, 100), Some(3));
+        assert_eq!(json_value_count(br#"["\\\"[", "x"]"#, 100), Some(3));
+        // An unterminated string swallows the rest.
+        assert_eq!(json_value_count(br#"{"a":"[,,,,"#, 100), Some(3));
+        // The limit stops the scan.
+        let zeros = format!("[{}]", vec!["0"; 1_000_001].join(","));
+        assert_eq!(json_value_count(zeros.as_bytes(), 1_000_000), None);
+        let fine = format!("[{}]", vec!["0"; 999_998].join(","));
+        assert_eq!(json_value_count(fine.as_bytes(), 1_000_000), Some(999_999));
+    }
+
+    #[test]
+    fn non_message_iterations_are_flagged() {
+        let (u, _) = usage_from_json(
+            br#"{"usage":{"iterations":[{"type":"compaction","input_tokens":5},{"type":"message","input_tokens":1}]}}"#,
+        )
+        .unwrap();
+        assert!(u.iterations[0].usage.flagged && !u.iterations[1].usage.flagged);
+        assert!(!u.flagged, "the call itself is not flagged; the iteration is");
     }
 
     #[test]

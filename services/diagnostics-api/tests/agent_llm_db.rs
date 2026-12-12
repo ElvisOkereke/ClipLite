@@ -751,7 +751,8 @@ async fn an_unlisted_field_is_refused_and_the_forwarded_body_is_reserialised(db:
 #[sqlx::test]
 async fn usage_iterations_are_charged_each_at_its_own_model(db: PgPool) {
     // A compaction pass on haiku (900K input: long-context tier) plus the message on sonnet;
-    // the top-level usage only shows the message.
+    // the top-level usage only shows the message. The compaction pass is not a message, so it
+    // is charged 6x.
     let body = r#"{"model":"claude-sonnet-5-5","usage":{"input_tokens":10,"output_tokens":5,"iterations":[
         {"type":"compaction","model":"claude-haiku-5-5","input_tokens":900000,"output_tokens":3000},
         {"type":"message","input_tokens":10,"output_tokens":5}]}}"#;
@@ -760,10 +761,103 @@ async fn usage_iterations_are_charged_each_at_its_own_model(db: PgPool) {
     let (id, token) = make_run(&db, 5.0).await;
     call(&t, llm_req("/v1/messages", Auth::Bearer(&token), SONNET_BODY)).await;
     settled(&t).await;
-    let expected = (900_000.0 * 0.5 + 3_000.0 * 2.5) / 1e6 + (10.0 * 2.0 + 5.0 * 10.0) / 1e6;
+    let expected = 6.0 * (900_000.0 * 0.5 + 3_000.0 * 2.5) / 1e6 + (10.0 * 2.0 + 5.0 * 10.0) / 1e6;
     let sp = spend(&db, id).await;
     assert!(close(sp.usd, expected), "{sp:?} vs {expected}");
     assert_eq!((sp.input, sp.output), (900_010, 3_005));
+}
+
+#[sqlx::test]
+async fn a_non_message_iteration_is_charged_six_times(db: PgPool) {
+    let body = r#"{"model":"claude-sonnet-5-5","usage":{"input_tokens":10,"output_tokens":5,"iterations":[
+        {"type":"advisor_message","model":"claude-haiku-5-5","input_tokens":10000,"output_tokens":0},
+        {"type":"message","input_tokens":10,"output_tokens":5}]}}"#;
+    let up = upstream(json_reply(200, body)).await;
+    let t = llm_app(db.clone(), &up.base);
+    let (id, token) = make_run(&db, 5.0).await;
+    call(&t, llm_req("/v1/messages", Auth::Bearer(&token), SONNET_BODY)).await;
+    settled(&t).await;
+    let expected = 6.0 * (10_000.0 * 0.1) / 1e6 + (10.0 * 2.0 + 5.0 * 10.0) / 1e6;
+    let sp = spend(&db, id).await;
+    assert!(close(sp.usd, expected), "{sp:?} vs {expected}");
+}
+
+#[sqlx::test]
+async fn the_iteration_sum_is_floored_at_the_top_level_usage(db: PgPool) {
+    // The iterations leave out most of what the top level reports ($2 of sonnet input).
+    let body = r#"{"model":"claude-sonnet-5-5","usage":{"input_tokens":1000000,"output_tokens":0,"iterations":[
+        {"type":"message","input_tokens":10,"output_tokens":0}]}}"#;
+    let up = upstream(json_reply(200, body)).await;
+    let t = llm_app(db.clone(), &up.base);
+    let (id, token) = make_run(&db, 5.0).await;
+    call(&t, llm_req("/v1/messages", Auth::Bearer(&token), SONNET_BODY)).await;
+    settled(&t).await;
+    let sp = spend(&db, id).await;
+    assert!(close(sp.usd, 2.0), "{sp:?}");
+}
+
+#[sqlx::test]
+async fn a_body_with_too_many_json_values_gets_413_before_parsing(db: PgPool) {
+    let up = upstream(sse_handler()).await;
+    let t = llm_app(db.clone(), &up.base);
+    let (id, token) = make_run(&db, 5.0).await;
+    // Parsed, this would be a 400 (no model); the pre-scan refuses it first.
+    let zeros = format!("[{}]", vec!["0"; 1_000_001].join(","));
+    let (st, _, out) = call(&t, llm_req("/v1/messages", Auth::Bearer(&token), zeros)).await;
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE, "{out}");
+    assert!(out.contains("too many JSON values"), "{out}");
+    // The same values inside an otherwise valid request.
+    let many =
+        format!(r#"{{"model":"claude-sonnet-5-5","max_tokens":10,"messages":[{}]}}"#, vec!["0"; 1_000_001].join(","));
+    assert_eq!(call(&t, llm_req("/v1/messages", Auth::Bearer(&token), many)).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+    // Brackets inside strings are not values: a long string full of them passes the scan.
+    let text = "[,".repeat(600_000);
+    let ok = json!({"model": "claude-sonnet-5-5", "max_tokens": 10,
+                    "messages": [{"role": "user", "content": [{"type": "text", "text": text}]}]});
+    assert_eq!(call(&t, llm_req("/v1/messages", Auth::Bearer(&token), ok.to_string())).await.0, StatusCode::OK);
+    assert_eq!(up.count(), 1);
+    settled(&t).await;
+    assert_eq!(spend(&db, id).await.requests, 1);
+}
+
+#[sqlx::test]
+async fn a_body_over_16_mib_gets_413(db: PgPool) {
+    let up = upstream(sse_handler()).await;
+    let t = llm_app(db.clone(), &up.base);
+    let (_, token) = make_run(&db, 5.0).await;
+    for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+        let body = vec![b' '; 16 * 1024 * 1024 + 1];
+        let (st, _, out) = call(&t, llm_req(path, Auth::Bearer(&token), body)).await;
+        assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        assert!(out.contains("request_too_large"), "{out}");
+    }
+    assert_eq!(up.count(), 0);
+}
+
+#[sqlx::test]
+async fn one_parse_runs_at_a_time(db: PgPool) {
+    let up = upstream(sse_handler()).await;
+    let t = llm_app(db.clone(), &up.base);
+    let (_, token) = make_run(&db, 5.0).await;
+    let (_, token2) = make_run(&db, 5.0).await;
+    // While something holds the parse permit, a metered call waits before parsing ...
+    let held = t.state.meter.parse_permit().await;
+    let a = spawn_call(&t, "/v1/messages", &token, Body::from(SONNET_BODY));
+    let b = spawn_call(&t, "/v1/messages", &token2, Body::from(SONNET_BODY));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(up.count(), 0, "both wait for the parse permit");
+    // ... count_tokens bodies are not parsed, so they do not wait.
+    let (st, _, _) = call(&t, llm_req("/v1/messages/count_tokens", Auth::Bearer(&token), SONNET_BODY)).await;
+    assert_eq!(st, StatusCode::OK);
+    drop(held);
+    for h in [a, b] {
+        let r = h.await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        r.into_body().collect().await.unwrap();
+    }
+    assert_eq!(up.count(), 3);
+    // The permit is back.
+    drop(t.state.meter.parse_permit().await);
 }
 
 #[sqlx::test]
