@@ -1,0 +1,600 @@
+name: agent
+
+# An owner-applied agent:* label on an issue starts a headless Claude Code run that ends
+# in a DRAFT pull request or a comment with a reason code. Design and threat model:
+# docs/superpowers/specs/2026-12-10-agent-loop-design.md.
+#
+# Rules this file keeps (do not break them when editing):
+# - Untrusted text (issue title and body, label name, evidence, agent output) is never put
+#   into a script with ${{ }}. Scripts read it from the event file, env vars or files.
+# - The Claude step holds no secrets: the model key lives only in the budget proxy
+#   process, the evidence and ledger tokens only in their own steps, and the agent job's
+#   GITHUB_TOKEN is contents: read with no credentials left in .git/config.
+# - Only the publish job can push, and it re-checks the patch itself (guard, evidence leak
+#   scan) from a trusted copy of the tooling before pushing.
+# - Evidence is never printed, uploaded or committed, and is deleted in always() steps.
+#   No artifacts are uploaded.
+
+on:
+  issues:
+    types: [labeled]
+
+permissions: {}
+
+concurrency:
+  # One agent run at a time. Only the owner's four trigger labels join the "agent" queue;
+  # any other label event gets its own group, so it cannot replace a pending agent run.
+  group: ${{ (github.event.sender.id == 57872669 && contains(fromJSON('["agent:fix","agent:upkeep","agent:design","agent:build"]'), github.event.label.name)) && 'agent' || format('agent-ignored-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Preflight
+    # Cheap filter only; preflight.mjs re-checks the owner, issue-vs-PR and label from the payload.
+    if: github.event.sender.id == 57872669 && startsWith(github.event.label.name, 'agent:')
+    runs-on: ubuntu-latest
+    environment: agent
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+      reason: ${{ steps.decide.outputs.reason }}
+      label: ${{ steps.decide.outputs.label }}
+      kind: ${{ steps.decide.outputs.kind }}
+      cap_usd: ${{ steps.decide.outputs.cap_usd }}
+      model: ${{ steps.decide.outputs.model }}
+      timeout_minutes: ${{ steps.decide.outputs.timeout_minutes }}
+      issue: ${{ steps.decide.outputs.issue }}
+      design_files: ${{ steps.decide.outputs.design_files }}
+      run_id: ${{ steps.ledger.outputs.run_id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - name: Read month-to-date budget
+        # A failure leaves no budget file; decide then refuses with budget_unavailable.
+        continue-on-error: true
+        env:
+          AGENT_LEDGER_TOKEN: ${{ secrets.AGENT_LEDGER_TOKEN }}
+          DIAG_API_URL: ${{ vars.DIAG_API_URL || 'https://cliplite-diagnostics-259831913953.us-east4.run.app' }}
+        run: node tools/agent/api.mjs budget --out "$RUNNER_TEMP/budget.json"
+
+      - name: Decide
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OWNER_ID: "57872669"
+          BUDGET_FILE: ${{ runner.temp }}/budget.json
+        run: node tools/agent/preflight.mjs decide
+
+      - name: Open ledger row
+        id: ledger
+        if: steps.decide.outputs.run == 'true'
+        env:
+          AGENT_LEDGER_TOKEN: ${{ secrets.AGENT_LEDGER_TOKEN }}
+          DIAG_API_URL: ${{ vars.DIAG_API_URL || 'https://cliplite-diagnostics-259831913953.us-east4.run.app' }}
+          ISSUE: ${{ steps.decide.outputs.issue }}
+          LABEL: ${{ steps.decide.outputs.label }}
+          MODEL: ${{ steps.decide.outputs.model }}
+        run: node tools/agent/api.mjs create-run --issue "$ISSUE" --label "$LABEL" --model "$MODEL"
+
+      - name: Mark running
+        if: steps.decide.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ISSUE: ${{ steps.decide.outputs.issue }}
+        run: |
+          gh label create agent:running --color FBCA04 --description "Agent run in progress" --force
+          gh issue edit "$ISSUE" --add-label agent:running
+
+      - name: Explain refusal
+        if: steps.decide.outputs.run == 'false' && contains(fromJSON('["over_budget","budget_unavailable","design_not_merged"]'), steps.decide.outputs.reason)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ISSUE: ${{ steps.decide.outputs.issue }}
+          REASON: ${{ steps.decide.outputs.reason }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          node tools/agent/compose.mjs comment --reason "$REASON" --run-url "$RUN_URL" --out "$RUNNER_TEMP/comment.md"
+          gh issue comment "$ISSUE" --body-file "$RUNNER_TEMP/comment.md"
+          if [ "$REASON" = over_budget ]; then
+            gh label create agent:over-budget --color B60205 --description "Agent budget exhausted" --force
+            gh issue edit "$ISSUE" --add-label agent:over-budget
+          fi
+
+  agent:
+    name: Agent (windows)
+    needs: preflight
+    if: needs.preflight.outputs.run == 'true'
+    runs-on: windows-latest
+    environment: agent
+    # fix/upkeep 60, design 30, build 120 (from preflight). Claude Code 2.1.333 has no
+    # --max-turns; time and --max-budget-usd bound the run, and the proxy enforces the cap.
+    timeout-minutes: ${{ fromJSON(needs.preflight.outputs.timeout_minutes) }}
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      outcome: ${{ steps.collect.outputs.outcome }}
+      reason: ${{ steps.collect.outputs.reason }}
+      cost_json: ${{ steps.collect.outputs.cost_json }}
+      checks: ${{ steps.checks.outputs.checks }}
+      notes_b64: ${{ steps.handoff.outputs.notes_b64 }}
+      patch_sha256: ${{ steps.handoff.outputs.patch_sha256 }}
+      patch_1: ${{ steps.handoff.outputs.patch_1 }}
+      patch_2: ${{ steps.handoff.outputs.patch_2 }}
+      patch_3: ${{ steps.handoff.outputs.patch_3 }}
+      patch_4: ${{ steps.handoff.outputs.patch_4 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      # Work dirs live in RUNNER_TEMP, outside the checkout. "reason" always holds the
+      # reason code the run stops with if the current phase fails.
+      - name: Prepare work dirs
+        run: |
+          T="$RUNNER_TEMP"
+          mkdir -p "$T/agent-in" "$T/agent-out" "$T/agent-run" "$T/trusted"
+          cp tools/agent/guard.mjs tools/agent/compose.mjs tools/agent/contain.ps1 tools/agent/prompt.md "$T/trusted/"
+          echo budget_unavailable > "$T/agent-run/reason"
+
+      - name: Re-check budget
+        env:
+          AGENT_LEDGER_TOKEN: ${{ secrets.AGENT_LEDGER_TOKEN }}
+          DIAG_API_URL: ${{ vars.DIAG_API_URL || 'https://cliplite-diagnostics-259831913953.us-east4.run.app' }}
+          CAP_USD: ${{ needs.preflight.outputs.cap_usd }}
+        run: |
+          T="$RUNNER_TEMP"
+          node tools/agent/api.mjs budget --out "$T/agent-run/budget.json"
+          if ! node tools/agent/preflight.mjs recheck --budget "$T/agent-run/budget.json" --cap "$CAP_USD"; then
+            echo over_budget > "$T/agent-run/reason"
+            exit 1
+          fi
+          echo evidence_unavailable > "$T/agent-run/reason"
+
+      - name: Fetch evidence
+        env:
+          AGENT_EVIDENCE_TOKEN: ${{ secrets.AGENT_EVIDENCE_TOKEN }}
+          DIAG_API_URL: ${{ vars.DIAG_API_URL || 'https://cliplite-diagnostics-259831913953.us-east4.run.app' }}
+          ISSUE: ${{ needs.preflight.outputs.issue }}
+        run: |
+          T="$RUNNER_TEMP"
+          node tools/agent/api.mjs evidence --issue "$ISSUE" --out "$T/agent-in/evidence.json"
+          echo setup_failed > "$T/agent-run/reason"
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: needs.preflight.outputs.kind != 'design'
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: needs.preflight.outputs.kind != 'design'
+        with:
+          # Restore only: a cache saved here would carry agent-built artifacts into main's scope.
+          save-if: false
+
+      - name: Fetch pinned FFmpeg
+        if: needs.preflight.outputs.kind != 'design'
+        shell: pwsh
+        run: ./scripts/fetch-ffmpeg.ps1
+
+      - name: Frontend install and build
+        if: needs.preflight.outputs.kind != 'design'
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npm run build
+
+      - name: Install Claude Code
+        run: npm install -g @anthropic-ai/claude-code@2.1.333
+
+      # The only step that sees the model key. It starts the proxy and exits; the proxy
+      # is stopped right after the agent step.
+      - name: Start budget proxy
+        shell: pwsh
+        env:
+          FUELIX_API_KEY: ${{ secrets.FUELIX_API_KEY }}
+          FUELIX_BASE_URL: ${{ vars.FUELIX_BASE_URL }}
+          CAP_USD: ${{ needs.preflight.outputs.cap_usd }}
+        run: |
+          $run = Join-Path $env:RUNNER_TEMP 'agent-run'
+          $log = Join-Path $run 'proxy.log'
+          $proxyArgs = @('tools/agent/proxy.mjs', '--port', '8787', '--upstream', $env:FUELIX_BASE_URL,
+            '--cap-usd', $env:CAP_USD, '--prices', 'tools/agent/prices.json',
+            '--summary', (Join-Path $run 'proxy-summary.json'))
+          $p = Start-Process -FilePath node -ArgumentList $proxyArgs -NoNewWindow -PassThru `
+            -RedirectStandardOutput $log -RedirectStandardError (Join-Path $run 'proxy.err')
+          Set-Content -Path (Join-Path $run 'proxy.pid') -Value $p.Id -Encoding ascii
+          for ($i = 0; $i -lt 60; $i++) {
+            if ((Test-Path $log) -and (Select-String -Path $log -Pattern '^listening 8787' -Quiet)) {
+              Write-Output 'proxy ready on 127.0.0.1:8787'
+              exit 0
+            }
+            if ($p.HasExited) { break }
+            Start-Sleep -Milliseconds 500
+          }
+          Write-Output 'proxy did not start'
+          exit 1
+
+      - name: Build the agent prompt
+        env:
+          KIND: ${{ needs.preflight.outputs.kind }}
+          DESIGN_FILES: ${{ needs.preflight.outputs.design_files }}
+        run: |
+          T="$RUNNER_TEMP"
+          evidence=""
+          if [ -f "$T/agent-in/evidence.json" ]; then evidence="$T/agent-in/evidence.json"; fi
+          node "$T/trusted/compose.mjs" prompt --event "$GITHUB_EVENT_PATH" --kind "$KIND" \
+            --evidence "$evidence" --notes "$T/agent-out/notes.md" \
+            --design-files "$DESIGN_FILES" --out "$T/agent-run/prompt.txt"
+          echo agent_failed > "$T/agent-run/reason"
+
+      # No secrets here: the model key is in the proxy, the job token is read-only and not
+      # in the env, and the runner's file-command paths are removed from the agent's env.
+      # --setting-sources user: settings files can override env (ANTHROPIC_BASE_URL) and
+      # permissions, so project/local settings in the checkout are ignored (the runner has
+      # no user settings).
+      # The agent's output goes to a file and is never printed (it may quote evidence).
+      - name: Run Claude Code
+        env:
+          ANTHROPIC_BASE_URL: http://127.0.0.1:8787
+          ANTHROPIC_AUTH_TOKEN: dummy
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+          DISABLE_AUTOUPDATER: "1"
+          MODEL: ${{ needs.preflight.outputs.model }}
+          CAP_USD: ${{ needs.preflight.outputs.cap_usd }}
+        run: |
+          set +e -uo pipefail
+          T="$RUNNER_TEMP"
+          pwsh -NoProfile -File "$T/trusted/contain.ps1" -Mode snapshot -File "$T/agent-run/pids-agent.txt"
+          allowed=(
+            Read Edit Write Glob Grep
+            "Bash(cargo fmt)" "Bash(cargo fmt *)" "Bash(cargo check *)" "Bash(cargo build *)"
+            "Bash(cargo clippy *)" "Bash(cargo test)" "Bash(cargo test *)"
+            "Bash(npm --prefix apps/desktop test)" "Bash(npm --prefix apps/desktop test *)"
+            "Bash(npm --prefix apps/desktop run typecheck)" "Bash(npm --prefix apps/desktop run build)"
+            "Bash(git status)" "Bash(git status *)" "Bash(git diff)" "Bash(git diff *)"
+            "Bash(git log *)" "Bash(git show *)"
+          )
+          rc=0
+          env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STATE -u GITHUB_STEP_SUMMARY \
+              -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
+            claude -p \
+              --model "$MODEL" \
+              --max-budget-usd "$CAP_USD" \
+              --output-format json \
+              --no-session-persistence \
+              --strict-mcp-config \
+              --disable-slash-commands \
+              --setting-sources user \
+              --tools "Read,Edit,Write,Glob,Grep,Bash" \
+              --allowedTools "${allowed[@]}" \
+              --permission-mode dontAsk \
+              --add-dir "$T/agent-in" "$T/agent-out" \
+              --append-system-prompt "$(cat "$T/trusted/prompt.md")" \
+            < "$T/agent-run/prompt.txt" > "$T/agent-run/claude.json" 2> "$T/agent-run/claude.err" || rc=$?
+          # Stop anything the agent left running, then wipe anything it wrote to this
+          # step's summary file before the runner publishes it.
+          pwsh -NoProfile -File "$T/trusted/contain.ps1" -Mode stop -File "$T/agent-run/pids-agent.txt" -Keep "$(tr -dc '0-9' < "$T/agent-run/proxy.pid")"
+          : > "$GITHUB_STEP_SUMMARY"
+          # Fixed fields only (never the result text).
+          node -e 'try { const j = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log(`claude: ${String(j.subtype).replace(/\W/g, "")} turns=${Number(j.num_turns) || 0} error=${j.is_error === true}`); } catch { console.log("claude: no result"); }' "$T/agent-run/claude.json"
+          echo "claude exit code: $rc"
+          if [ "$rc" -ne 0 ]; then exit 1; fi
+          echo no_changes > "$T/agent-run/reason"
+
+      - name: Stop budget proxy
+        if: always()
+        shell: pwsh
+        run: |
+          $pidFile = Join-Path $env:RUNNER_TEMP 'agent-run/proxy.pid'
+          if (Test-Path $pidFile) {
+            try { Stop-Process -Id ([int](Get-Content $pidFile)) -Force -ErrorAction Stop; Write-Output 'proxy stopped' } catch { Write-Output 'proxy not running' }
+          }
+
+      # Advisory: the agent had code execution on this runner, so the publish job repeats
+      # this check from a fresh checkout before pushing anything.
+      - name: Diff and guard
+        id: guard
+        env:
+          LABEL: ${{ needs.preflight.outputs.label }}
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP"
+          git add -A
+          git diff --cached --binary --no-renames --full-index "$GITHUB_SHA" > "$T/agent-run/patch.diff"
+          if [ ! -s "$T/agent-run/patch.diff" ]; then echo "no changes"; exit 1; fi
+          node "$T/trusted/compose.mjs" notes --in "$T/agent-out/notes.md" --out "$T/agent-run/notes.md"
+          rc=0
+          node "$T/trusted/guard.mjs" --patch "$T/agent-run/patch.diff" --label "$LABEL" \
+            --evidence "$T/agent-in/evidence.json" --text "$T/agent-run/notes.md" \
+            --out "$T/agent-run/guard.json" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            leaks=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).leaks' "$T/agent-run/guard.json" 2>/dev/null || echo 0)
+            if [ "$leaks" != "0" ]; then echo leak_detected > "$T/agent-run/reason"; else echo guard_rejected > "$T/agent-run/reason"; fi
+            exit 1
+          fi
+          echo error > "$T/agent-run/reason"
+
+      - name: Delete evidence
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/agent-in"
+
+      # Re-run by the workflow, not taken from the agent. Output goes to files (never the
+      # log): the code under test is agent-written.
+      - name: Checks (fmt, clippy, tests)
+        id: checks
+        if: needs.preflight.outputs.kind != 'design'
+        run: |
+          set +e -uo pipefail
+          T="$RUNNER_TEMP"
+          pwsh -NoProfile -File "$T/trusted/contain.ps1" -Mode snapshot -File "$T/agent-run/pids-checks.txt"
+          checks=""
+          run_check() {
+            local name="$1"; shift
+            local r=fail
+            if env -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STATE -u GITHUB_STEP_SUMMARY \
+                "$@" > "$T/agent-run/check-$name.log" 2>&1; then r=pass; fi
+            checks+="$name=$r,"
+            echo "$name: $r"
+          }
+          mapfile -d '' rs < <(git diff --cached --name-only -z --diff-filter=AM "$GITHUB_SHA" -- '*.rs' ':(exclude)services/')
+          if [ "${#rs[@]}" -gt 0 ]; then run_check fmt rustfmt --check --edition 2021 "${rs[@]}"; else checks+="fmt=skipped,"; echo "fmt: skipped"; fi
+          run_check clippy cargo clippy --workspace --all-targets --exclude cliplite-diag --no-deps -- -D warnings
+          run_check rust_tests cargo test --workspace
+          run_check typecheck npm --prefix apps/desktop run typecheck
+          run_check desktop_tests npm --prefix apps/desktop test
+          pwsh -NoProfile -File "$T/trusted/contain.ps1" -Mode stop -File "$T/agent-run/pids-checks.txt"
+          : > "$GITHUB_STEP_SUMMARY"
+          echo "checks=${checks%,}" >> "$GITHUB_OUTPUT"
+
+      - name: Hand the patch to the publish job
+        id: handoff
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP"
+          echo patch_too_large > "$T/agent-run/reason"
+          node "$T/trusted/compose.mjs" chunks --in "$T/agent-run/patch.diff"
+          node -e 'const fs = require("fs"); const c = require("crypto");
+            const out = process.env.GITHUB_OUTPUT;
+            fs.appendFileSync(out, `patch_sha256=${c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex")}\n`);
+            fs.appendFileSync(out, `notes_b64=${fs.readFileSync(process.argv[2]).toString("base64")}\n`);' \
+            "$T/agent-run/patch.diff" "$T/agent-run/notes.md"
+          echo ready > "$T/agent-run/reason"
+
+      - name: Record cost and clean up
+        id: collect
+        if: always()
+        run: |
+          T="$RUNNER_TEMP"
+          if [ -f "$T/trusted/compose.mjs" ]; then
+            node "$T/trusted/compose.mjs" cost --in "$T/agent-run/proxy-summary.json" || echo 'cost_json={}' >> "$GITHUB_OUTPUT"
+          else
+            echo 'cost_json={}' >> "$GITHUB_OUTPUT"
+          fi
+          reason=$(cat "$T/agent-run/reason" 2>/dev/null || echo error)
+          [[ "$reason" =~ ^[a-z_]{1,40}$ ]] || reason=error
+          case "$reason" in
+            ready) outcome=ready ;;
+            over_budget) outcome=over_budget ;;
+            error|setup_failed|budget_unavailable) outcome=error ;;
+            *) outcome=blocked ;;
+          esac
+          echo "outcome=$outcome" >> "$GITHUB_OUTPUT"
+          echo "reason=$reason" >> "$GITHUB_OUTPUT"
+          echo "outcome=$outcome reason=$reason"
+          rm -rf "$T/agent-in" "$T/agent-out" "$T/agent-run" "$T/trusted"
+
+  publish:
+    name: Publish (draft PR or comment)
+    needs: [preflight, agent]
+    if: always() && needs.preflight.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    environment: agent
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    env:
+      ISSUE: ${{ needs.preflight.outputs.issue }}
+      KIND: ${{ needs.preflight.outputs.kind }}
+      LABEL: ${{ needs.preflight.outputs.label }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      # Copies taken before the patch is applied, so the patch cannot change the checks.
+      - name: Keep trusted copies of the tooling
+        env:
+          AGENT_OUTCOME: ${{ needs.agent.outputs.outcome }}
+          AGENT_REASON: ${{ needs.agent.outputs.reason }}
+        run: |
+          T="$RUNNER_TEMP"
+          mkdir -p "$T/trusted"
+          cp tools/agent/guard.mjs tools/agent/compose.mjs tools/agent/api.mjs .github/pull_request_template.md "$T/trusted/"
+          if [ "$AGENT_OUTCOME" = ready ]; then
+            echo patch_missing > "$T/reason"
+          else
+            r="$AGENT_REASON"
+            [[ "$r" =~ ^[a-z_]{1,40}$ ]] || r=error
+            echo "$r" > "$T/reason"
+          fi
+
+      - name: Receive patch
+        id: receive
+        if: needs.agent.outputs.outcome == 'ready'
+        env:
+          PATCH_1: ${{ needs.agent.outputs.patch_1 }}
+          PATCH_2: ${{ needs.agent.outputs.patch_2 }}
+          PATCH_3: ${{ needs.agent.outputs.patch_3 }}
+          PATCH_4: ${{ needs.agent.outputs.patch_4 }}
+          PATCH_SHA256: ${{ needs.agent.outputs.patch_sha256 }}
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP"
+          node "$T/trusted/compose.mjs" join --out "$T/patch.diff"
+          # A dropped output (e.g. masked) breaks the hash.
+          if [ ! -s "$T/patch.diff" ] || [ "$(sha256sum "$T/patch.diff" | cut -d' ' -f1)" != "$PATCH_SHA256" ]; then
+            echo "patch missing or incomplete"
+            exit 1
+          fi
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch evidence for the leak check
+        if: steps.receive.outputs.ok == 'true'
+        env:
+          AGENT_EVIDENCE_TOKEN: ${{ secrets.AGENT_EVIDENCE_TOKEN }}
+          DIAG_API_URL: ${{ vars.DIAG_API_URL || 'https://cliplite-diagnostics-259831913953.us-east4.run.app' }}
+        run: |
+          echo evidence_unavailable > "$RUNNER_TEMP/reason"
+          node "$RUNNER_TEMP/trusted/api.mjs" evidence --issue "$ISSUE" --out "$RUNNER_TEMP/evidence.json"
+
+      # The PR body is built from structured data; the agent's notes are sanitised and
+      # leak-checked with the patch before anything is published.
+      - name: Build PR body and guard
+        id: guard
+        if: steps.receive.outputs.ok == 'true'
+        env:
+          MODEL: ${{ needs.preflight.outputs.model }}
+          CAP_USD: ${{ needs.preflight.outputs.cap_usd }}
+          CHECKS: ${{ needs.agent.outputs.checks }}
+          COST_JSON: ${{ needs.agent.outputs.cost_json }}
+          NOTES_B64: ${{ needs.agent.outputs.notes_b64 }}
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP"
+          echo guard_rejected > "$T/reason"
+          rc=0
+          node "$T/trusted/guard.mjs" --patch "$T/patch.diff" --label "$LABEL" --out "$T/guard-pre.json" || rc=$?
+          export HARDWARE
+          HARDWARE=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).hardware === true' "$T/guard-pre.json")
+          node "$T/trusted/compose.mjs" pr-body --template "$T/trusted/pull_request_template.md" \
+            --patch "$T/patch.diff" --out "$T/pr-body.md"
+          rc=0
+          node "$T/trusted/guard.mjs" --patch "$T/patch.diff" --label "$LABEL" \
+            --evidence "$T/evidence.json" --text "$T/pr-body.md" --out "$T/guard.json" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            leaks=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).leaks' "$T/guard.json" 2>/dev/null || echo 0)
+            if [ "$leaks" != "0" ]; then echo leak_detected > "$T/reason"; else echo guard_rejected > "$T/reason"; fi
+            exit 1
+          fi
+          echo "hardware=$HARDWARE" >> "$GITHUB_OUTPUT"
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+      - name: Delete evidence
+        if: always()
+        run: rm -f "$RUNNER_TEMP/evidence.json"
+
+      - name: Push branch and open draft PR
+        id: pr
+        if: steps.guard.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BASE: ${{ github.event.repository.default_branch }}
+          MODEL: ${{ needs.preflight.outputs.model }}
+          HARDWARE: ${{ steps.guard.outputs.hardware }}
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP"
+          echo publish_failed > "$T/reason"
+          fail() { echo "$1" > "$T/reason"; echo "stopped: $1"; exit 1; }
+          [[ "$KIND" =~ ^(fix|upkeep|design|build)$ && "$ISSUE" =~ ^[0-9]+$ ]] || fail error
+          branch="agent/${KIND}-${ISSUE}"
+          case "$MODEL" in
+            claude-opus-5-5) who="Claude Opus 5.5" ;;
+            *) who="Claude Sonnet 5.5" ;;
+          esac
+          case "$KIND" in
+            fix) subject="fix(agent): fix for #${ISSUE}" ;;
+            upkeep) subject="chore(agent): upkeep for #${ISSUE}" ;;
+            design) subject="docs(agent): design for #${ISSUE}" ;;
+            build) subject="feat(agent): build for #${ISSUE}" ;;
+          esac
+          printf '%s\n\nAgent run: %s\n\nCo-Authored-By: %s <noreply@anthropic.com>\n' "$subject" "$RUN_URL" "$who" > "$T/commit-msg.txt"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          gh auth setup-git
+          if git ls-remote --exit-code --heads origin "refs/heads/$branch" > /dev/null; then fail branch_exists; fi
+          git switch -c "$branch"
+          git apply --index --binary "$T/patch.diff" || fail patch_apply_failed
+          git commit -q -F "$T/commit-msg.txt" || fail patch_apply_failed
+          git push origin "HEAD:refs/heads/$branch" || fail publish_failed
+          url=$(gh pr create --draft --base "$BASE" --head "$branch" --title "[agent] ${KIND} for #${ISSUE}" --body-file "$T/pr-body.md" | tail -n 1) || fail publish_failed
+          [[ "$url" =~ ^https://github\.com/[^[:space:]]+/pull/[0-9]+$ ]] || fail publish_failed
+          echo "pr_url=$url" >> "$GITHUB_OUTPUT"
+          echo "opened $url"
+          if [ "$HARDWARE" = true ]; then
+            gh label create needs-hardware-check --color D93F0B --description "Verify on real hardware before merging" --force
+            gh pr edit "$url" --add-label needs-hardware-check || echo "could not label the PR"
+          fi
+
+      - name: Label and comment
+        id: final
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_URL: ${{ steps.pr.outputs.pr_url }}
+        run: |
+          T="$RUNNER_TEMP"
+          gh issue edit "$ISSUE" --remove-label agent:running || true
+          if [ -n "$PR_URL" ]; then
+            outcome=pr
+            gh label create agent:done --color 0E8A16 --description "Agent opened a draft PR" --force
+            gh issue edit "$ISSUE" --add-label agent:done
+          else
+            reason=$(cat "$T/reason" 2>/dev/null || echo error)
+            [[ "$reason" =~ ^[a-z_]{1,40}$ ]] || reason=error
+            case "$reason" in
+              over_budget) outcome=over_budget; label=agent:over-budget ;;
+              error|setup_failed|budget_unavailable) outcome=error; label=agent:blocked ;;
+              *) outcome=blocked; label=agent:blocked ;;
+            esac
+            node "$T/trusted/compose.mjs" comment --reason "$reason" --run-url "$RUN_URL" --out "$T/comment.md"
+            gh issue comment "$ISSUE" --body-file "$T/comment.md"
+            gh label create "$label" --color B60205 --force
+            gh issue edit "$ISSUE" --add-label "$label"
+            echo "blocked: $reason"
+          fi
+          echo "outcome=$outcome" >> "$GITHUB_OUTPUT"
+
+      # Always closes the ledger row opened in preflight, even when everything above failed.
+      - name: Finish ledger row
+        if: always() && needs.preflight.outputs.run_id != ''
+        env:
+          AGENT_LEDGER_TOKEN: ${{ secrets.AGENT_LEDGER_TOKEN }}
+          DIAG_API_URL: ${{ vars.DIAG_API_URL || 'https://cliplite-diagnostics-259831913953.us-east4.run.app' }}
+          RUN_ID: ${{ needs.preflight.outputs.run_id }}
+          OUTCOME: ${{ steps.final.outputs.outcome }}
+          PR_URL: ${{ steps.pr.outputs.pr_url }}
+          COST_JSON: ${{ needs.agent.outputs.cost_json }}
+        run: |
+          T="$RUNNER_TEMP"
+          node "$T/trusted/compose.mjs" finish-body --outcome "${OUTCOME:-error}" --pr-url "$PR_URL" --out "$T/finish.json"
+          node "$T/trusted/api.mjs" finish-run --id "$RUN_ID" --body "$T/finish.json"
