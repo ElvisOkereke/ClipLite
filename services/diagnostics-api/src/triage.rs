@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 
 use anyhow::Context;
 use cliplite_diag::leak::redact_leaks;
+use cliplite_diag::{FingerprintInputs, FpsBucket, GpuVendor, TriggerKind};
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::Row;
@@ -31,7 +32,6 @@ pub const MAX_CREATES_PER_PASS: i64 = 10;
 const HISTOGRAM_SAMPLE: i64 = 1000;
 /// Most rows one histogram section lists.
 const TOP: usize = 8;
-const MAX_TITLE_CHARS: usize = 200;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct TriageStats {
@@ -53,8 +53,44 @@ pub struct Histogram {
     capture: BTreeMap<String, u64>,
 }
 
-/// Vendor names a GPU family may start with: anything else (free text) is not reported.
-const FAMILY_VENDORS: [&str; 7] = ["nvidia", "amd", "intel", "ati", "microsoft", "qualcomm", "apple"];
+/// Product lines a GPU family may report (canonical spelling); anything else is "other".
+/// Fixed list: a client cannot make the histogram print a word of its choosing.
+const FAMILIES: [&str; 14] = [
+    "NVIDIA GeForce",
+    "NVIDIA RTX",
+    "NVIDIA GTX",
+    "NVIDIA Quadro",
+    "AMD Radeon",
+    "AMD Radeon(TM)",
+    "Intel Arc",
+    "Intel UHD",
+    "Intel Iris",
+    "Intel HD",
+    "Intel R",
+    "Microsoft Basic",
+    "Qualcomm Adreno",
+    "Apple M1",
+];
+
+/// Encoders the desktop app can pick (ffmpeg names); anything else is "other".
+pub const KNOWN_ENCODERS: [&str; 13] = [
+    "h264_nvenc",
+    "hevc_nvenc",
+    "av1_nvenc",
+    "h264_amf",
+    "hevc_amf",
+    "av1_amf",
+    "h264_qsv",
+    "hevc_qsv",
+    "av1_qsv",
+    "libx264",
+    "libx265",
+    "h264_mf",
+    "hevc_mf",
+];
+
+/// Capture methods the engine can use; anything else is "other".
+pub const KNOWN_CAPTURE_SOURCES: [&str; 5] = ["ddagrab", "gfxcapture", "gdigrab", "wgc", "test_pattern"];
 
 /// The first two whitespace-separated tokens of a GPU name ("NVIDIA GeForce RTX 4070" gives
 /// "NVIDIA GeForce"); "unknown" when the name is empty.
@@ -67,24 +103,17 @@ pub fn gpu_family(name: &str) -> String {
     }
 }
 
-/// A family that starts with a known vendor and has only plain characters; else "other".
+/// The GPU family if it is one of [`FAMILIES`] (case-insensitive), else "other".
 fn safe_family(name: &str) -> String {
     let family = gpu_family(name);
-    let first = family.split(' ').next().unwrap_or("").to_ascii_lowercase();
-    let plain = family.len() <= 40 && family.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '(' | ')'));
-    if family == "unknown" || (FAMILY_VENDORS.contains(&first.as_str()) && plain) {
-        family
-    } else {
-        "other".into()
-    }
+    FAMILIES.iter().find(|f| f.eq_ignore_ascii_case(&family)).map_or("other", |f| f).to_string()
 }
 
-/// ffmpeg-style identifiers (`h264_nvenc`, `ddagrab`): lowercase letters, digits and `_`.
-fn safe_ident(s: &str) -> String {
-    let ok =
-        !s.is_empty() && s.len() <= 24 && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-    if ok {
-        s.to_string()
+/// `s` if it is one of `known` (case-insensitive, lowercase result), else "other".
+fn known_ident(s: &str, known: &[&str]) -> String {
+    let s = s.trim().to_ascii_lowercase();
+    if known.contains(&s.as_str()) {
+        s
     } else {
         "other".into()
     }
@@ -132,8 +161,8 @@ impl Histogram {
         };
         bump(&mut self.driver_major, major);
         bump(&mut self.windows_build, safe_build(&str_of(sys, "os_build")));
-        bump(&mut self.encoder, safe_ident(&str_of(sys, "encoder_used")));
-        bump(&mut self.capture, safe_ident(&str_of(sys, "capture_source")));
+        bump(&mut self.encoder, known_ident(&str_of(sys, "encoder_used"), &KNOWN_ENCODERS));
+        bump(&mut self.capture, known_ident(&str_of(sys, "capture_source"), &KNOWN_CAPTURE_SOURCES));
     }
 
     fn section(out: &mut String, title: &str, m: &BTreeMap<String, u64>) {
@@ -161,9 +190,53 @@ fn safe_version(v: &str) -> Option<&str> {
     ok.then_some(v)
 }
 
+/// The public issue title, built only from enums and fixed lists. The stored group title is
+/// never used: it embeds client-supplied text (`error_template`, encoder, capture source).
+/// A present `error_template` is replaced by a fixed marker.
+pub fn issue_title(i: Option<&FingerprintInputs>) -> String {
+    let Some(i) = i else { return "[diagnostics] Diagnostics group".into() };
+    let trigger = match i.trigger {
+        TriggerKind::LowFps => "Low fps",
+        TriggerKind::Stalls => "Stalls",
+        TriggerKind::RestartStorm => "Engine restarts",
+        TriggerKind::Crash => "Crash",
+        TriggerKind::SaveFailed => "Save failed",
+        TriggerKind::RepeatedFailure => "Repeated failure",
+        TriggerKind::Manual => "Manual report",
+    };
+    let bucket = match i.fps_bucket {
+        FpsBucket::Ok => "",
+        FpsBucket::B50_80 => " (50-80%)",
+        FpsBucket::B25_50 => " (25-50%)",
+        FpsBucket::Lt25 => " (<25%)",
+    };
+    let vendor = match i.gpu_vendor {
+        GpuVendor::Nvidia => "nvidia",
+        GpuVendor::Amd => "amd",
+        GpuVendor::Intel => "intel",
+        GpuVendor::Other => "other gpu",
+    };
+    let hybrid = if i.hybrid { " (hybrid)" } else { "" };
+    let encoder = known_ident(&i.encoder, &KNOWN_ENCODERS);
+    let source = known_ident(&i.capture_source, &KNOWN_CAPTURE_SOURCES);
+    let has_error = i.error_template.as_deref().is_some_and(|t| !t.trim().is_empty());
+    let marker = if has_error { " (error message on dashboard)" } else { "" };
+    format!("[diagnostics] {trigger}{bucket} · {vendor}{hybrid} · {encoder} · {source}{marker}")
+}
+
+/// `v<version>:<first 12 hex chars>` of a stored fingerprint; `None` if it is malformed.
+/// Never more than the prefix.
+fn fingerprint_prefix(fp: &str) -> Option<String> {
+    if !crate::grouping::is_valid_fingerprint(fp) {
+        return None;
+    }
+    let (v, hash) = fp.split_once(':')?;
+    Some(format!("{v}:{}", &hash[..12]))
+}
+
 /// The markdown body of a group's issue: counts, dates, versions, the system histogram and a
 /// dashboard link. See the module docs for what it never contains.
-pub fn issue_body(g: &GroupSummary, histogram: &Histogram, dashboard_url: &str) -> String {
+pub fn issue_body(g: &GroupSummary, fingerprint: &str, histogram: &Histogram, dashboard_url: &str) -> String {
     let mut out = String::new();
     out.push_str("Opened automatically from privacy-safe diagnostics reports.\n\n## Summary\n");
     out.push_str(&format!(
@@ -179,6 +252,9 @@ pub fn issue_body(g: &GroupSummary, histogram: &Histogram, dashboard_url: &str) 
     let versions: Vec<&str> = g.versions.iter().filter_map(|v| safe_version(v)).take(10).collect();
     if !versions.is_empty() {
         out.push_str(&format!("- App versions: {}\n", versions.join(", ")));
+    }
+    if let Some(fp) = fingerprint_prefix(fingerprint) {
+        out.push_str(&format!("- Fingerprint: {fp}\n"));
     }
     out.push_str(&format!("- Dashboard: {dashboard_url}\n"));
     if histogram.sampled > 0 {
@@ -205,6 +281,8 @@ pub async fn triage_once(state: &AppState, issues: &dyn IssueTracker) -> anyhow:
 }
 
 async fn create_issues(state: &AppState, issues: &dyn IssueTracker, stats: &mut TriageStats) -> anyhow::Result<()> {
+    // Both thresholds must be met (AND, ruling R5): an issue is public, so it must never
+    // describe a single install's hardware, however many reports that install sent.
     let ids: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM groups
          WHERE status = 'new' AND issue_url IS NULL AND install_count >= $1 AND report_count >= $2
@@ -231,13 +309,15 @@ async fn create_issues(state: &AppState, issues: &dyn IssueTracker, stats: &mut 
 
 /// `false` when the group no longer qualifies.
 async fn create_one(state: &AppState, issues: &dyn IssueTracker, id: i64) -> anyhow::Result<bool> {
-    let Some(row) = sqlx::query(&format!("SELECT {GROUP_COLS} FROM groups WHERE id = $1 AND issue_url IS NULL"))
-        .bind(id)
-        .fetch_optional(&state.db)
-        .await?
+    let Some(row) =
+        sqlx::query(&format!("SELECT {GROUP_COLS}, fingerprint FROM groups WHERE id = $1 AND issue_url IS NULL"))
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await?
     else {
         return Ok(false);
     };
+    let fingerprint: String = row.get("fingerprint");
     let mut g = group_row(&row);
     g.versions =
         sqlx::query_scalar("SELECT DISTINCT app_version FROM reports WHERE group_id = $1 AND state <> 'pending'")
@@ -259,15 +339,34 @@ async fn create_one(state: &AppState, issues: &dyn IssueTracker, id: i64) -> any
         histogram.add_manifest(m);
     }
 
-    let body = issue_body(&g, &histogram, &format!("{}/groups/{}", state.dashboard_base, g.id));
-    let title: String = redact_leaks(&g.title).0.chars().take(MAX_TITLE_CHARS).collect();
-    let title = format!("[diagnostics] {title}");
+    // Every report of a group shares these inputs (they are what the fingerprint hashes).
+    let inputs: Option<Value> = sqlx::query_scalar(
+        "SELECT manifest->'fingerprint_inputs' FROM reports
+         WHERE group_id = $1 AND state = 'complete' ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?
+    .flatten();
+    let inputs: Option<FingerprintInputs> = inputs.and_then(|v| serde_json::from_value(v).ok());
+    let title = redact_leaks(&issue_title(inputs.as_ref())).0;
+    let body = issue_body(&g, &fingerprint, &histogram, &format!("{}/groups/{}", state.dashboard_base, g.id));
     let url = issues.create_issue(&title, &body, &ISSUE_LABELS).await?;
-    let stored = sqlx::query("UPDATE groups SET issue_url = $2 WHERE id = $1 AND issue_url IS NULL")
-        .bind(id)
-        .bind(&url)
-        .execute(&state.db)
-        .await;
+    let mut stored = Ok(());
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        stored = sqlx::query("UPDATE groups SET issue_url = $2 WHERE id = $1 AND issue_url IS NULL")
+            .bind(id)
+            .bind(&url)
+            .execute(&state.db)
+            .await
+            .map(|_| ());
+        if stored.is_ok() {
+            break;
+        }
+    }
     if let Err(e) = stored {
         // The issue exists but is not linked: the log has the URL to link it by hand.
         tracing::error!(group = id, issue = %url, "triage: issue opened but not stored: {e}");
@@ -285,8 +384,10 @@ async fn comment_regressions(
         "SELECT id, issue_url, regressed_on FROM groups
          WHERE status = 'regressed' AND issue_url IS NOT NULL AND regressed_on IS NOT NULL
            AND regressed_on IS DISTINCT FROM regression_notified_on
+           AND lower(left(issue_url, char_length($1))) = lower($1)
          ORDER BY id",
     )
+    .bind(format!("https://github.com/{}/issues/", state.github_repo))
     .fetch_all(&state.db)
     .await
     .context("list regressed groups")?;
@@ -321,6 +422,8 @@ async fn comment_regressions(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    const FP: &str = "v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     fn group() -> GroupSummary {
         GroupSummary {
@@ -374,7 +477,7 @@ mod tests {
             ));
         }
         h.add_manifest(&manifest_json("AMD Radeon RX 7800 XT", "32.0.12.1", "10.0.22631", "h264_amf", "gfxcapture"));
-        let body = issue_body(&group(), &h, "https://diag.example.com/groups/7");
+        let body = issue_body(&group(), FP, &h, "https://diag.example.com/groups/7");
         assert!(body.contains("5 reports") && body.contains("3 installs"), "{body}");
         assert!(body.contains("1.3.0") && body.contains("1.4.0"), "{body}");
         assert!(body.contains("NVIDIA GeForce: 2") && body.contains("AMD Radeon: 1"), "{body}");
@@ -382,6 +485,57 @@ mod tests {
         assert!(body.contains("10.0.19045: 2") && body.contains("10.0.22631: 1"), "{body}");
         assert!(body.contains("h264_nvenc: 2") && body.contains("gfxcapture: 1"), "{body}");
         assert!(body.contains("https://diag.example.com/groups/7"), "{body}");
+        assert!(body.contains("Fingerprint: v1:0123456789ab\n"), "{body}");
+        assert!(!body.contains("0123456789abc"), "only a 12 char prefix: {body}");
+    }
+
+    fn inputs(encoder: &str, capture: &str, template: Option<&str>) -> FingerprintInputs {
+        FingerprintInputs {
+            trigger: TriggerKind::SaveFailed,
+            fps_bucket: FpsBucket::Ok,
+            gpu_vendor: GpuVendor::Nvidia,
+            hybrid: false,
+            encoder: encoder.into(),
+            capture_source: capture.into(),
+            error_template: template.map(String::from),
+        }
+    }
+
+    #[test]
+    fn title_is_built_only_from_allowlisted_parts() {
+        let hostile = inputs(
+            "VALORANT-Win64-Shipping.exe",
+            "C:\\Games\\x",
+            Some("failed to write VALORANT-Win64-Shipping.exe at C:\\Games\\x 11111111-2222-4333-8444-555555555555"),
+        );
+        let t = issue_title(Some(&hostile));
+        for banned in ["VALORANT", "Shipping", "C:", "Games", "11111111", "failed to write"] {
+            assert!(!t.contains(banned), "{banned} in {t}");
+        }
+        assert_eq!(t, "[diagnostics] Save failed · nvidia · other · other (error message on dashboard)");
+        let ok = inputs("h264_nvenc", "ddagrab", None);
+        assert_eq!(issue_title(Some(&ok)), "[diagnostics] Save failed · nvidia · h264_nvenc · ddagrab");
+        assert_eq!(issue_title(None), "[diagnostics] Diagnostics group");
+    }
+
+    #[test]
+    fn unknown_encoder_and_gpu_name_are_other_or_trimmed() {
+        let mut h = Histogram::default();
+        h.add_manifest(&manifest_json(
+            "NVIDIA GeForce RTX 4070 ownedbybob",
+            "31.0.1",
+            "10.0.19045",
+            "evil_text_here",
+            "ddagrab",
+        ));
+        h.add_manifest(&manifest_json("NVIDIA VALORANT", "31.0.1", "10.0.19045", "h264_nvenc", "valorant"));
+        let body = issue_body(&group(), FP, &h, "u");
+        assert!(body.contains("other: 1"), "{body}");
+        assert!(body.contains("NVIDIA GeForce: 1") && !body.contains("ownedbybob"), "{body}");
+        assert!(!body.contains("evil_text_here") && !body.to_lowercase().contains("valorant"), "{body}");
+        assert_eq!(safe_family("NVIDIA GeForce RTX 4070 ownedbybob"), "NVIDIA GeForce");
+        assert_eq!(known_ident("evil_text_here", &KNOWN_ENCODERS), "other");
+        assert_eq!(known_ident("H264_NVENC", &KNOWN_ENCODERS), "h264_nvenc");
     }
 
     #[test]
@@ -396,7 +550,7 @@ mod tests {
         ));
         // Hostile free text where a histogram value could carry a name.
         h.add_manifest(&manifest_json("VALORANT Edition", "31.0.1", "VALORANT build", "VALORANT encoder", "x y z"));
-        let body = issue_body(&group(), &h, "https://diag.example.com/groups/7");
+        let body = issue_body(&group(), FP, &h, "https://diag.example.com/groups/7");
         for banned in [
             "VALORANT",
             "11111111-2222-4333-8444-555555555555",
@@ -414,7 +568,7 @@ mod tests {
         let mut h = Histogram::default();
         h.add_manifest(&json!({ "system": { "gpus": [] } }));
         h.add_manifest(&json!({ "nothing": true }));
-        let body = issue_body(&group(), &h, "u");
+        let body = issue_body(&group(), FP, &h, "u");
         assert!(body.contains("5 reports"), "{body}");
     }
 }

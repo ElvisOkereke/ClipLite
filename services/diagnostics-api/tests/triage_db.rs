@@ -42,8 +42,13 @@ async fn triage(t: &TestApp) -> (StatusCode, Value) {
 
 /// Uploads and completes one report from a fresh install; returns (install id, report id).
 async fn upload(t: &TestApp) -> (String, String) {
+    upload_with(t, |_| {}).await
+}
+
+async fn upload_with(t: &TestApp, tune: impl FnOnce(&mut cliplite_diag::ReportManifest)) -> (String, String) {
     let i = Install::new();
     let mut m = manifest(&i.id);
+    tune(&mut m);
     m.settings = json!({ "game": "VALORANT", "buffer_secs": 30 });
     let mut bm = m.clone();
     bm.install_id = String::new();
@@ -87,7 +92,8 @@ async fn qualifying_group_gets_one_issue(db: PgPool) {
 
     let created = fake.created.lock().unwrap().clone();
     assert_eq!(created.len(), 1);
-    assert!(created[0].title.starts_with("[diagnostics] "), "{}", created[0].title);
+    assert_eq!(created[0].title, "[diagnostics] Low fps (25-50%) · nvidia · h264_nvenc · ddagrab");
+    assert!(created[0].body.contains("Fingerprint: v1:"), "{}", created[0].body);
     assert_eq!(created[0].labels, vec!["bug".to_string(), "from-diagnostics".to_string()]);
     let body = &created[0].body;
     assert!(body.contains("3 reports") && body.contains("3 installs"), "{body}");
@@ -107,6 +113,32 @@ async fn qualifying_group_gets_one_issue(db: PgPool) {
 }
 
 #[sqlx::test]
+async fn hostile_group_text_never_reaches_the_public_issue(db: PgPool) {
+    let fake = Arc::new(FakeIssues::new(REPO));
+    let t = triage_app(db.clone(), Some(fake.clone()));
+    for _ in 0..3 {
+        upload_with(&t, |m| {
+            m.fingerprint_inputs.error_template =
+                Some("failed to write VALORANT-Win64-Shipping.exe to C:\\Games\\x".into());
+            m.fingerprint_inputs.encoder = "VALORANT-Win64-Shipping.exe".into();
+            m.fingerprint_inputs.capture_source = "C:\\Games\\x".into();
+        })
+        .await;
+    }
+    let title: String = sqlx::query_scalar("SELECT title FROM groups").fetch_one(&db).await.unwrap();
+    assert!(title.contains("VALORANT"), "the stored title is the hostile one: {title}");
+    let (_, v) = triage(&t).await;
+    assert_eq!(v["created"].as_i64(), Some(1), "{v}");
+    let c = fake.created.lock().unwrap()[0].clone();
+    for text in [&c.title, &c.body] {
+        for banned in ["VALORANT", "Shipping", "Games", "failed to write"] {
+            assert!(!text.contains(banned), "{banned} in {text}");
+        }
+    }
+    assert_eq!(c.title, "[diagnostics] Low fps (25-50%) · nvidia · other · other (error message on dashboard)");
+}
+
+#[sqlx::test]
 async fn below_threshold_gets_none(db: PgPool) {
     let fake = Arc::new(FakeIssues::new(REPO));
     let t = triage_app(db.clone(), Some(fake.clone()));
@@ -121,7 +153,7 @@ async fn below_threshold_gets_none(db: PgPool) {
 }
 
 #[sqlx::test]
-async fn one_install_is_below_the_install_threshold(db: PgPool) {
+async fn one_install_is_below_the_install_threshold_even_with_many_reports(db: PgPool) {
     let fake = Arc::new(FakeIssues::new(REPO));
     let t = triage_app(db.clone(), Some(fake.clone()));
     for _ in 0..3 {
@@ -203,7 +235,7 @@ async fn an_issue_in_another_repo_is_never_commented(db: PgPool) {
     .unwrap();
     let (st, v) = triage(&t).await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    assert_eq!((v["commented"].as_i64(), v["failed"].as_i64()), (Some(0), Some(1)), "{v}");
+    assert_eq!((v["commented"].as_i64(), v["failed"].as_i64()), (Some(0), Some(0)), "{v}");
     assert!(fake.comments.lock().unwrap().is_empty());
     assert_eq!(row(&db).await.3, None);
 }
