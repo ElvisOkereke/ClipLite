@@ -15,7 +15,7 @@ use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{any, delete, get, post};
 use axum::Router;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
@@ -25,6 +25,7 @@ use tower_http::trace::TraceLayer;
 use crate::config::ReaperMode;
 use crate::dashboard::{check_csrf, Session};
 use crate::error::AppError;
+use crate::llm_proxy;
 use crate::AppState;
 
 /// Whole-request timeout; `complete` downloads and scans a bundle, so it gets longer
@@ -57,14 +58,26 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/installs/{id}", delete(ingest::delete_install))
         .layer(timeout(REQUEST_TIMEOUT));
     // The agent routes are always registered: the dashboard's `/api` fallback would answer
-    // 401 for them otherwise. A handler answers 404 while its token is unset.
+    // 401 for them otherwise. A handler answers 404 while its token is unset, and every
+    // other `/api/agent/*` path is 404.
     let agent = Router::new()
-        .route("/api/agent/issues/{number}/evidence", get(agent::evidence))
         .route("/api/agent/budget", get(agent::budget))
         .route("/api/agent/runs", post(agent::start_run))
         .route("/api/agent/runs/{id}/finish", post(agent::finish_run))
+        .route("/api/agent/runs/{id}/session", post(agent::open_session))
+        .route("/api/agent/runs/{id}/evidence", get(agent::run_evidence))
+        .route("/api/agent/{*rest}", any(agent::not_found))
         .layer(timeout(COMPLETE_TIMEOUT));
-    let mut app = complete.merge(rest).merge(agent).merge(dashboard(&state));
+    // The model proxy: exactly two POST paths, 404 for anything else under it. Responses
+    // stream; the timeout covers the wait for the gateway's headers.
+    let llm = Router::new()
+        .route("/api/agent/llm/v1/messages", post(llm_proxy::messages).fallback(llm_proxy::not_found))
+        .route("/api/agent/llm/v1/messages/count_tokens", post(llm_proxy::count_tokens).fallback(llm_proxy::not_found))
+        .route("/api/agent/llm", any(llm_proxy::not_found))
+        .route("/api/agent/llm/", any(llm_proxy::not_found))
+        .route("/api/agent/llm/{*rest}", any(llm_proxy::not_found))
+        .layer(timeout(llm_proxy::LLM_TIMEOUT));
+    let mut app = complete.merge(rest).merge(agent).merge(llm).merge(dashboard(&state));
     // Only with `REAPER_MODE=external` and a token: otherwise the path does not exist
     // (404 for every method). One pass lists and deletes objects, so it gets the longer timeout.
     if state.reaper_mode == ReaperMode::External && state.reaper_token.is_some() {

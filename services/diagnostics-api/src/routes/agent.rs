@@ -1,13 +1,24 @@
-//! Private `/api/agent/*` endpoints for the triage agent: evidence for an issue, the monthly
-//! budget, and the run ledger. Two bearer tokens, one per purpose: the evidence token reads
-//! report evidence, the ledger token reads the budget and writes runs. A route answers 404
-//! while its token is unset, 429 per client IP (one limiter shared by all of them), and
-//! 401 for a wrong token (the other token included).
+//! Private `/api/agent/*` endpoints for the triage agent.
+//!
+//! - **Ledger token** (`AGENT_LEDGER_TOKEN`): the monthly budget, opening a run (with its
+//!   GitHub run id; the cap comes from the label) and finishing it. Only the workflow's
+//!   preflight and publish jobs hold it; they run no agent code.
+//! - **Sessions:** the agent job exchanges a GitHub Actions OIDC token for a **run token**
+//!   (`POST /api/agent/runs/{id}/session`, see [`crate::oidc`]). One session per run; the
+//!   token is 32 random bytes, stored only as its SHA-256, and valid until the run finishes
+//!   or three hours after it started.
+//! - **Run token** (`Authorization: Bearer` or `x-api-key`): that run's issue evidence and
+//!   its model calls (`crate::llm_proxy`), nothing else.
+//!
+//! Every route answers 404 while the ledger token is unset, and the per-IP limit (one
+//! limiter shared by all of them) applies before any token check. A wrong token is 401.
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::Row;
@@ -19,20 +30,69 @@ use crate::{AppState, MAX_BUNDLE_BYTES};
 
 /// Longest accepted `label`, `model` and `pr_url`.
 const MAX_TEXT: usize = 500;
-/// Largest accepted `est_usd` (the column is `numeric(10,4)`).
-const MAX_USD: f64 = 99_999.0;
+/// Per-run dollar caps by trigger label (a `:rerun` suffix keeps its label's cap).
+pub const RUN_CAPS: [(&str, f64); 4] =
+    [("agent:fix", 5.0), ("agent:upkeep", 5.0), ("agent:design", 3.0), ("agent:build", 20.0)];
+/// How long a run (and so its token) may last, from when it was opened.
+pub const RUN_HOURS: i32 = 3;
 
-/// 404 while `token` is unset; then the per-IP limit; then the bearer check.
-fn gate(state: &AppState, ip: &str, headers: &HeaderMap, token: &Option<std::sync::Arc<str>>) -> AppResult<()> {
-    let token = token.as_ref().ok_or_else(|| AppError::not_found("endpoint"))?;
-    state.limiter.per_ip_agent.check(&ip.to_string()).map_err(AppError::rate_limited)?;
+fn unauthorized() -> AppError {
+    AppError::new(StatusCode::UNAUTHORIZED, "unauthorized", "missing or invalid token")
+}
+
+/// 404 while the ledger token is unset; then the per-IP limit.
+fn enabled(state: &AppState, ip: &str) -> AppResult<()> {
+    if state.agent_ledger_token.is_none() {
+        return Err(AppError::not_found("endpoint"));
+    }
+    state.limiter.per_ip_agent.check(&ip.to_string()).map_err(AppError::rate_limited)
+}
+
+/// [`enabled`], then the ledger bearer check.
+fn gate(state: &AppState, ip: &str, headers: &HeaderMap) -> AppResult<()> {
+    enabled(state, ip)?;
+    let token = state.agent_ledger_token.as_ref().ok_or_else(|| AppError::not_found("endpoint"))?;
     // Compare digests: constant time, and independent of the token's length.
     let ok = bearer_secret(headers).is_some_and(|s| constant_time_eq(&secret_hash(s), &secret_hash(token)));
     if ok {
         Ok(())
     } else {
-        Err(AppError::new(StatusCode::UNAUTHORIZED, "unauthorized", "missing or invalid token"))
+        Err(unauthorized())
     }
+}
+
+/// The run token: `Authorization: Bearer` (Claude Code's `ANTHROPIC_AUTH_TOKEN`) or
+/// `x-api-key` (its `ANTHROPIC_API_KEY`).
+pub fn run_token(headers: &HeaderMap) -> Option<&str> {
+    bearer_secret(headers).or_else(|| {
+        let v = headers.get("x-api-key")?.to_str().ok()?;
+        (!v.is_empty() && v.len() <= 512 && !v.chars().any(|c| c.is_whitespace() || c.is_control())).then_some(v)
+    })
+}
+
+/// The open run a token belongs to.
+#[derive(Debug, Clone, Copy)]
+pub struct RunAuth {
+    pub id: i64,
+    pub issue_number: i32,
+}
+
+/// The run whose live token the request carries; `None` for a missing, unknown, expired,
+/// revoked or finished one.
+pub async fn authenticate_run(state: &AppState, headers: &HeaderMap) -> AppResult<Option<RunAuth>> {
+    let Some(token) = run_token(headers) else { return Ok(None) };
+    let hash = secret_hash(token);
+    let row = sqlx::query(
+        "SELECT id, issue_number, token_hash FROM agent_runs
+         WHERE token_hash = $1 AND finished_at IS NULL AND token_expires_at > now()",
+    )
+    .bind(&hash)
+    .fetch_optional(&state.db)
+    .await?;
+    Ok(row.and_then(|r| {
+        let stored: String = r.get("token_hash");
+        constant_time_eq(&stored, &hash).then(|| RunAuth { id: r.get("id"), issue_number: r.get("issue_number") })
+    }))
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(body: &Bytes) -> AppResult<T> {
@@ -46,15 +106,38 @@ fn text(field: &str, v: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// `GET /api/agent/issues/{number}/evidence` (evidence token).
-pub async fn evidence(
+/// The cap of a trigger label.
+pub fn run_cap(label: &str) -> Option<f64> {
+    let base = label.strip_suffix(":rerun").unwrap_or(label);
+    RUN_CAPS.iter().find(|(l, _)| *l == base).map(|(_, c)| *c)
+}
+
+/// Any other `/api/agent/*` path (the retired `/api/agent/issues/{n}/evidence` included).
+pub async fn not_found() -> AppError {
+    AppError::not_found("endpoint")
+}
+
+/// `GET /api/agent/runs/{id}/evidence` (that run's token): the evidence of the run's issue.
+pub async fn run_evidence(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
     headers: HeaderMap,
-    Path(number): Path<String>,
+    Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
-    gate(&state, &ip, &headers, &state.agent_evidence_token)?;
-    let number: i32 = number.parse().ok().filter(|n| *n > 0).ok_or_else(|| AppError::not_found("issue"))?;
+    enabled(&state, &ip)?;
+    if run_token(&headers).is_none() {
+        return Err(unauthorized());
+    }
+    let run = authenticate_run(&state, &headers).await?.ok_or_else(unauthorized)?;
+    // A token only works on its own run's routes.
+    if id.parse::<i64>().ok() != Some(run.id) {
+        return Err(unauthorized());
+    }
+    issue_evidence(&state, run.issue_number).await
+}
+
+/// The evidence of issue `number`: the newest eligible reports of the group linked to it.
+async fn issue_evidence(state: &AppState, number: i32) -> AppResult<Json<Value>> {
     let group = sqlx::query(
         "SELECT id, title FROM groups WHERE issue_url = 'https://github.com/' || $2::text || '/issues/' || $1::text
          ORDER BY last_seen DESC, id DESC LIMIT 1",
@@ -92,7 +175,7 @@ pub async fn evidence(
             manifest: r.get("manifest"),
         });
         let key: String = r.get("object_key");
-        tails.push(read_tail(&state, &key).await);
+        tails.push(read_tail(state, &key).await);
     }
     Ok(Json(evidence_response(number, &title, build_evidence(rows, tails))))
 }
@@ -113,13 +196,82 @@ async fn read_tail(state: &AppState, key: &str) -> Vec<String> {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenSession {
+    oidc_token: String,
+}
+
+/// `POST /api/agent/runs/{id}/session` (GitHub OIDC token): the run token, once per run.
+/// 401 for a token that does not verify, 404 for an unknown run, 403 for a run that is
+/// finished, older than three hours or opened for another GitHub run, 409 if the run
+/// already has a session.
+pub async fn open_session(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> AppResult<Json<Value>> {
+    enabled(&state, &ip)?;
+    let verifier = state.oidc.clone().ok_or_else(|| AppError::not_found("endpoint"))?;
+    let id: i64 = id.parse().map_err(|_| AppError::not_found("run"))?;
+    let b: OpenSession = parse(&body)?;
+    let github_run_id = verifier.verify(&b.oidc_token).await.map_err(|e| {
+        tracing::info!(run = id, "agent session refused: {e}");
+        AppError::new(StatusCode::UNAUTHORIZED, "unauthorized", "invalid OIDC token")
+    })?;
+    let row = sqlx::query(
+        "SELECT github_run_id, finished_at IS NOT NULL AS finished,
+                started_at + make_interval(hours => $2) <= now() AS expired,
+                session_opened_at IS NOT NULL AS opened
+         FROM agent_runs WHERE id = $1",
+    )
+    .bind(id)
+    .bind(RUN_HOURS)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| AppError::not_found("run"))?;
+    let (row_run, finished, expired, opened): (Option<i64>, bool, bool, bool) =
+        (row.get("github_run_id"), row.get("finished"), row.get("expired"), row.get("opened"));
+    if finished || expired || row_run != Some(github_run_id) {
+        return Err(AppError::new(StatusCode::FORBIDDEN, "forbidden", "the run cannot open a session"));
+    }
+    if opened {
+        return Err(conflict_session());
+    }
+    let mut raw = [0u8; 32];
+    getrandom::getrandom(&mut raw).map_err(|e| AppError::internal("run token", e))?;
+    let token = URL_SAFE_NO_PAD.encode(raw);
+    let done = sqlx::query_scalar::<_, i64>(
+        "UPDATE agent_runs SET token_hash = $2, session_opened_at = now(),
+                token_expires_at = LEAST(now(), started_at) + make_interval(hours => $4)
+         WHERE id = $1 AND session_opened_at IS NULL AND finished_at IS NULL AND github_run_id = $3
+               AND started_at + make_interval(hours => $4) > now()
+         RETURNING id",
+    )
+    .bind(id)
+    .bind(secret_hash(&token))
+    .bind(github_run_id)
+    .bind(RUN_HOURS)
+    .fetch_optional(&state.db)
+    .await?;
+    match done {
+        Some(_) => Ok(Json(json!({ "run_token": token }))),
+        None => Err(conflict_session()), // another session won the race
+    }
+}
+
+fn conflict_session() -> AppError {
+    AppError::new(StatusCode::CONFLICT, "session_exists", "the run already has a session")
+}
+
 /// `GET /api/agent/budget` (ledger token): spend since the start of the current UTC month.
 pub async fn budget(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
     headers: HeaderMap,
 ) -> AppResult<Json<Value>> {
-    gate(&state, &ip, &headers, &state.agent_ledger_token)?;
+    gate(&state, &ip, &headers)?;
     let r = sqlx::query(
         "SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM') AS month,
                 COALESCE(SUM(est_usd), 0)::float8 AS spent
@@ -139,46 +291,69 @@ struct StartRun {
     issue_number: i32,
     label: String,
     model: String,
+    github_run_id: i64,
 }
 
-/// `POST /api/agent/runs` (ledger token): opens a run.
+/// `POST /api/agent/runs` (ledger token): opens a run for a GitHub Actions run; its cap
+/// comes from the label.
 pub async fn start_run(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
     headers: HeaderMap,
     body: Bytes,
 ) -> AppResult<(StatusCode, Json<Value>)> {
-    gate(&state, &ip, &headers, &state.agent_ledger_token)?;
+    gate(&state, &ip, &headers)?;
     let b: StartRun = parse(&body)?;
     if b.issue_number < 1 {
         return Err(AppError::bad_request("invalid_body", "issue_number must be at least 1"));
     }
+    if b.github_run_id < 1 {
+        return Err(AppError::bad_request("invalid_body", "github_run_id must be at least 1"));
+    }
     text("label", &b.label)?;
     text("model", &b.model)?;
-    let id: i64 =
-        sqlx::query_scalar("INSERT INTO agent_runs (issue_number, label, model) VALUES ($1, $2, $3) RETURNING id")
-            .bind(b.issue_number)
-            .bind(&b.label)
-            .bind(&b.model)
-            .fetch_one(&state.db)
-            .await?;
+    let cap = run_cap(&b.label).ok_or_else(|| {
+        AppError::bad_request("invalid_body", "label must be agent:fix, agent:upkeep, agent:design or agent:build")
+    })?;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO agent_runs (issue_number, label, model, github_run_id, cap_usd)
+         VALUES ($1, $2, $3, $4, $5::float8) RETURNING id",
+    )
+    .bind(b.issue_number)
+    .bind(&b.label)
+    .bind(&b.model)
+    .bind(b.github_run_id)
+    .bind(cap)
+    .fetch_one(&state.db)
+    .await?;
     Ok((StatusCode::CREATED, Json(json!({ "id": id }))))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FinishRun {
-    input_tokens: i64,
-    output_tokens: i64,
-    cache_read_tokens: i64,
-    cache_write_tokens: i64,
-    est_usd: f64,
     outcome: String,
     pr_url: Option<String>,
+    // Older callers still send these; they are ignored (the server's meter is authoritative).
+    #[serde(default)]
+    #[allow(dead_code)]
+    input_tokens: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    output_tokens: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    cache_read_tokens: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    cache_write_tokens: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    est_usd: Option<serde::de::IgnoredAny>,
 }
 
 /// `POST /api/agent/runs/{id}/finish` (ledger token): closes a run once (409 if it already
-/// was, 404 if unknown).
+/// was, 404 if unknown) and revokes its run token. Only `outcome` and `pr_url` are taken.
 pub async fn finish_run(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
@@ -186,33 +361,21 @@ pub async fn finish_run(
     Path(id): Path<String>,
     body: Bytes,
 ) -> AppResult<Json<Value>> {
-    gate(&state, &ip, &headers, &state.agent_ledger_token)?;
+    gate(&state, &ip, &headers)?;
     let id: i64 = id.parse().map_err(|_| AppError::not_found("run"))?;
     let b: FinishRun = parse(&body)?;
     if !matches!(b.outcome.as_str(), "pr" | "blocked" | "over_budget" | "error") {
         return Err(AppError::bad_request("invalid_body", "outcome must be pr, blocked, over_budget or error"));
     }
-    if [b.input_tokens, b.output_tokens, b.cache_read_tokens, b.cache_write_tokens].iter().any(|n| *n < 0) {
-        return Err(AppError::bad_request("invalid_body", "token counts must not be negative"));
-    }
-    if !b.est_usd.is_finite() || !(0.0..=MAX_USD).contains(&b.est_usd) {
-        return Err(AppError::bad_request("invalid_body", "est_usd must be between 0 and 99999"));
-    }
     if b.pr_url.as_deref().is_some_and(|u| u.len() > MAX_TEXT) {
         return Err(AppError::bad_request("invalid_body", "pr_url is too long"));
     }
     let done = sqlx::query_scalar::<_, i64>(
-        "UPDATE agent_runs SET finished_at = now(), input_tokens = $2, output_tokens = $3,
-                cache_read_tokens = $4, cache_write_tokens = $5, est_usd = $6::float8::numeric,
-                outcome = $7, pr_url = $8
+        "UPDATE agent_runs SET finished_at = now(), outcome = $2, pr_url = $3,
+                token_expires_at = LEAST(token_expires_at, now())
          WHERE id = $1 AND finished_at IS NULL RETURNING id",
     )
     .bind(id)
-    .bind(b.input_tokens)
-    .bind(b.output_tokens)
-    .bind(b.cache_read_tokens)
-    .bind(b.cache_write_tokens)
-    .bind(b.est_usd)
     .bind(&b.outcome)
     .bind(&b.pr_url)
     .fetch_optional(&state.db)
@@ -228,5 +391,38 @@ pub async fn finish_run(
         Err(AppError::new(StatusCode::CONFLICT, "already_finished", "the run is already finished"))
     } else {
         Err(AppError::not_found("run"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn caps_by_label() {
+        assert_eq!(run_cap("agent:fix"), Some(5.0));
+        assert_eq!(run_cap("agent:upkeep"), Some(5.0));
+        assert_eq!(run_cap("agent:design"), Some(3.0));
+        assert_eq!(run_cap("agent:build"), Some(20.0));
+        assert_eq!(run_cap("agent:build:rerun"), Some(20.0));
+        for bad in ["agent:opus", "agent:fix:rerun:rerun", "bug", "", "AGENT:FIX"] {
+            assert_eq!(run_cap(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn run_token_from_either_header() {
+        let mut h = HeaderMap::new();
+        assert_eq!(run_token(&h), None);
+        h.insert("x-api-key", HeaderValue::from_static("tok-x"));
+        assert_eq!(run_token(&h), Some("tok-x"));
+        h.insert("authorization", HeaderValue::from_static("Bearer tok-b"));
+        assert_eq!(run_token(&h), Some("tok-b"), "Bearer wins");
+        let mut h = HeaderMap::new();
+        h.insert("x-api-key", HeaderValue::from_static("a b"));
+        assert_eq!(run_token(&h), None);
+        h.insert("x-api-key", HeaderValue::from_static(""));
+        assert_eq!(run_token(&h), None);
     }
 }

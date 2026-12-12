@@ -2,6 +2,8 @@
 //! request builders, synthetic manifests and zip bundles.
 #![allow(dead_code)]
 
+pub mod oidc;
+
 use std::io::Write;
 use std::sync::Arc;
 

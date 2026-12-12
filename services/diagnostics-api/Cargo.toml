@@ -18,7 +18,9 @@ base64 = "0.22"
 bytes = "1"
 getrandom = "0.2"
 hex = "0.4"
+futures-util = { version = "0.3", default-features = false }
 hmac = "0.12"
+jsonwebtoken = { version = "10.3", default-features = false, features = ["rust_crypto"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rusty-s3 = "0.12"
 serde = { version = "1", features = ["derive"] }
@@ -37,4 +39,6 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 http-body-util = "0.1"
+rand = "0.8"
+rsa = "0.9"
 tower = { version = "0.5", features = ["util"] }

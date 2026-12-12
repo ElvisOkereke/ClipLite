@@ -10,7 +10,6 @@ use cliplite_diagnostics_api::evidence::{build_evidence, EvidenceRow};
 use common::*;
 use serde_json::json;
 
-const EVIDENCE: &str = "evidence-token-0123456789-abcdefghij";
 const LEDGER: &str = "ledger-token-0123456789-abcdefghijkl";
 
 fn agent_req(method: &str, uri: &str, token: Option<&str>) -> Request<Body> {
@@ -25,69 +24,98 @@ fn agent_req(method: &str, uri: &str, token: Option<&str>) -> Request<Body> {
     b.body(Body::from("{}")).unwrap()
 }
 
-/// The four routes: (method, uri, which token they want).
-const ROUTES: [(&str, &str, &str); 4] = [
-    ("GET", "/api/agent/issues/7/evidence", EVIDENCE),
-    ("GET", "/api/agent/budget", LEDGER),
-    ("POST", "/api/agent/runs", LEDGER),
-    ("POST", "/api/agent/runs/1/finish", LEDGER),
-];
+/// The ledger routes: (method, uri).
+const LEDGER_ROUTES: [(&str, &str); 3] =
+    [("GET", "/api/agent/budget"), ("POST", "/api/agent/runs"), ("POST", "/api/agent/runs/1/finish")];
+/// The run-session routes (OIDC or run token), which exist only alongside the ledger.
+const RUN_ROUTES: [(&str, &str); 2] = [("GET", "/api/agent/runs/1/evidence"), ("POST", "/api/agent/runs/1/session")];
 
-fn app_with(evidence: Option<&str>, ledger: Option<&str>) -> TestApp {
-    let (e, l) = (evidence.map(Arc::<str>::from), ledger.map(Arc::<str>::from));
+fn app_with(ledger: Option<&str>) -> TestApp {
+    let l = ledger.map(Arc::<str>::from);
     app_custom(lazy_pool(), move |s| {
-        s.agent_evidence_token = e;
         s.agent_ledger_token = l;
+        s.oidc = Some(Arc::new(common::oidc::verifier(common::oidc::FakeJwks::new(common::oidc::jwks(&[])))));
     })
 }
 
 #[tokio::test]
-async fn routes_are_404_when_the_tokens_are_unset() {
-    let t = app_with(None, None);
-    for (m, uri, token) in ROUTES {
-        for bearer in [None, Some(token)] {
+async fn routes_are_404_when_the_ledger_token_is_unset() {
+    let t = app_with(None);
+    for (m, uri) in LEDGER_ROUTES.iter().chain(&RUN_ROUTES) {
+        for bearer in [None, Some(LEDGER)] {
             assert_eq!(send(&t.router, agent_req(m, uri, bearer)).await.0, StatusCode::NOT_FOUND, "{uri}");
         }
     }
 }
 
 #[tokio::test]
-async fn only_the_routes_of_a_set_token_exist() {
-    let only_evidence = app_with(Some(EVIDENCE), None);
-    for (m, uri, token) in &ROUTES[1..] {
-        assert_eq!(send(&only_evidence.router, agent_req(m, uri, Some(token))).await.0, StatusCode::NOT_FOUND);
+async fn the_evidence_token_route_is_gone() {
+    let t = app_with(Some(LEDGER));
+    for token in [None, Some(LEDGER), Some("evidence-token-0123456789-abcdefghij")] {
+        let st = send(&t.router, agent_req("GET", "/api/agent/issues/7/evidence", token)).await.0;
+        assert_eq!(st, StatusCode::NOT_FOUND);
     }
-    let only_ledger = app_with(None, Some(LEDGER));
-    let (m, uri, token) = ROUTES[0];
-    assert_eq!(send(&only_ledger.router, agent_req(m, uri, Some(token))).await.0, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
 async fn a_wrong_or_missing_token_is_401() {
-    let t = app_with(Some(EVIDENCE), Some(LEDGER));
-    for (m, uri, token) in ROUTES {
-        for bad in [None, Some("wrong"), Some(""), Some(&token[..token.len() - 1])] {
+    let t = app_with(Some(LEDGER));
+    for (m, uri) in LEDGER_ROUTES {
+        for bad in [None, Some("wrong"), Some(""), Some(&LEDGER[..LEDGER.len() - 1])] {
             assert_eq!(send(&t.router, agent_req(m, uri, bad)).await.0, StatusCode::UNAUTHORIZED, "{uri} {bad:?}");
         }
     }
+    // Evidence without any run token is refused before the database is touched.
+    assert_eq!(send(&t.router, agent_req("GET", "/api/agent/runs/1/evidence", None)).await.0, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
-async fn the_two_tokens_are_not_interchangeable() {
-    let t = app_with(Some(EVIDENCE), Some(LEDGER));
-    let (m, uri, _) = ROUTES[0];
-    assert_eq!(send(&t.router, agent_req(m, uri, Some(LEDGER))).await.0, StatusCode::UNAUTHORIZED);
-    for (m, uri, _) in &ROUTES[1..] {
-        assert_eq!(send(&t.router, agent_req(m, uri, Some(EVIDENCE))).await.0, StatusCode::UNAUTHORIZED, "{uri}");
+async fn a_session_needs_a_verifiable_oidc_token() {
+    let t = app_with(Some(LEDGER));
+    for body in [r#"{"oidc_token":"garbage"}"#, r#"{"oidc_token":""}"#] {
+        let r = Request::builder()
+            .method("POST")
+            .uri("/api/agent/runs/1/session")
+            .header("fly-client-ip", "203.0.113.7")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        assert_eq!(send(&t.router, r).await.0, StatusCode::UNAUTHORIZED, "{body}");
+    }
+    let st = send(&t.router, agent_req("POST", "/api/agent/runs/1/session", None)).await.0;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "no oidc_token field");
+}
+
+#[tokio::test]
+async fn llm_routes_are_404_without_a_gateway_key_and_401_without_a_run_token() {
+    let t = app_with(Some(LEDGER));
+    for uri in ["/api/agent/llm/v1/messages", "/api/agent/llm/v1/messages/count_tokens", "/api/agent/llm/v1/models"] {
+        assert_eq!(send(&t.router, agent_req("POST", uri, None)).await.0, StatusCode::NOT_FOUND, "{uri}");
+    }
+    let proxy = cliplite_diagnostics_api::llm_proxy::LlmProxy::new(
+        "fuelix-key-0123456789".into(),
+        url::Url::parse("http://127.0.0.1:1").unwrap(),
+        cliplite_diagnostics_api::llm_proxy::default_prices(),
+    )
+    .unwrap();
+    let t = app_custom(lazy_pool(), move |s| {
+        s.agent_ledger_token = Some(Arc::from(LEDGER));
+        s.llm = Some(Arc::new(proxy));
+    });
+    for uri in ["/api/agent/llm/v1/messages", "/api/agent/llm/v1/messages/count_tokens"] {
+        assert_eq!(send(&t.router, agent_req("POST", uri, None)).await.0, StatusCode::UNAUTHORIZED, "{uri}");
+    }
+    for uri in ["/api/agent/llm/v1/models", "/api/agent/llm/v1/messages/", "/api/agent/llm"] {
+        assert_eq!(send(&t.router, agent_req("POST", uri, None)).await.0, StatusCode::NOT_FOUND, "{uri}");
     }
 }
 
 #[tokio::test]
 async fn one_ip_shares_thirty_requests_an_hour_across_agent_routes() {
-    let t = app_with(Some(EVIDENCE), Some(LEDGER));
+    let t = app_with(Some(LEDGER));
     let mut last = StatusCode::OK;
     for i in 0..31 {
-        let (m, uri, _) = ROUTES[i % 4];
+        let (m, uri) = LEDGER_ROUTES[i % 3];
         last = send(&t.router, agent_req(m, uri, Some("wrong"))).await.0;
         if i < 30 {
             assert_eq!(last, StatusCode::UNAUTHORIZED, "request {i}");
@@ -118,11 +146,11 @@ fn a_short_agent_token_is_a_config_error() {
             }
         })
     };
-    for name in ["AGENT_EVIDENCE_TOKEN", "AGENT_LEDGER_TOKEN"] {
-        let e = env((name, "short".into())).unwrap_err().to_string();
-        assert!(e.contains(name), "{e}");
-        assert!(env((name, "t".repeat(32))).is_ok());
-    }
+    let e = env(("AGENT_LEDGER_TOKEN", "short".into())).unwrap_err().to_string();
+    assert!(e.contains("AGENT_LEDGER_TOKEN"), "{e}");
+    assert!(env(("AGENT_LEDGER_TOKEN", "t".repeat(32))).is_ok());
+    // The retired evidence token is ignored, whatever its value.
+    assert!(env(("AGENT_EVIDENCE_TOKEN", "short".into())).is_ok());
 }
 
 #[test]

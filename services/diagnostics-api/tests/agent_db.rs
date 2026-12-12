@@ -12,12 +12,10 @@ use common::*;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 
-const EVIDENCE: &str = "evidence-token-0123456789-abcdefghij";
 const LEDGER: &str = "ledger-token-0123456789-abcdefghijkl";
 
 fn agent(db: PgPool) -> TestApp {
     app_custom(db, |s| {
-        s.agent_evidence_token = Some(Arc::from(EVIDENCE));
         s.agent_ledger_token = Some(Arc::from(LEDGER));
     })
 }
@@ -62,8 +60,21 @@ async fn link_issue(db: &PgPool, n: i32) {
     link_url(db, &format!("https://github.com/{REPO}/issues/{n}")).await;
 }
 
+/// Evidence for issue `n`, read the way the agent does: through a run for that issue,
+/// with the run's token.
 async fn evidence(t: &TestApp, n: i32) -> (StatusCode, Value) {
-    let (st, v, _) = send(&t.router, areq("GET", &format!("/api/agent/issues/{n}/evidence"), EVIDENCE, None)).await;
+    let token = hex::encode(uuid::Uuid::new_v4().as_bytes()) + &hex::encode(uuid::Uuid::new_v4().as_bytes());
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO agent_runs (issue_number, label, model, github_run_id, cap_usd, token_hash, token_expires_at,
+                                 session_opened_at)
+         VALUES ($1, 'agent:fix', 'm', 1, 5, $2, now() + interval '3 hours', now()) RETURNING id",
+    )
+    .bind(n)
+    .bind(cliplite_diagnostics_api::auth::secret_hash(&token))
+    .fetch_one(&t.state.db)
+    .await
+    .unwrap();
+    let (st, v, _) = send(&t.router, areq("GET", &format!("/api/agent/runs/{id}/evidence"), &token, None)).await;
     (st, v)
 }
 
@@ -170,13 +181,17 @@ async fn finish_twice_is_409_and_unknown_is_404(db: PgPool) {
     let t = agent(db);
     let (st, v, _) = send(
         &t.router,
-        areq("POST", "/api/agent/runs", LEDGER, Some(json!({"issue_number": 3, "label": "bug", "model": "m"}))),
+        areq(
+            "POST",
+            "/api/agent/runs",
+            LEDGER,
+            Some(json!({"issue_number": 3, "label": "agent:fix", "model": "m", "github_run_id": 1})),
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let id = v["id"].as_i64().unwrap();
-    let fin = json!({"input_tokens": 1, "output_tokens": 2, "cache_read_tokens": 3, "cache_write_tokens": 4,
-                     "est_usd": 0.1, "outcome": "blocked"});
+    let fin = json!({"outcome": "blocked"});
     let uri = format!("/api/agent/runs/{id}/finish");
     assert_eq!(send(&t.router, areq("POST", &uri, LEDGER, Some(fin.clone()))).await.0, StatusCode::OK);
     assert_eq!(send(&t.router, areq("POST", &uri, LEDGER, Some(fin.clone()))).await.0, StatusCode::CONFLICT);
@@ -187,28 +202,51 @@ async fn finish_twice_is_409_and_unknown_is_404(db: PgPool) {
 #[sqlx::test]
 async fn run_lifecycle_round_trip(db: PgPool) {
     let t = agent(db.clone());
-    let (_, v, _) = send(
-        &t.router,
-        areq("POST", "/api/agent/runs", LEDGER, Some(json!({"issue_number": 12, "label": "diag", "model": "claude"}))),
-    )
-    .await;
+    let body =
+        json!({"issue_number": 12, "label": "agent:build", "model": "claude", "github_run_id": 9_000_000_001_i64});
+    let (st, v, _) = send(&t.router, areq("POST", "/api/agent/runs", LEDGER, Some(body))).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
     let id = v["id"].as_i64().unwrap();
+    // Reported tokens and cost are ignored: the server's meter is authoritative.
     let fin = json!({"input_tokens": 1000, "output_tokens": 200, "cache_read_tokens": 50, "cache_write_tokens": 5,
                      "est_usd": 2.3456, "outcome": "pr", "pr_url": "https://github.com/o/r/pull/9"});
     let (st, _, _) = send(&t.router, areq("POST", &format!("/api/agent/runs/{id}/finish"), LEDGER, Some(fin))).await;
     assert_eq!(st, StatusCode::OK);
-    let row: (i32, String, i64, i64, i64, i64, f64, String, String, bool) = sqlx::query_as(
-        "SELECT issue_number, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                est_usd::float8, outcome, pr_url, finished_at IS NOT NULL FROM agent_runs WHERE id = $1",
+    type Row = (i32, String, i64, f64, Option<i64>, Option<f64>, String, String, bool);
+    let row: Row = sqlx::query_as(
+        "SELECT issue_number, model, github_run_id, cap_usd::float8, input_tokens, est_usd::float8, outcome, pr_url,
+                finished_at IS NOT NULL FROM agent_runs WHERE id = $1",
     )
     .bind(id)
     .fetch_one(&db)
     .await
     .unwrap();
     let url = "https://github.com/o/r/pull/9".to_string();
-    assert_eq!(row, (12, "claude".into(), 1000, 200, 50, 5, 2.3456, "pr".into(), url, true));
+    assert_eq!(row, (12, "claude".into(), 9_000_000_001, 20.0, None, None, "pr".into(), url, true));
     let (_, v, _) = send(&t.router, areq("GET", "/api/agent/budget", LEDGER, None)).await;
-    assert_eq!(v["spent_usd"].as_f64(), Some(2.3456));
+    assert_eq!(v["spent_usd"].as_f64(), Some(0.0));
+}
+
+#[sqlx::test]
+async fn the_run_cap_comes_from_the_label(db: PgPool) {
+    let t = agent(db.clone());
+    for (label, cap) in [
+        ("agent:fix", 5.0),
+        ("agent:upkeep", 5.0),
+        ("agent:design", 3.0),
+        ("agent:build", 20.0),
+        ("agent:fix:rerun", 5.0),
+    ] {
+        let body = json!({"issue_number": 1, "label": label, "model": "m", "github_run_id": 1});
+        let (st, v, _) = send(&t.router, areq("POST", "/api/agent/runs", LEDGER, Some(body))).await;
+        assert_eq!(st, StatusCode::CREATED, "{label}: {v}");
+        let got: f64 = sqlx::query_scalar("SELECT cap_usd::float8 FROM agent_runs WHERE id = $1")
+            .bind(v["id"].as_i64().unwrap())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(got, cap, "{label}");
+    }
 }
 
 #[sqlx::test]
@@ -216,21 +254,36 @@ async fn bad_run_bodies_are_400(db: PgPool) {
     let t = agent(db);
     for body in [
         json!({}),
-        json!({"issue_number": 0, "label": "a", "model": "m"}),
-        json!({"issue_number": 1, "label": "", "model": "m"}),
+        json!({"issue_number": 1, "label": "agent:fix", "model": "m"}),
+        json!({"issue_number": 1, "label": "agent:fix", "model": "m", "github_run_id": "1"}),
+        json!({"issue_number": 1, "label": "agent:fix", "model": "m", "github_run_id": 0}),
+        json!({"issue_number": 0, "label": "agent:fix", "model": "m", "github_run_id": 1}),
+        json!({"issue_number": 1, "label": "", "model": "m", "github_run_id": 1}),
+        json!({"issue_number": 1, "label": "agent:opus", "model": "m", "github_run_id": 1}),
+        json!({"issue_number": 1, "label": "bug", "model": "m", "github_run_id": 1}),
+        json!({"issue_number": 1, "label": "agent:fix", "model": "m", "github_run_id": 1, "cap_usd": 500}),
     ] {
-        let st = send(&t.router, areq("POST", "/api/agent/runs", LEDGER, Some(body))).await.0;
-        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let st = send(&t.router, areq("POST", "/api/agent/runs", LEDGER, Some(body.clone()))).await.0;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
     }
     let (_, v, _) = send(
         &t.router,
-        areq("POST", "/api/agent/runs", LEDGER, Some(json!({"issue_number": 1, "label": "a", "model": "m"}))),
+        areq(
+            "POST",
+            "/api/agent/runs",
+            LEDGER,
+            Some(json!({"issue_number": 1, "label": "agent:fix", "model": "m", "github_run_id": 1})),
+        ),
     )
     .await;
     let uri = format!("/api/agent/runs/{}/finish", v["id"]);
-    let bad = json!({"input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0, "cache_write_tokens": 0,
-                     "est_usd": 0.1, "outcome": "merged"});
-    assert_eq!(send(&t.router, areq("POST", &uri, LEDGER, Some(bad))).await.0, StatusCode::BAD_REQUEST);
+    for bad in [json!({"outcome": "merged"}), json!({}), json!({"outcome": "pr", "extra": 1})] {
+        assert_eq!(
+            send(&t.router, areq("POST", &uri, LEDGER, Some(bad.clone()))).await.0,
+            StatusCode::BAD_REQUEST,
+            "{bad}"
+        );
+    }
 }
 
 #[sqlx::test]
@@ -268,7 +321,7 @@ async fn issue_match_is_exact_and_repo_specific(db: PgPool) {
 #[sqlx::test]
 async fn configured_repo_is_used(db: PgPool) {
     let t = app_custom(db.clone(), |s| {
-        s.agent_evidence_token = Some(Arc::from(EVIDENCE));
+        s.agent_ledger_token = Some(Arc::from(LEDGER));
         s.github_repo = "octo/other".into();
     });
     upload(

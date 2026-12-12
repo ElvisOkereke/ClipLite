@@ -6,6 +6,7 @@
 //! - Stored manifests go through `redact_leaks_json`; every bundle is re-scanned on
 //!   `complete` and only a scanned copy is ever kept (see [`bundle`]).
 //! - The bearer secret, its hash and presigned URLs are never logged.
+//! - The model gateway key never leaves the server (see [`llm_proxy`]).
 
 pub mod auth;
 pub mod bundle;
@@ -16,7 +17,9 @@ pub mod error;
 pub mod evidence;
 pub mod github;
 pub mod grouping;
+pub mod llm_proxy;
 pub mod logs;
+pub mod oidc;
 pub mod ratelimit;
 pub mod reaper;
 pub mod regress;
@@ -65,10 +68,17 @@ pub struct AppState {
     pub reaper_mode: config::ReaperMode,
     /// `REAPER_TOKEN`; the reap endpoint answers 404 while it is unset.
     pub reaper_token: Option<Arc<str>>,
-    /// `AGENT_EVIDENCE_TOKEN`; the evidence route answers 404 while it is unset.
-    pub agent_evidence_token: Option<Arc<str>>,
-    /// `AGENT_LEDGER_TOKEN`; the budget and run-ledger routes answer 404 while it is unset.
+    /// `AGENT_LEDGER_TOKEN`; the budget, run-ledger, session and run evidence routes answer
+    /// 404 while it is unset.
     pub agent_ledger_token: Option<Arc<str>>,
+    /// Verifies GitHub Actions OIDC tokens for `POST /api/agent/runs/{id}/session` (404 while
+    /// `None`).
+    pub oidc: Option<Arc<oidc::OidcVerifier>>,
+    /// The model gateway (`FUELIX_API_KEY`); the `/api/agent/llm/*` routes answer 404 while
+    /// it is `None`.
+    pub llm: Option<Arc<llm_proxy::LlmProxy>>,
+    /// In-flight model-call reservations of this instance.
+    pub meter: Arc<llm_proxy::Meter>,
     /// Lowest `reports.consent_version` the evidence route returns.
     pub agent_min_consent_version: i32,
     /// `GITHUB_REPO` (`owner/name`): the repository whose issues groups are linked to.
@@ -104,8 +114,10 @@ impl AppState {
             client_ip_hops: 1,
             reaper_mode: config::ReaperMode::Internal,
             reaper_token: None,
-            agent_evidence_token: None,
             agent_ledger_token: None,
+            oidc: None,
+            llm: None,
+            meter: Arc::new(llm_proxy::Meter::default()),
             agent_min_consent_version: config::DEFAULT_AGENT_MIN_CONSENT_VERSION,
             github_repo: config::DEFAULT_GITHUB_REPO.to_string(),
             issues: None,

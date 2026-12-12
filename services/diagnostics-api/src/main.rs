@@ -11,6 +11,8 @@ use cliplite_diagnostics_api::config::{source_warning, ReaperMode};
 use cliplite_diagnostics_api::dashboard::{Dashboard, HttpGitHub};
 use cliplite_diagnostics_api::db::pool_options;
 use cliplite_diagnostics_api::github::GitHubIssues;
+use cliplite_diagnostics_api::llm_proxy::LlmProxy;
+use cliplite_diagnostics_api::oidc::{HttpJwks, OidcPolicy, OidcVerifier};
 use cliplite_diagnostics_api::storage::S3Storage;
 use cliplite_diagnostics_api::{
     reaper, router, AppState, RateLimiter, PER_INSTALL_PER_HOUR, PER_IP_PER_HOUR, REAP_PER_IP_PER_HOUR,
@@ -55,8 +57,21 @@ async fn run(cfg: Config) -> anyhow::Result<()> {
     ));
     state.reaper_mode = cfg.reaper_mode;
     state.reaper_token = cfg.reaper_token.as_deref().map(Arc::from);
-    state.agent_evidence_token = cfg.agent_evidence_token.as_deref().map(Arc::from);
+    if cfg.agent_evidence_token_ignored {
+        tracing::warn!("AGENT_EVIDENCE_TOKEN is retired and ignored: evidence is read with a run token");
+    }
     state.agent_ledger_token = cfg.agent_ledger_token.as_deref().map(Arc::from);
+    state.oidc = Some(Arc::new(OidcVerifier::new(
+        Arc::new(HttpJwks::new()?),
+        OidcPolicy::new(&cfg.oidc_audience, &cfg.github_repository_id, &cfg.github_repo),
+    )));
+    match &cfg.fuelix_api_key {
+        Some(key) => {
+            let proxy = LlmProxy::new(key.clone(), cfg.fuelix_base_url.clone(), cfg.agent_prices.clone())?;
+            state.llm = Some(Arc::new(proxy));
+        }
+        None => tracing::info!("FUELIX_API_KEY is unset: /api/agent/llm/* answers 404"),
+    }
     state.agent_min_consent_version = cfg.agent_min_consent_version;
     state.github_repo = cfg.github_repo.clone();
     state.triage_min_installs = cfg.triage_min_installs;
