@@ -23,6 +23,7 @@
 13. [Debugging Checklist](#13-debugging-checklist)
 14. [Known Pitfalls](#14-known-pitfalls)
 15. [Automatic Diagnostics](#15-automatic-diagnostics)
+16. [Agent Loop](#16-agent-loop)
 
 ---
 
@@ -558,3 +559,13 @@ owner-only dashboard (React + Vite, served by the same app; GitHub OAuth allowli
 - **Service layout:** `services/diagnostics-api` is its own Cargo workspace (excluded from the root workspace). Its Docker build context is the repo root because of the path dependency and the embedded `docs/privacy.md`.
 - **Infrastructure:** `infra/terraform` manages a dedicated Google Cloud project: the Cloud Run service `cliplite-diagnostics` (us-east4, max 1 / min 0 instances), the bucket (with its 90-day lifecycle rule), Secret Manager, Workload Identity Federation for deploys, and a $5 budget with a kill switch that detaches billing. An hourly Cloud Scheduler job calls `POST /internal/reap`. Postgres stays on Neon, created by hand. CI (`.github/workflows/diagnostics-api.yml`, `terraform.yml`) tests the service, validates the Terraform, and deploys to Cloud Run on `main` through the protected `production` environment once the `GCP_*` repository variables exist. Setup: [docs/diagnostics-setup.md](docs/diagnostics-setup.md).
 - **Secrets:** only in Secret Manager (deploys use keyless federation, so GitHub holds no cloud secret); the desktop client embeds none (the build-time `CLIPLITE_DIAG_URL` is the public API address).
+
+## 16. Agent Loop
+
+An owner-applied `agent:*` label on a GitHub issue starts a headless Claude Code run (`.github/workflows/agent.yml`) that ends in a draft PR or an explanatory comment. The agent never merges. Diagnostics groups that cross the triage thresholds (at least 2 installs and 3 reports) become public, non-identifying issues, opened by a GitHub App through `POST /internal/triage`.
+
+- **The runner holds no secrets.** The agent job trades a GitHub OIDC token for a run token and calls the model through a metered proxy in `services/diagnostics-api` (`/api/agent/llm`). The proxy holds the Fuel iX key, enforces the per-run and the $50 monthly caps, and records spend in the `agent_runs` table.
+- **Preflight and publish** run on Ubuntu with the ledger token (environment `agent-ledger`) and execute no agent code. Publish re-checks the patch, scans it against the evidence snapshot, and opens the PR.
+- **Single instance.** Cloud Run stays at max 1 instance; startup recovery of reservations relies on it.
+
+Usage, labels, caps and limits: [docs/agent-loop.md](docs/agent-loop.md). Infrastructure: [infra/terraform/README.md](infra/terraform/README.md).

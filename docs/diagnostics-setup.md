@@ -11,14 +11,14 @@ Until the steps below are done, **nothing is deployed**.
 | API and dashboard | Cloud Run service `cliplite-diagnostics`, us-east4, max 1 / min 0 instances (scales to zero) |
 | Report bundles | Cloud Storage bucket in US-EAST4, objects deleted after 90 days |
 | Metadata (installs, groups, reports) | Neon Postgres, aws-us-east-1, unchanged. Created by hand; it is not in Terraform |
-| Secrets | Secret Manager, 8 secrets: `DATABASE_URL`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `SESSION_KEY`, `REAPER_TOKEN`, `DASHBOARD_GITHUB_USER_IDS`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` |
+| Secrets | Secret Manager, 13 secrets: `DATABASE_URL`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `SESSION_KEY`, `REAPER_TOKEN`, `DASHBOARD_GITHUB_USER_IDS`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, plus the agent loop's `FUELIX_API_KEY`, `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY`, `AGENT_LEDGER_TOKEN` |
 | Cleanup of expired data | Cloud Scheduler job, hourly, calls `POST /internal/reap` with a bearer token |
 | Deploys | GitHub Actions, keyless (Workload Identity Federation) |
 | Cost guard | $5 budget with alerts at 50, 90 and 100%, plus a kill switch |
 
 The Cloud Run URL looks like `https://cliplite-diagnostics-<project number>.us-east4.run.app`. Below it is called `<Cloud Run URL>`.
 
-Expected cost at friend-group scale: a few cents to a dollar or so a month. Cloud Run and Scheduler stay in their free tiers; Secret Manager costs about $0.12 a month (8 secrets, 6 free). The bucket is in us-east4, which is outside Cloud Storage's free tier, but it holds little.
+Expected cost at friend-group scale: a few cents to a dollar or so a month. Cloud Run and Scheduler stay in their free tiers; Secret Manager costs about $0.12 a month (13 secrets, 6 free). The bucket is in us-east4, which is outside Cloud Storage's free tier, but it holds little.
 
 ## Who does what
 
@@ -64,6 +64,7 @@ Secrets come from Secret Manager; plain values are set in `infra/terraform/run.t
 | `CLIENT_IP_SOURCE`, `CLIENT_IP_TRUSTED_HOPS` | Where the per-IP rate limit reads the client address. `cloud_run` here |
 | `GLOBAL_CREATES_PER_HOUR` (default 30), `PER_IP_CREATES_PER_HOUR` (default 6) | Rate limits. They live in one instance's memory, which is why max instances is 1 |
 | `REAPER_MODE`, `REAPER_TOKEN` | `external` here: Cloud Scheduler calls `/internal/reap` with the token |
+| `FUELIX_API_KEY`, `FUELIX_BASE_URL`, `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY`, `AGENT_LEDGER_TOKEN`, `TRIAGE_MIN_INSTALLS`, `TRIAGE_MIN_REPORTS`, `AGENT_MIN_CONSENT_VERSION`, `AGENT_MONTHLY_CAP_USD`, `GITHUB_REPO`, `GITHUB_REPOSITORY_ID` | The agent loop: the model proxy, the GitHub App that opens issues, the run ledger and the triage thresholds. Setup: [`infra/terraform/README.md`](../infra/terraform/README.md); how it works: [agent-loop.md](agent-loop.md) |
 
 ## Desktop build
 

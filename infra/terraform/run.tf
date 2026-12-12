@@ -28,12 +28,17 @@ resource "google_cloud_run_v2_service" "api" {
   ingress  = "INGRESS_TRAFFIC_ALL"
 
   template {
-    service_account                  = google_service_account.run.email
-    timeout                          = "120s"
+    service_account = google_service_account.run.email
+    # 900 s: the model proxy streams a response through this service, and a long
+    # generation outlives the old 120 s limit.
+    timeout                          = "900s"
     max_instance_request_concurrency = 40
 
     # Max 1 is a hard ceiling on compute and keeps the in-memory rate limiter
-    # correct; min 0 scales to zero between reports.
+    # correct; min 0 scales to zero between reports. Keep it at 1: startup
+    # recovery of agent run reservations assumes a single instance with no
+    # overlap (deferred minor N4), and a second instance (or a rolling revision
+    # overlapping the old one) could release a reservation still in use.
     scaling {
       min_instance_count = 0
       max_instance_count = 1
@@ -81,6 +86,39 @@ resource "google_cloud_run_v2_service" "api" {
         name  = "REAPER_MODE"
         value = "external"
       }
+      # Agent loop settings (read by services/diagnostics-api/src/config.rs).
+      # An issue opens only when a problem is seen on at least this many
+      # installs AND in at least this many reports (both must hold).
+      env {
+        name  = "TRIAGE_MIN_INSTALLS"
+        value = "2"
+      }
+      env {
+        name  = "TRIAGE_MIN_REPORTS"
+        value = "3"
+      }
+      env {
+        name  = "AGENT_MIN_CONSENT_VERSION"
+        value = "2"
+      }
+      env {
+        name  = "AGENT_MONTHLY_CAP_USD"
+        value = "50"
+      }
+      env {
+        name  = "GITHUB_REPO"
+        value = "ElvisOkereke/ClipLite"
+      }
+      env {
+        name  = "GITHUB_REPOSITORY_ID"
+        value = "1226809013"
+      }
+      env {
+        name  = "FUELIX_BASE_URL"
+        value = "https://api.fuelix.ai"
+      }
+      # OIDC_AUDIENCE is left unset: it defaults to PUBLIC_BASE_URL, which is
+      # the audience the workflow requests.
       env {
         name  = "RUST_LOG"
         value = "info"
@@ -139,7 +177,8 @@ resource "google_cloud_run_v2_service_iam_member" "public" {
 }
 
 # ---------------------------------------------------------------------------
-# Cloud Scheduler: hourly POST /internal/reap (created with gcloud, not here)
+# Cloud Scheduler: hourly POST /internal/reap and /internal/triage (created with
+# gcloud, not here)
 # ---------------------------------------------------------------------------
 #
 # The endpoint authenticates with `Authorization: Bearer <REAPER_TOKEN>`.
@@ -148,7 +187,8 @@ resource "google_cloud_run_v2_service_iam_member" "public" {
 # A google_cloud_scheduler_job would carry the token in its headers, which puts
 # it in state (a refresh reads the headers back even with ignore_changes). So
 # the job is created once with gcloud from Secret Manager (README.md), and
-# Terraform only enables the Cloud Scheduler API.
+# Terraform only enables the Cloud Scheduler API. diag-triage (POST
+# /internal/triage) is created the same way and uses the same token.
 
 # Cloud Run writes a request log per request (client IP, user agent, full URL
 # with the install id) to Cloud Logging. docs/privacy.md says the server keeps

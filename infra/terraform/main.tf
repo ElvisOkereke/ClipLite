@@ -157,6 +157,13 @@ locals {
     "S3_SECRET_ACCESS_KEY",
     "REAPER_TOKEN",
     "DASHBOARD_GITHUB_USER_IDS",
+    # Agent loop: the model gateway key, the GitHub App that opens issues, and
+    # the token the workflow's preflight and publish jobs use for the ledger.
+    "FUELIX_API_KEY",
+    "GITHUB_APP_ID",
+    "GITHUB_APP_INSTALLATION_ID",
+    "GITHUB_APP_PRIVATE_KEY",
+    "AGENT_LEDGER_TOKEN",
   ])
 }
 
