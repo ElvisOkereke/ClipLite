@@ -1236,7 +1236,10 @@ impl Metered {
         let Some(charge) = self.prepare(outcome) else { return };
         let (meter, db, run_id, reservation) =
             (self.state.meter.clone(), self.state.db.clone(), self.run_id, self.reservation);
-        persist(meter, db, run_id, reservation, charge).await;
+        // `prepare` has already marked this meter settled, so `Drop` will not retry. Run the
+        // write on its own task: if the handler future is dropped while we wait (the client
+        // disconnected), the release of the reservation still completes.
+        let _ = tokio::spawn(persist(meter, db, run_id, reservation, charge)).await;
     }
 }
 

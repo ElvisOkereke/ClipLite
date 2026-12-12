@@ -311,6 +311,53 @@ async fn a_refused_connection_is_free_and_releases_the_reservation(db: PgPool) {
 }
 
 #[sqlx::test]
+async fn a_client_leaving_mid_settlement_still_releases_the_reservation(db: PgPool) {
+    // Make the release slow, so the handler can be dropped while it waits for the database.
+    sqlx::query(
+        "CREATE FUNCTION slow_release() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF NEW.reserved_usd < OLD.reserved_usd THEN PERFORM pg_sleep(1.5); END IF;
+             RETURN NEW;
+         END $$",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query("CREATE TRIGGER slow_release BEFORE UPDATE ON agent_runs FOR EACH ROW EXECUTE FUNCTION slow_release()")
+        .execute(&db)
+        .await
+        .unwrap();
+    let t = llm_app(db.clone(), &dead_base().await);
+    let (id, token) = make_run(&db, 5.0).await;
+    let pending = spawn_call(&t, "/v1/messages", &token, Body::from(SONNET_BODY));
+    // Wait until the release is under way (asleep in the trigger), then drop the handler.
+    let mut sleeping = false;
+    for _ in 0..500 {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'PgSleep'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        if n > 0 {
+            sleeping = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(sleeping, "the release never started");
+    pending.abort();
+    let _ = pending.await;
+    settled(&t).await;
+    let reserved: f64 = sqlx::query_scalar("SELECT reserved_usd::float8 FROM agent_runs WHERE id = $1")
+        .bind(id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(reserved, 0.0, "the reservation leaked when the client left mid-settlement");
+}
+
+#[sqlx::test]
 async fn json_responses_settle_by_the_task_6_rules(db: PgPool) {
     // 2xx without usage: the reservation.
     let up = upstream(json_reply(200, "not json")).await;
