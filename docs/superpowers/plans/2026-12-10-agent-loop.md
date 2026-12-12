@@ -383,3 +383,78 @@ The spec flags this as unverified, so nothing else is built until it passes.
   5. Create the labels with `gh label create`. Enable CodeQL default setup for JavaScript/TypeScript (and Rust if offered) with `gh api -X PATCH repos/ElvisOkereke/ClipLite/code-scanning/default-setup -f state=configured`.
   6. Deploy (the owner approves).
   7. Test on a sample issue. **Owner checks 1–5** from the spec.
+
+---
+
+## Amendment 2026-12-12 (owner decisions; see the spec amendment)
+
+These tasks run after Task 7 and before Tasks 8–10. Task 12 replaces Task 7's local proxy and token wiring. Task 10 also:
+- wires the new secrets `FUELIX_API_KEY`, `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY` and `GITHUB_APP_INSTALLATION_ID`;
+- drops `AGENT_EVIDENCE_TOKEN` and `GITHUB_ISSUES_TOKEN`;
+- sets the Cloud Run timeout to 900 s.
+
+### Task 11: Server-side run sessions and metered model proxy (diagnostics API)
+
+**Files:** `src/routes/agent.rs`, new `src/llm_proxy.rs`, new `src/oidc.rs`, migration `0006_run_sessions.sql`, `src/config.rs`, tests.
+
+**Produces:**
+- **Opening a run.** `POST /api/agent/runs` (ledger token) takes a new required body field, `github_run_id: i64`. The server stores it along with `cap_usd`.
+- **Sessions.** `POST /api/agent/runs/{id}/session`, body `{"oidc_token": s}`. The server verifies the GitHub OIDC JWT:
+  - JWKS from `https://token.actions.githubusercontent.com/.well-known/jwks`, cached for 1 h, RS256 only;
+  - `iss`, `aud` = `PUBLIC_BASE_URL`, `exp`/`nbf`;
+  - `repository_id` = config `github_repository_id` (default "1226809013");
+  - `job_workflow_ref` starts with `ElvisOkereke/ClipLite/.github/workflows/agent.yml@refs/heads/main`;
+  - `environment` = `agent`;
+  - `run_id` = the row's `github_run_id`.
+
+  On success it returns `{"run_token": s}`: 32 random bytes, base64url. The server stores the token's sha256 with an expiry of min(now + 3 h, row start + 3 h). Each run gets at most one session. A finished, expired or mismatched row gets 403.
+- **Evidence.** `GET /api/agent/runs/{id}/evidence` (run token) returns that run's issue evidence, in the same shape as Task 3. The evidence-token route is removed.
+- **Model proxy.** `POST /api/agent/llm/v1/messages` and `/api/agent/llm/v1/messages/count_tokens`, authenticated with `Authorization: Bearer <run token>` or `x-api-key`.
+  - It forwards to `FUELIX_BASE_URL` with the key from Secret Manager and `User-Agent: claude-cli/agent-proxy`, and streams the response through.
+  - Metering is ported from `tools/agent/proxy.mjs`: model normalization, prices in config (the Global Constraints table), reservations, charged aborts, and a 32 MiB body cap.
+  - Run spend lives in the DB (`agent_runs.est_usd` and the token columns, updated after each call).
+  - It returns 429 (the Task 6 body) when run spend + reservations + this reservation > `cap_usd`, or when the month's spend would pass `AGENT_MONTHLY_CAP_USD`.
+- **Finishing.** `POST /api/agent/runs/{id}/finish` (ledger token) accepts `outcome` and `pr_url` only. Token and cost fields are ignored, because the server's meter is authoritative. Finishing revokes the run token.
+
+**Tests:**
+- OIDC verification with a locally generated RSA key and JWKS served by a fake. It must reject a wrong repo, a wrong workflow ref, a wrong environment, a wrong run_id, an expired token, a bad signature, and `alg=none`.
+- A second session gets 409.
+- A run token can't read another run's evidence.
+- Model-proxy tests against a fake upstream, porting the Task 6 cases: the allowlist, the cap, the reservation race, an abort before headers, an abort after `message_start`, and the key never appearing in responses or logs.
+- After finish, the run token gets 401.
+
+**Commit:** `feat(diag-api): OIDC run sessions and server-side metered model proxy`.
+
+### Task 12: Workflow on server sessions (replaces the runner-side proxy)
+
+**Files:** `.github/workflows/agent.yml`, `tools/agent/{api.mjs,compose.mjs,preflight.mjs}` and their tests. Delete `tools/agent/proxy.mjs`, its tests and `prices.json`.
+
+**Produces:**
+- **Preflight** (Ubuntu, ledger token) opens the row with `github_run_id = github.run_id`.
+- **The agent job** has `permissions: {contents: read, id-token: write}` and no secrets.
+  - A step requests an OIDC token with audience `DIAG_API_URL` and exchanges it for the run token, which is masked.
+  - It fetches the evidence with the run token into `$RUNNER_TEMP`.
+  - Claude Code gets `ANTHROPIC_BASE_URL=$DIAG_API_URL/api/agent/llm` and `ANTHROPIC_AUTH_TOKEN=<run token>`, plus `--max-budget-usd` as before.
+- **Publish** finishes the row with `outcome` and `pr_url` only. The `cost_json` plumbing is removed.
+- **The `agent` environment** keeps only the ledger token. A controller step removes `FUELIX_API_KEY` from it after Task 10 has deployed.
+
+**Tests:** update the node tests and validate the workflow.
+
+**Commit:** `refactor(agent): use server-side run sessions; runner holds no model key`.
+
+### Task 13: GitHub App for issues (replaces the PAT)
+
+**Files:** `src/github.rs`, `src/config.rs`, tests; `docs/agent-loop.md` (App setup).
+
+**Produces:**
+- **App auth.** `GitHubIssues` signs an RS256 JWT (`iss` = app id, `iat` − 60 s, `exp` + 9 min) and exchanges it at `POST /app/installations/{id}/access_tokens` for an installation token. The token is cached until 5 minutes before it expires.
+- **Config.** `github_app_id`, `github_app_installation_id` and `github_app_private_key` (PEM) replace `github_issues_token`. Triage is registered only when all three are set.
+- **Manifest.** An App manifest JSON goes in `docs/agent-loop.md`: issues:write and metadata:read, installed on this repo only. The owner creates the App through the manifest flow.
+
+**Tests:**
+- The JWT claims are correct (decode it with the public key).
+- The token exchange works against a fake.
+- A cached token is reused, and refreshed when near expiry.
+- The private key is never logged.
+
+**Commit:** `feat(diag-api): create issues as a GitHub App`.

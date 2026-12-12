@@ -191,3 +191,24 @@ This page is the portfolio demo.
 - The proxy's implementation language. Its streaming `usage` parsing must handle `message_delta` usage events.
 - The exact Claude Code CLI flags for headless mode, allowed tools and turn limits. Pin the version and verify the flags against its docs.
 - The CodeQL language support for Rust at the time of building.
+
+## Amendment 2026-12-12: server-side model proxy and a GitHub App (owner decisions)
+
+Task 7's review found two problems:
+- Agent-written code runs on the same runner as the budget proxy. It could read the Fuel iX key, which bypasses every cap. It could also read the evidence token (evidence for every issue), the ledger token and the Actions runtime token, and it could forge the cost.
+- Issues were created with an owner PAT held by an internet-facing service, so its labels arrive as the owner.
+
+The owner chose:
+
+1. **The model proxy moves into the diagnostics API on Cloud Run.**
+   - **The key** lives only in Secret Manager.
+   - **Opening a run:** the preflight job, which runs no agent code, opens the ledger row with the ledger token.
+   - **Run tokens:** the agent job exchanges a **GitHub Actions OIDC token** for a **run token**. The server checks the issuer, `repository_id = 1226809013`, the workflow ref `.github/workflows/agent.yml@refs/heads/main`, `environment = agent`, and that `run_id` matches the row. The run token is random, stored hashed, and valid for at most 3 h. It only works for that run's issue evidence and its model calls, and it dies when the run finishes.
+   - **Metering:** Claude Code points `ANTHROPIC_BASE_URL` at `/api/agent/llm` with the run token. The server meters every call with the Task 6 rules: the path allowlist, reservations, charged aborts, and the run and monthly caps. It records spend itself. **No cost is taken from the runner.**
+   - **What the runner holds:** no Fuel iX key, no evidence token and no ledger token. Only preflight and publish hold the ledger token; they run on Ubuntu and execute no agent code.
+   - **Timeout:** Cloud Run's request timeout rises to 900 s for streaming.
+   - **Retired:** `tools/agent/proxy.mjs`.
+2. **A GitHub App creates issues and comments.**
+   - The server mints installation tokens from the App's private key, which lives in Secret Manager.
+   - The App's actions show as a bot, so the workflow's owner gate (`sender.id === 57872669` and `sender.type === 'User'`) never fires on them.
+   - The owner PAT is removed.
