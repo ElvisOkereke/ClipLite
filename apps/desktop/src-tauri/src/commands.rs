@@ -1157,6 +1157,9 @@ pub fn apply_hotkeys(app: AppHandle, state: State<'_, SettingsState>) -> Result<
 #[derive(Debug, Serialize)]
 pub struct DiagnosticsStatus {
     pub consent: Option<bool>,
+    /// False when a stored yes was given under an older policy version: the
+    /// consent screen is shown again and nothing is built or sent meanwhile.
+    pub consent_version_ok: bool,
     /// False when this build has no diagnostics endpoint: no consent prompt,
     /// no automatic reports, and "Send a report now" is unavailable.
     pub upload_available: bool,
@@ -1171,6 +1174,7 @@ fn diagnostics_status_of(app: &AppHandle) -> DiagnosticsStatus {
     let q = diagnostics::queue();
     DiagnosticsStatus {
         consent: s.diagnostics_consent,
+        consent_version_ok: s.consent_version_ok(),
         upload_available: diagnostics::queue::upload_enabled(&s.diagnostics_endpoint),
         last_sent: q.last_sent(),
         pending: q.items().len(),
@@ -1181,7 +1185,7 @@ fn diagnostics_status_of(app: &AppHandle) -> DiagnosticsStatus {
 fn store_consent(app: &AppHandle, consent: Option<bool>) -> Result<(), String> {
     let state = app.state::<SettingsState>();
     let mut s = state.0.lock().unwrap();
-    s.diagnostics_consent = consent;
+    s.set_consent(consent);
     s.save().map_err(|e| e.to_string())
 }
 
@@ -1200,7 +1204,15 @@ async fn off_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -
 
 #[tauri::command]
 pub async fn diagnostics_status(app: AppHandle) -> Result<DiagnosticsStatus, String> {
-    off_thread(move || diagnostics_status_of(&app)).await
+    off_thread(move || {
+        // The consent screen is about to show again: drop what an older policy collected.
+        let s = settings_of(&app);
+        if s.diagnostics_consent == Some(true) && !s.consent_version_ok() {
+            diagnostics::queue().purge_below_consent(crate::settings::CURRENT_CONSENT_VERSION);
+        }
+        diagnostics_status_of(&app)
+    })
+    .await
 }
 
 /// Turn automatic diagnostics on (creates the install identity) or off
@@ -1214,6 +1226,11 @@ pub async fn set_diagnostics_consent(app: AppHandle, on: bool) -> Result<Diagnos
         if on {
             if let Err(e) = diagnostics::identity::load_or_create(q.root()) {
                 log::warn!("diagnostics: identity not created: {e:#}");
+            }
+            // Reports built under an older policy version are not sent.
+            let n = q.purge_below_consent(crate::settings::CURRENT_CONSENT_VERSION);
+            if n > 0 {
+                log::info!("diagnostics: {n} queued report(s) from an older consent version deleted");
             }
             diagnostics::wake_uploader();
         } else {

@@ -109,11 +109,16 @@ export interface Settings {
   diagnostics_consent: boolean | null;
   /** Diagnostics server; present only when changed from the build default (Rust-owned). */
   diagnostics_endpoint?: string;
+  /** UI-only, never stored: false when a stored yes was given under an older
+   *  privacy-policy version (from diagnostics_status.consent_version_ok). */
+  consent_version_ok?: boolean;
 }
 
 /** Settings → Diagnostics state (diagnostics_status). */
 export interface DiagnosticsStatus {
   consent: boolean | null;
+  /** False when a stored yes was given under an older policy version (ask again). */
+  consent_version_ok: boolean;
   /** False when this build has no diagnostics server (nothing is built or sent). */
   upload_available: boolean;
   /** Unix seconds of the last report sent. */

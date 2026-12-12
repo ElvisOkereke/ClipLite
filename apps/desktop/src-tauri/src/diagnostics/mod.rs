@@ -323,7 +323,7 @@ pub fn start_uploader(app: AppHandle) {
 
 /// What uploading may do under `settings`.
 fn upload_config(settings: &Settings) -> UploadConfig {
-    UploadConfig { consent: settings.diagnostics_consent == Some(true), endpoint: settings.diagnostics_endpoint.clone() }
+    UploadConfig { consent: settings.consent_effective(), endpoint: settings.diagnostics_endpoint.clone() }
 }
 
 /// The report context from current app state.
@@ -368,6 +368,7 @@ fn gather(app: &AppHandle, kind: TriggerKind, error: Option<String>, records: &[
         crash_records: crash::read_records(records),
         error_message: error,
         limits: report::Limits::default(),
+        consent_version: settings.diagnostics_consent_version,
     }
 }
 
@@ -439,6 +440,16 @@ pub fn known_secrets(settings: &Settings) -> KnownSecrets {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn no_reports_built_until_reconsent() {
+        let mut s = Settings { diagnostics_consent: Some(true), diagnostics_endpoint: "https://x.example".into(), ..Settings::default() };
+        assert!(!upload_config(&s).consent, "yes without a version: no reports");
+        s.diagnostics_consent_version = Some(1);
+        assert!(!upload_config(&s).consent, "an older version: no reports");
+        s.set_consent(Some(true));
+        assert!(upload_config(&s).consent, "after re-consent");
+    }
+
     use super::*;
 
     #[test]

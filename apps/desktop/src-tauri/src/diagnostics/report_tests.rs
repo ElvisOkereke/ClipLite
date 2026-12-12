@@ -61,6 +61,7 @@ fn ctx(out_dir: PathBuf, logs: Vec<(String, String)>) -> ReportCtx {
         crash_records: Vec::new(),
         error_message: None,
         limits: Limits::default(),
+        consent_version: None,
     }
 }
 
@@ -314,5 +315,18 @@ fn logs_survive_invalid_utf8() {
     let start = chrono::DateTime::parse_from_rfc3339("2026-12-09T10:00:00Z").unwrap().with_timezone(&chrono::Utc);
     let out = logs_since(&dir, "app", start, 1 << 20);
     assert!(out.contains("before") && out.contains("torn") && out.contains("after"), "{out:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn manifest_carries_consent_version() {
+    let dir = tmp_dir("consent version");
+    let mut c = ctx(dir.clone(), vec![]);
+    c.consent_version = Some(2);
+    let trigger = Trigger { kind: TriggerKind::SaveFailed, detail: "x".into() };
+    let path = build(trigger, &c).unwrap();
+    let entries = unzip(&path);
+    let m: serde_json::Value = serde_json::from_str(&entries.iter().find(|(n, _)| n == "manifest.json").unwrap().1).unwrap();
+    assert_eq!(m["consent_version"], 2);
     let _ = std::fs::remove_dir_all(&dir);
 }

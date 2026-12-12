@@ -799,3 +799,23 @@ fn no_automatic_reports_in_a_build_that_cannot_send() {
         assert_eq!(q.build_ticket(|| cfg), None, "{endpoint:?}");
     }
 }
+
+#[test]
+fn purge_below_consent_version_keeps_current_and_manual() {
+    let root = tmp_root("purge consent");
+    let q = Queue::new(&root);
+    let mk = |n: u32, v: Option<u32>, manual: bool| {
+        let mut m = manifest(&format!("e{n}"), "1.0.0");
+        m.consent_version = v;
+        let p = write_report(&q, n, &m, 0);
+        q.enqueue(&p, manual, T0 + n as u64).unwrap();
+    };
+    mk(1, None, false);
+    mk(2, Some(1), false);
+    mk(3, Some(2), false);
+    mk(4, None, true);
+    assert_eq!(q.purge_below_consent(2), 2);
+    let left: Vec<String> = q.items().iter().map(|(z, _)| file_name(z)).collect();
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(left[0].ends_with("0003.zip") && left[1].ends_with("0004.zip"), "{left:?}");
+}

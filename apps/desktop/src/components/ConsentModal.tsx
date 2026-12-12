@@ -9,7 +9,7 @@ interface Props {
   onAnswer: (on: boolean) => void;
 }
 
-/** One-time diagnostics consent, shown when the user never answered. */
+/** One-time diagnostics consent, shown when the user never answered or said yes under an older privacy policy. */
 export function ConsentModal({ open, onAnswer }: Props) {
   // Initial focus on Not now: Enter must never turn diagnostics on by accident.
   const notNow = useRef<HTMLButtonElement>(null);
@@ -30,6 +30,10 @@ export function ConsentModal({ open, onAnswer }: Props) {
               <p>
                 System info (Windows version, CPU, graphics card, displays), logs with personal details
                 removed, your ClipLite settings, and capture health. Game and app names are included.
+              </p>
+              <p>
+                Reports are processed by Google Cloud and Neon (storage), and, only when a report is used to fix
+                a bug, by Fuel iX and its model provider Anthropic. The privacy notice has details.
               </p>
               <p className="consent-label">Never sent</p>
               <p>Video, screenshots, audio, your name or your PC's name.</p>

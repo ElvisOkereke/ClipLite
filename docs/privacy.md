@@ -43,7 +43,17 @@ Like any internet service, the server sees your IP address when a report arrives
 
 ## Why
 
-Only to find and fix problems in ClipLite: to see which hardware, drivers and settings a problem happens on, and whether a fix worked. Reports are not used for advertising, are not sold, and are not shared with anyone else.
+Only to find and fix problems in ClipLite: to see which hardware, drivers and settings a problem happens on, and whether a fix worked. Reports are not sold or used for advertising, and are shared only with the processors listed below.
+
+## Who processes reports
+
+These services handle report data on ClipLite's behalf:
+
+- **Google Cloud** (hosting and file storage, US region): receives and stores every report.
+- **Neon** (database, US region): stores the report summary data (the fields listed above, without logs).
+- **Fuel iX**, and its upstream model provider **Anthropic**: receive scrubbed report contents only when a report is used to work on fixing a bug. Their own data-use terms apply to what they receive.
+
+No one else receives reports.
 
 ## How it is sent and kept
 
@@ -52,6 +62,10 @@ Only to find and fix problems in ClipLite: to see which hardware, drivers and se
 - If the same problem happens again within 24 hours, ClipLite only sends a small "seen again" count instead of another full report.
 
 **Retention:** report files are deleted after **90 days**. The summary data (the fields listed above, without logs) is deleted after **1 year**.
+
+## When this policy changes
+
+If this notice changes in a way that affects what is sent or who receives it, ClipLite asks for your consent again. Until you answer, no reports are made or sent, and reports that were waiting on your PC from before the change are deleted. A **Not now** answer stays as it is.
 
 ## Turning it off
 

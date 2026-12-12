@@ -412,6 +412,26 @@ impl Queue {
         Self::empty_dir(&self.preview_dir());
     }
 
+    /// Delete queued automatic reports built under a consent version below
+    /// `min` (or with none): they were collected under an older policy and are
+    /// not sent after re-consent. Manual reports (confirmed by the user) stay.
+    /// Returns how many were deleted.
+    pub fn purge_below_consent(&self, min: u32) -> usize {
+        let _g = self.guard();
+        let mut n = 0;
+        for (zip, side) in self.items() {
+            if side.manual {
+                continue;
+            }
+            let version = read_manifest(&zip).ok().and_then(|m| m.consent_version);
+            if version.is_none_or(|v| v < min) {
+                Self::remove_item(&zip);
+                n += 1;
+            }
+        }
+        n
+    }
+
     /// When a report was last sent (unix s).
     pub fn last_sent(&self) -> Option<u64> {
         self.load_state().last_sent
