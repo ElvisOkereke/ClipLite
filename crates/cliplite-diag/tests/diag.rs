@@ -284,6 +284,7 @@ fn manifest_roundtrip_and_rejects_unknown_version_helper() {
         clip_timing: Some(clip_timing(&[0, 1500, 3000], 60.0)),
         note: Some("hi".into()),
         fingerprint_inputs: inputs(),
+        consent_version: None,
     };
     let json = serde_json::to_string(&m).unwrap();
     let back: ReportManifest = serde_json::from_str(&json).unwrap();

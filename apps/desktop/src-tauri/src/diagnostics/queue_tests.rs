@@ -113,6 +113,7 @@ fn manifest(fp_detail: &str, app_version: &str) -> ReportManifest {
             capture_source: "ddagrab".into(),
             error_template: Some(fp_detail.into()),
         },
+        consent_version: None,
     }
 }
 

@@ -17,6 +17,7 @@ pub mod grouping;
 pub mod logs;
 pub mod ratelimit;
 pub mod reaper;
+pub mod regress;
 pub mod routes;
 pub mod storage;
 

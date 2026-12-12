@@ -133,6 +133,8 @@ input::placeholder, textarea::placeholder { color: #5d6470; }
 .chip-known i { background: var(--fg); }
 .chip-fixed { color: var(--live); background: var(--live-soft); border-color: rgba(34, 197, 94, 0.35); }
 .chip-fixed i { background: var(--live); }
+.chip-regressed { color: var(--danger, #ef4444); background: rgba(239, 68, 68, 0.12); border-color: rgba(239, 68, 68, 0.35); }
+.chip-regressed i { background: var(--danger, #ef4444); }
 .badge {
   display: inline-block; margin-left: 6px; font-size: 11px; padding: 0 6px; border-radius: 4px;
   background: var(--raised); color: var(--muted); border: 1px solid var(--line);

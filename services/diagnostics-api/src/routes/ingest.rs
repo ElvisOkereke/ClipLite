@@ -21,6 +21,7 @@ use crate::error::{AppError, AppResult};
 use crate::grouping::{
     clear_empty_titles, is_valid_fingerprint, refresh_counts, server_fingerprint, title, upsert_group,
 };
+use crate::regress::reopen_if_regressed;
 use crate::{bundle, AppState, MAX_BUNDLE_BYTES, MAX_MANIFEST_BYTES, UPLOAD_URL_EXPIRY};
 
 /// Create body: the manifest plus a little room for the other two fields.
@@ -158,8 +159,8 @@ pub async fn create_report(
     let group_id = upsert_group(&mut tx, fp_version, &fingerprint, &title(&title_inputs)).await?;
     sqlx::query(
         "INSERT INTO reports (id, install_id, group_id, app_version, git_sha, trigger, manifest, object_key,
-                              bundle_bytes, server_redacted)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                              bundle_bytes, server_redacted, consent_version)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(report_id)
     .bind(install_id)
@@ -171,8 +172,10 @@ pub async fn create_report(
     .bind(&key)
     .bind(req.bundle_bytes as i64)
     .bind(manifest_redactions > 0)
+    .bind(m.consent_version.map(|v| i32::try_from(v).unwrap_or(i32::MAX)))
     .execute(&mut *tx)
     .await?;
+    reopen_if_regressed(&mut tx, group_id, &m.app_version).await?;
     tx.commit().await?;
 
     let put = state.storage.presign_put(&key, req.bundle_bytes, UPLOAD_URL_EXPIRY);
@@ -372,6 +375,7 @@ pub async fn seen_again(
     .execute(&mut *tx)
     .await?;
     for g in groups {
+        reopen_if_regressed(&mut tx, g, &req.app_version).await?;
         refresh_counts(&mut tx, g).await?;
     }
     tx.commit().await?;

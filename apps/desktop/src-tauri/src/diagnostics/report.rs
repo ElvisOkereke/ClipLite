@@ -124,6 +124,7 @@ pub fn build(trigger: Trigger, ctx: &ReportCtx) -> anyhow::Result<PathBuf> {
         clip_timing: ctx.clip_timing.clone(),
         note: ctx.note.as_deref().map(|n| scrubber.scrub(n)),
         fingerprint_inputs,
+        consent_version: None,
     };
     let mut manifest = serde_json::to_value(&manifest)?;
     redact_leaks_json(&mut manifest);

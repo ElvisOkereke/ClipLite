@@ -7,6 +7,7 @@ const STATUS_LABEL: Record<Status, string> = {
   investigating: "Investigating",
   known: "Known",
   fixed: "Fixed",
+  regressed: "Regressed",
 };
 
 /** Status chip: always a text label, colour is only a second cue. */

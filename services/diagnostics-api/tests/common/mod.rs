@@ -106,6 +106,7 @@ pub fn manifest(install_id: &str) -> ReportManifest {
         clip_timing: None,
         note: None,
         fingerprint_inputs: inputs(),
+        consent_version: None,
     }
 }
 

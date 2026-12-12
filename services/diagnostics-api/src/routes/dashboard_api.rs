@@ -22,7 +22,7 @@ use crate::error::{AppError, AppResult};
 use crate::{logs, AppState, MAX_BUNDLE_BYTES};
 
 /// Triage states a group can be in.
-pub const STATUSES: [&str; 4] = ["new", "investigating", "known", "fixed"];
+pub const STATUSES: [&str; 5] = ["new", "investigating", "known", "fixed", "regressed"];
 pub const TREND_DAYS: usize = 14;
 const MAX_GROUPS: i64 = 500;
 const MAX_GROUP_REPORTS: i64 = 200;
@@ -311,7 +311,7 @@ fn validate_patch(p: &GroupPatch) -> AppResult<()> {
     let bad = |m: &str| Err(AppError::bad_request("invalid_request", m));
     if let Some(s) = &p.status {
         if !STATUSES.contains(&s.as_str()) {
-            return bad("status must be one of new, investigating, known, fixed");
+            return bad("status must be one of new, investigating, known, fixed, regressed");
         }
     }
     if let (_, Some(n)) = p.note.parts() {

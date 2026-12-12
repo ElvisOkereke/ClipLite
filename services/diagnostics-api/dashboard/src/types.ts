@@ -2,7 +2,7 @@
 import type { HealthSample } from "./lib/chart";
 import type { LogLine } from "./lib/logs";
 
-export const STATUSES = ["new", "investigating", "known", "fixed"] as const;
+export const STATUSES = ["new", "investigating", "known", "fixed", "regressed"] as const;
 export type Status = (typeof STATUSES)[number];
 
 export interface Me {
