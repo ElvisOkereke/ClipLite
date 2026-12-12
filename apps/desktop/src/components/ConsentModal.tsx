@@ -33,7 +33,7 @@ export function ConsentModal({ open, onAnswer }: Props) {
               </p>
               <p>
                 Reports are processed by Google Cloud and Neon (hosting, storage and database), and, only when a report is used to fix
-                a bug, by Fuel iX and its model provider Anthropic. The privacy notice has details.
+                a bug, by Fuel iX and its model provider Anthropic. GitHub Actions runners receive scrubbed report contents during a fix run, and public issues show only aggregate summaries. The privacy notice has details.
               </p>
               <p className="consent-label">Never sent</p>
               <p>Video, screenshots, audio, your name or your PC's name.</p>

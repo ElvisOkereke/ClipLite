@@ -58,7 +58,7 @@ No other service receives report contents.
 
 ### Public problem summaries
 
-ClipLite's code and issue tracker are public on GitHub. When the same problem is seen on at least 2 installs **and** in at least 3 reports, ClipLite's bot opens a public GitHub issue for it. The issue holds only a summary: counts, first- and last-seen dates, app versions, and a breakdown of the hardware involved (GPU vendor and family, driver major version, Windows build, encoder, capture method). It never contains logs, game or app names, notes, install or report ids, or anything else from inside a report. Only reports sent after you agreed to a version of this notice that describes these summaries are counted in them.
+ClipLite's code and issue tracker are public on GitHub. When the same problem is seen on at least 2 installs **and** in at least 3 reports, ClipLite's bot opens a public GitHub issue for it. The issue holds only a summary: fixed categories (problem type, fps band, GPU vendor and family, driver major version, Windows build, encoder, capture method), counts, first- and last-seen dates, app versions and a short fingerprint prefix. It never contains logs, game or app names, notes, file paths, or install or report ids. Only reports sent after you agreed to a version of this notice that describes these summaries are counted in them.
 
 ## How it is sent and kept
 
