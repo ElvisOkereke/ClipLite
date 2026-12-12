@@ -819,3 +819,14 @@ fn purge_below_consent_version_keeps_current_and_manual() {
     assert_eq!(left.len(), 2, "{left:?}");
     assert!(left[0].ends_with("0003.zip") && left[1].ends_with("0004.zip"), "{left:?}");
 }
+
+#[test]
+fn accept_consent_purges_stale_reports_before_storing() {
+    let root = tmp_root("accept order");
+    let q = Queue::new(&root);
+    let p = write_report(&q, 1, &manifest("old", "1.0.0"), 0); // consent_version None
+    q.enqueue(&p, false, T0).unwrap();
+    // The moment the consent is stored an upload pass may run: nothing stale may be queued then.
+    let seen_at_store = q.accept_consent(2, || q.items().len());
+    assert_eq!(seen_at_store, 0, "stale report still queued when the consent was recorded");
+}

@@ -6,8 +6,8 @@
 //! a short lock; reports are built on a background thread and uploaded by the
 //! uploader thread ([`start_uploader`]).
 //!
-//! Consent gates building, not only sending: without `diagnostics_consent ==
-//! Some(true)`, or in a build without a diagnostics endpoint, no automatic
+//! Consent gates building, not only sending: without effective consent (a yes
+//! under the current policy version), or in a build without a diagnostics endpoint, no automatic
 //! report is built at all. "Send a report now" builds
 //! a preview in `reports/preview/` and queues it only when the user confirms.
 pub mod client;
@@ -309,6 +309,10 @@ pub fn start_uploader(app: AppHandle) {
                 }
             }
             if let Some(t) = &transport {
+                // Send-time check: nothing built under an older consent version goes out.
+                if cfg.consent {
+                    queue().purge_below_consent(crate::settings::CURRENT_CONSENT_VERSION);
+                }
                 let s = queue().process(t, &cfg, crash::unix_now());
                 if s != queue::PassSummary::default() {
                     log::info!("diagnostics: upload pass: {s:?}");

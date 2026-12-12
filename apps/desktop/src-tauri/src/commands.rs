@@ -1219,27 +1219,26 @@ pub async fn diagnostics_status(app: AppHandle) -> Result<DiagnosticsStatus, Str
 /// (clears the queue: nothing already built is sent).
 #[tauri::command]
 pub async fn set_diagnostics_consent(app: AppHandle, on: bool) -> Result<DiagnosticsStatus, String> {
-    store_consent(&app, Some(on))?;
     let app2 = app.clone();
     off_thread(move || {
         let q = diagnostics::queue();
         if on {
+            // Purge first, then record the consent: the moment the new version
+            // is stored an uploader pass may run, and nothing from an older
+            // policy may still be queued then.
+            q.accept_consent(crate::settings::CURRENT_CONSENT_VERSION, || store_consent(&app2, Some(true)))?;
             if let Err(e) = diagnostics::identity::load_or_create(q.root()) {
                 log::warn!("diagnostics: identity not created: {e:#}");
             }
-            // Reports built under an older policy version are not sent.
-            let n = q.purge_below_consent(crate::settings::CURRENT_CONSENT_VERSION);
-            if n > 0 {
-                log::info!("diagnostics: {n} queued report(s) from an older consent version deleted");
-            }
             diagnostics::wake_uploader();
         } else {
+            store_consent(&app2, Some(false))?;
             q.clear();
         }
         log::info!("diagnostics: automatic reports turned {}", if on { "on" } else { "off" });
-        diagnostics_status_of(&app2)
+        Ok(diagnostics_status_of(&app2))
     })
-    .await
+    .await?
 }
 
 #[derive(Debug, Serialize)]

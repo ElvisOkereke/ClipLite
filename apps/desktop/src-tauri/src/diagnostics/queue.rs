@@ -432,6 +432,18 @@ impl Queue {
         n
     }
 
+    /// Record a consent yes under policy version `min`: first delete reports
+    /// built under older versions, then run `store` (which makes the consent
+    /// effective). The order matters: once `store` ran, an upload pass may
+    /// send whatever is queued.
+    pub fn accept_consent<R>(&self, min: u32, store: impl FnOnce() -> R) -> R {
+        let n = self.purge_below_consent(min);
+        if n > 0 {
+            log::info!("diagnostics: {n} queued report(s) from an older consent version deleted");
+        }
+        store()
+    }
+
     /// When a report was last sent (unix s).
     pub fn last_sent(&self) -> Option<u64> {
         self.load_state().last_sent

@@ -53,7 +53,7 @@ These services handle report data on ClipLite's behalf:
 - **Neon** (database, US region): stores the report summary data (the fields listed above, without logs).
 - **Fuel iX**, and its upstream model provider **Anthropic**: receive scrubbed report contents only when a report is used to work on fixing a bug. Their own data-use terms apply to what they receive.
 
-No one else receives reports.
+No other service receives report contents.
 
 ## How it is sent and kept
 
@@ -65,7 +65,7 @@ No one else receives reports.
 
 ## When this policy changes
 
-If this notice changes in a way that affects what is sent or who receives it, ClipLite asks for your consent again. Until you answer, no reports are made or sent, and reports that were waiting on your PC from before the change are deleted. A **Not now** answer stays as it is.
+If this notice changes in a way that affects what is sent or who receives it, ClipLite asks for your consent again. Until you answer, no automatic reports are made or sent. Automatic reports that were waiting on your PC from before the change are deleted when the question appears. A report you chose to send yourself is not affected. A **Not now** answer stays as it is.
 
 ## Turning it off
 
