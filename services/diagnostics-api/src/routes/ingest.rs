@@ -172,10 +172,10 @@ pub async fn create_report(
     .bind(&key)
     .bind(req.bundle_bytes as i64)
     .bind(manifest_redactions > 0)
-    .bind(m.consent_version.map(|v| i32::try_from(v).unwrap_or(i32::MAX)))
+    // Out of range means unknown, like an old client: NULL, never a huge consented version.
+    .bind(m.consent_version.and_then(|v| i32::try_from(v).ok()))
     .execute(&mut *tx)
     .await?;
-    reopen_if_regressed(&mut tx, group_id, &m.app_version).await?;
     tx.commit().await?;
 
     let put = state.storage.presign_put(&key, req.bundle_bytes, UPLOAD_URL_EXPIRY);
@@ -295,11 +295,11 @@ pub async fn complete_report(
         .await
         .map_err(|e| AppError::internal("PUT bundle", format!("{e:#}")))?;
     let new_state = if cleaned.redactions > 0 { "redacted" } else { "complete" };
-    let group_id: i64 = sqlx::query_scalar(
+    let (group_id, app_version): (i64, String) = sqlx::query_as(
         "UPDATE reports SET state = $2, server_redacted = server_redacted OR $3, object_key = $4,
                 completed_at = now()
          WHERE id = $1
-         RETURNING group_id",
+         RETURNING group_id, app_version",
     )
     .bind(report_id)
     .bind(new_state)
@@ -307,6 +307,11 @@ pub async fn complete_report(
     .bind(&final_key)
     .fetch_one(&mut *tx)
     .await?;
+    // Only a verified, clean report is evidence of a regression (not a pending or
+    // redacted one).
+    if new_state == "complete" {
+        reopen_if_regressed(&mut tx, group_id, &app_version).await?;
+    }
     refresh_counts(&mut tx, group_id).await?;
     // If the commit fails, the bundle under `final_key` has no completed row and the
     // reaper removes it.

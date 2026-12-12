@@ -34,20 +34,19 @@ pub fn is_at_or_above(version: &str, fixed_in: &str) -> bool {
 /// Reopens group `group_id` as `regressed` when it is `fixed` with a `fixed_in` that
 /// `app_version` is at or above. Run inside the caller's transaction.
 pub async fn reopen_if_regressed(conn: &mut sqlx::PgConnection, group_id: i64, app_version: &str) -> sqlx::Result<()> {
-    let fixed_in: Option<String> =
-        sqlx::query_scalar("SELECT fixed_in FROM groups WHERE id = $1 AND status = 'fixed' AND fixed_in IS NOT NULL")
-            .bind(group_id)
-            .fetch_optional(&mut *conn)
-            .await?;
+    // FOR UPDATE: a concurrent PATCH of fixed_in/status waits, so we never act on a stale value.
+    let fixed_in: Option<String> = sqlx::query_scalar(
+        "SELECT fixed_in FROM groups WHERE id = $1 AND status = 'fixed' AND fixed_in IS NOT NULL FOR UPDATE",
+    )
+    .bind(group_id)
+    .fetch_optional(&mut *conn)
+    .await?;
     if fixed_in.is_some_and(|f| is_at_or_above(app_version, &f)) {
-        sqlx::query(
-            "UPDATE groups SET status = 'regressed', regressed_on = $2
-             WHERE id = $1 AND status = 'fixed' AND fixed_in IS NOT NULL",
-        )
-        .bind(group_id)
-        .bind(app_version)
-        .execute(&mut *conn)
-        .await?;
+        sqlx::query("UPDATE groups SET status = 'regressed', regressed_on = $2 WHERE id = $1")
+            .bind(group_id)
+            .bind(app_version)
+            .execute(&mut *conn)
+            .await?;
     }
     Ok(())
 }

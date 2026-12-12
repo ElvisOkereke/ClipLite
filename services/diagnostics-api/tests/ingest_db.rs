@@ -850,11 +850,37 @@ async fn report_on_fixed_version_marks_group_regressed(db: PgPool) {
 
     let mut m = manifest(&i.id);
     m.app_version = "1.5.0".into();
-    assert_eq!(create_with(&t, &i, &m).await, StatusCode::OK);
+    full_upload_manifest(&t, &i, &m).await;
     let (status, fixed_in, regressed_on) = group_state(&db).await;
     assert_eq!(status, "regressed");
     assert_eq!(fixed_in.as_deref(), Some("1.5.0"));
     assert_eq!(regressed_on.as_deref(), Some("1.5.0"));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pending_report_does_not_reopen(db: PgPool) {
+    let t = app(db.clone());
+    let i = Install::new();
+    assert_eq!(create_with(&t, &i, &manifest(&i.id)).await, StatusCode::OK);
+    sqlx::query("UPDATE groups SET status = 'fixed', fixed_in = '1.5.0'").execute(&db).await.unwrap();
+
+    let mut m = manifest(&i.id);
+    m.app_version = "1.5.0".into();
+    assert_eq!(create_with(&t, &i, &m).await, StatusCode::OK);
+    let (status, _, regressed_on) = group_state(&db).await;
+    assert_eq!(status, "fixed", "an unverified pending report must not reopen");
+    assert_eq!(regressed_on, None);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn consent_version_out_of_range_stores_null(db: PgPool) {
+    let t = app(db.clone());
+    let i = Install::new();
+    let mut m = manifest(&i.id);
+    m.consent_version = Some(u32::MAX);
+    assert_eq!(create_with(&t, &i, &m).await, StatusCode::OK);
+    let v: Option<i32> = sqlx::query_scalar("SELECT consent_version FROM reports").fetch_one(&db).await.unwrap();
+    assert_eq!(v, None);
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -866,7 +892,7 @@ async fn report_on_older_version_keeps_fixed(db: PgPool) {
 
     let mut m = manifest(&i.id);
     m.app_version = "1.4.9".into();
-    assert_eq!(create_with(&t, &i, &m).await, StatusCode::OK);
+    full_upload_manifest(&t, &i, &m).await;
     let (status, _, regressed_on) = group_state(&db).await;
     assert_eq!(status, "fixed");
     assert_eq!(regressed_on, None);
@@ -878,7 +904,7 @@ async fn fixed_group_without_fixed_in_is_not_reopened(db: PgPool) {
     let i = Install::new();
     assert_eq!(create_with(&t, &i, &manifest(&i.id)).await, StatusCode::OK);
     sqlx::query("UPDATE groups SET status = 'fixed'").execute(&db).await.unwrap();
-    assert_eq!(create_with(&t, &i, &manifest(&i.id)).await, StatusCode::OK);
+    full_upload_manifest(&t, &i, &manifest(&i.id)).await;
     assert_eq!(group_state(&db).await.0, "fixed");
 }
 
