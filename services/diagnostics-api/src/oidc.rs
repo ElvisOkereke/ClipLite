@@ -5,8 +5,8 @@
 //! when a token names an unknown key, at most once per [`MISS_REFETCH_INTERVAL`]). The
 //! token must come from GitHub's issuer, be meant for this service (`aud`), be current (60 s
 //! leeway on `exp`/`nbf`), and come from the configured repository id, the agent workflow on
-//! `main` (`job_workflow_ref`, compared exactly) and the `agent` environment. The run id it
-//! carries is returned; the caller matches it to the ledger row.
+//! `main` (`job_workflow_ref`, compared exactly) and the `agent` environment. The run id and
+//! attempt it carries are returned; the caller matches both to the ledger row.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,6 +24,8 @@ pub const JWKS_TTL: Duration = Duration::from_secs(3600);
 /// A token with an unknown `kid` triggers at most one refetch per this interval, so junk
 /// tokens cannot make the server hammer GitHub.
 pub const MISS_REFETCH_INTERVAL: Duration = Duration::from_secs(60);
+/// A JWKS not refreshed for this long is no longer used (fetches keep failing).
+pub const MAX_STALE: Duration = Duration::from_secs(24 * 3600);
 /// Clock skew allowed on `exp` and `nbf`.
 pub const LEEWAY_SECS: u64 = 60;
 /// The GitHub environment the agent job runs in.
@@ -125,6 +127,14 @@ struct Claims {
     job_workflow_ref: Option<String>,
     environment: Option<String>,
     run_id: Option<String>,
+    run_attempt: Option<String>,
+}
+
+/// The GitHub workflow run (and attempt) a verified token was issued to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunIdentity {
+    pub run_id: i64,
+    pub run_attempt: i32,
 }
 
 #[derive(Default)]
@@ -132,6 +142,7 @@ struct Cache {
     set: Option<JwkSet>,
     fetched_at: Option<Instant>,
     last_miss_refetch: Option<Instant>,
+    last_failure: Option<Instant>,
 }
 
 pub struct OidcVerifier {
@@ -154,8 +165,8 @@ impl OidcVerifier {
         &self.policy
     }
 
-    /// Verifies `token` and returns the GitHub run id it was issued to.
-    pub async fn verify(&self, token: &str) -> Result<i64, OidcError> {
+    /// Verifies `token` and returns the GitHub run (and attempt) it was issued to.
+    pub async fn verify(&self, token: &str) -> Result<RunIdentity, OidcError> {
         if token.is_empty() || token.len() > MAX_TOKEN_LEN {
             return Err(OidcError::Malformed);
         }
@@ -197,11 +208,9 @@ impl OidcVerifier {
         if c.environment.as_deref() != Some(self.policy.environment.as_str()) {
             return Err(OidcError::Claims("environment"));
         }
-        let run_id = c.run_id.as_deref().unwrap_or_default();
-        if run_id.is_empty() || !run_id.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(OidcError::Claims("run_id"));
-        }
-        run_id.parse::<i64>().ok().filter(|n| *n > 0).ok_or(OidcError::Claims("run_id"))
+        let run_id = positive::<i64>(c.run_id.as_deref()).ok_or(OidcError::Claims("run_id"))?;
+        let run_attempt = positive::<i32>(c.run_attempt.as_deref()).ok_or(OidcError::Claims("run_attempt"))?;
+        Ok(RunIdentity { run_id, run_attempt })
     }
 
     /// The RSA key `kid`, from the cache or a fetch.
@@ -210,13 +219,21 @@ impl OidcVerifier {
         let now = Instant::now();
         let fresh = cache.fetched_at.is_some_and(|t| now.duration_since(t) < self.ttl);
         if !fresh {
-            self.refresh(&mut cache, now).await?;
+            // After a failed fetch, wait before trying again (the stale set may still serve).
+            let backing_off = cache.last_failure.is_some_and(|t| now.duration_since(t) < MISS_REFETCH_INTERVAL);
+            if !backing_off || cache.set.is_none() {
+                self.refresh(&mut cache, now).await?;
+            }
         } else if find_rsa(cache.set.as_ref(), kid).is_none() {
             let may_refetch = cache.last_miss_refetch.is_none_or(|t| now.duration_since(t) >= MISS_REFETCH_INTERVAL);
             if may_refetch {
                 cache.last_miss_refetch = Some(now);
                 self.refresh(&mut cache, now).await?;
             }
+        }
+        // A set GitHub has not confirmed for a day is no longer trusted.
+        if cache.fetched_at.is_none_or(|t| now.duration_since(t) > MAX_STALE) {
+            return Err(OidcError::Jwks);
         }
         find_rsa(cache.set.as_ref(), kid).ok_or(OidcError::UnknownKey)
     }
@@ -226,9 +243,11 @@ impl OidcVerifier {
             Ok(set) => {
                 cache.set = Some(set);
                 cache.fetched_at = Some(now);
+                cache.last_failure = None;
                 Ok(())
             }
             Err(e) => {
+                cache.last_failure = Some(now);
                 tracing::warn!("OIDC: JWKS fetch failed: {e:#}");
                 // A stale set still serves until a fetch succeeds.
                 if cache.set.is_some() {
@@ -239,6 +258,12 @@ impl OidcVerifier {
             }
         }
     }
+}
+
+/// A positive decimal claim (digits only).
+fn positive<T: std::str::FromStr + PartialOrd + Default>(v: Option<&str>) -> Option<T> {
+    let v = v.filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))?;
+    v.parse::<T>().ok().filter(|n| *n > T::default())
 }
 
 /// An RSA signing key with this `kid` (and, when the JWK names one, algorithm RS256).

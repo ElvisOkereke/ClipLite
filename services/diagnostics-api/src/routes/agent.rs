@@ -1,7 +1,8 @@
 //! Private `/api/agent/*` endpoints for the triage agent.
 //!
 //! - **Ledger token** (`AGENT_LEDGER_TOKEN`): the monthly budget, opening a run (with its
-//!   GitHub run id; the cap comes from the label) and finishing it. Only the workflow's
+//!   GitHub run id and attempt, one row per attempt; the cap comes from the label) and
+//!   finishing it. Only the workflow's
 //!   preflight and publish jobs hold it; they run no agent code.
 //! - **Sessions:** the agent job exchanges a GitHub Actions OIDC token for a **run token**
 //!   (`POST /api/agent/runs/{id}/session`, see [`crate::oidc`]). One session per run; the
@@ -33,6 +34,8 @@ const MAX_TEXT: usize = 500;
 /// Per-run dollar caps by trigger label (a `:rerun` suffix keeps its label's cap).
 pub const RUN_CAPS: [(&str, f64); 4] =
     [("agent:fix", 5.0), ("agent:upkeep", 5.0), ("agent:design", 3.0), ("agent:build", 20.0)];
+/// Postgres `unique_violation`.
+const UNIQUE_VIOLATION: &str = "23505";
 /// How long a run (and so its token) may last, from when it was opened.
 pub const RUN_HOURS: i32 = 3;
 
@@ -204,8 +207,8 @@ struct OpenSession {
 
 /// `POST /api/agent/runs/{id}/session` (GitHub OIDC token): the run token, once per run.
 /// 401 for a token that does not verify, 404 for an unknown run, 403 for a run that is
-/// finished, older than three hours or opened for another GitHub run, 409 if the run
-/// already has a session.
+/// finished, older than three hours or opened for another GitHub run or run attempt, 409
+/// if the run already has a session.
 pub async fn open_session(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
@@ -216,12 +219,12 @@ pub async fn open_session(
     let verifier = state.oidc.clone().ok_or_else(|| AppError::not_found("endpoint"))?;
     let id: i64 = id.parse().map_err(|_| AppError::not_found("run"))?;
     let b: OpenSession = parse(&body)?;
-    let github_run_id = verifier.verify(&b.oidc_token).await.map_err(|e| {
+    let identity = verifier.verify(&b.oidc_token).await.map_err(|e| {
         tracing::info!(run = id, "agent session refused: {e}");
         AppError::new(StatusCode::UNAUTHORIZED, "unauthorized", "invalid OIDC token")
     })?;
     let row = sqlx::query(
-        "SELECT github_run_id, finished_at IS NOT NULL AS finished,
+        "SELECT github_run_id, github_run_attempt, finished_at IS NOT NULL AS finished,
                 started_at + make_interval(hours => $2) <= now() AS expired,
                 session_opened_at IS NOT NULL AS opened
          FROM agent_runs WHERE id = $1",
@@ -231,9 +234,15 @@ pub async fn open_session(
     .fetch_optional(&state.db)
     .await?
     .ok_or_else(|| AppError::not_found("run"))?;
-    let (row_run, finished, expired, opened): (Option<i64>, bool, bool, bool) =
-        (row.get("github_run_id"), row.get("finished"), row.get("expired"), row.get("opened"));
-    if finished || expired || row_run != Some(github_run_id) {
+    let (row_run, row_attempt, finished, expired, opened): (Option<i64>, Option<i32>, bool, bool, bool) = (
+        row.get("github_run_id"),
+        row.get("github_run_attempt"),
+        row.get("finished"),
+        row.get("expired"),
+        row.get("opened"),
+    );
+    let same_run = row_run == Some(identity.run_id) && row_attempt == Some(identity.run_attempt);
+    if finished || expired || !same_run {
         return Err(AppError::new(StatusCode::FORBIDDEN, "forbidden", "the run cannot open a session"));
     }
     if opened {
@@ -246,13 +255,14 @@ pub async fn open_session(
         "UPDATE agent_runs SET token_hash = $2, session_opened_at = now(),
                 token_expires_at = LEAST(now(), started_at) + make_interval(hours => $4)
          WHERE id = $1 AND session_opened_at IS NULL AND finished_at IS NULL AND github_run_id = $3
-               AND started_at + make_interval(hours => $4) > now()
+               AND github_run_attempt = $5 AND started_at + make_interval(hours => $4) > now()
          RETURNING id",
     )
     .bind(id)
     .bind(secret_hash(&token))
-    .bind(github_run_id)
+    .bind(identity.run_id)
     .bind(RUN_HOURS)
+    .bind(identity.run_attempt)
     .fetch_optional(&state.db)
     .await?;
     match done {
@@ -274,15 +284,22 @@ pub async fn budget(
     gate(&state, &ip, &headers)?;
     let r = sqlx::query(
         "SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM') AS month,
-                COALESCE(SUM(est_usd), 0)::float8 AS spent
+                COALESCE(SUM(est_usd), 0)::float8 AS spent,
+                COALESCE(SUM(reserved_usd), 0)::float8 AS reserved
          FROM agent_runs
          WHERE started_at >= date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'",
     )
     .fetch_one(&state.db)
     .await?;
-    let (month, spent): (String, f64) = (r.get("month"), r.get("spent"));
+    let (month, spent, reserved): (String, f64, f64) = (r.get("month"), r.get("spent"), r.get("reserved"));
     let cap = state.agent_monthly_cap_usd;
-    Ok(Json(json!({ "month": month, "spent_usd": spent, "cap_usd": cap, "remaining_usd": cap - spent })))
+    Ok(Json(json!({
+        "month": month,
+        "spent_usd": spent,
+        "reserved_usd": reserved,
+        "cap_usd": cap,
+        "remaining_usd": cap - spent - reserved,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -292,6 +309,7 @@ struct StartRun {
     label: String,
     model: String,
     github_run_id: i64,
+    github_run_attempt: i32,
 }
 
 /// `POST /api/agent/runs` (ledger token): opens a run for a GitHub Actions run; its cap
@@ -307,26 +325,34 @@ pub async fn start_run(
     if b.issue_number < 1 {
         return Err(AppError::bad_request("invalid_body", "issue_number must be at least 1"));
     }
-    if b.github_run_id < 1 {
-        return Err(AppError::bad_request("invalid_body", "github_run_id must be at least 1"));
+    if b.github_run_id < 1 || b.github_run_attempt < 1 {
+        return Err(AppError::bad_request("invalid_body", "github_run_id and github_run_attempt must be at least 1"));
     }
     text("label", &b.label)?;
     text("model", &b.model)?;
     let cap = run_cap(&b.label).ok_or_else(|| {
         AppError::bad_request("invalid_body", "label must be agent:fix, agent:upkeep, agent:design or agent:build")
     })?;
-    let id: i64 = sqlx::query_scalar(
-        "INSERT INTO agent_runs (issue_number, label, model, github_run_id, cap_usd)
-         VALUES ($1, $2, $3, $4, $5::float8) RETURNING id",
+    let inserted = sqlx::query_scalar::<_, i64>(
+        "INSERT INTO agent_runs (issue_number, label, model, github_run_id, github_run_attempt, cap_usd)
+         VALUES ($1, $2, $3, $4, $5, $6::float8) RETURNING id",
     )
     .bind(b.issue_number)
     .bind(&b.label)
     .bind(&b.model)
     .bind(b.github_run_id)
+    .bind(b.github_run_attempt)
     .bind(cap)
     .fetch_one(&state.db)
-    .await?;
-    Ok((StatusCode::CREATED, Json(json!({ "id": id }))))
+    .await;
+    match inserted {
+        Ok(id) => Ok((StatusCode::CREATED, Json(json!({ "id": id })))),
+        // One row per GitHub run attempt.
+        Err(sqlx::Error::Database(d)) if d.code().as_deref() == Some(UNIQUE_VIOLATION) => {
+            Err(AppError::new(StatusCode::CONFLICT, "run_exists", "a run is already open for this GitHub run attempt"))
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[derive(Deserialize)]

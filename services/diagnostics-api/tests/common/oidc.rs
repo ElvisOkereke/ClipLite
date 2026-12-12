@@ -101,6 +101,7 @@ pub fn claims(run_id: i64) -> Value {
         "workflow_ref": WORKFLOW_REF,
         "environment": "agent",
         "run_id": run_id.to_string(),
+        "run_attempt": "1",
         "event_name": "issues",
         "ref": "refs/heads/main",
     })

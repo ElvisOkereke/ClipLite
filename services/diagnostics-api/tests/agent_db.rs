@@ -185,7 +185,7 @@ async fn finish_twice_is_409_and_unknown_is_404(db: PgPool) {
             "POST",
             "/api/agent/runs",
             LEDGER,
-            Some(json!({"issue_number": 3, "label": "agent:fix", "model": "m", "github_run_id": 1})),
+            Some(json!({"issue_number": 3, "label": "agent:fix", "model": "m", "github_run_id": 1, "github_run_attempt": 1})),
         ),
     )
     .await;
@@ -202,8 +202,8 @@ async fn finish_twice_is_409_and_unknown_is_404(db: PgPool) {
 #[sqlx::test]
 async fn run_lifecycle_round_trip(db: PgPool) {
     let t = agent(db.clone());
-    let body =
-        json!({"issue_number": 12, "label": "agent:build", "model": "claude", "github_run_id": 9_000_000_001_i64});
+    let body = json!({"issue_number": 12, "label": "agent:build", "model": "claude", "github_run_id": 9_000_000_001_i64,
+              "github_run_attempt": 2});
     let (st, v, _) = send(&t.router, areq("POST", "/api/agent/runs", LEDGER, Some(body))).await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
     let id = v["id"].as_i64().unwrap();
@@ -230,14 +230,18 @@ async fn run_lifecycle_round_trip(db: PgPool) {
 #[sqlx::test]
 async fn the_run_cap_comes_from_the_label(db: PgPool) {
     let t = agent(db.clone());
-    for (label, cap) in [
+    for (attempt, (label, cap)) in [
         ("agent:fix", 5.0),
         ("agent:upkeep", 5.0),
         ("agent:design", 3.0),
         ("agent:build", 20.0),
         ("agent:fix:rerun", 5.0),
-    ] {
-        let body = json!({"issue_number": 1, "label": label, "model": "m", "github_run_id": 1});
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let body = json!({"issue_number": 1, "label": label, "model": "m", "github_run_id": 1,
+                          "github_run_attempt": attempt + 1});
         let (st, v, _) = send(&t.router, areq("POST", "/api/agent/runs", LEDGER, Some(body))).await;
         assert_eq!(st, StatusCode::CREATED, "{label}: {v}");
         let got: f64 = sqlx::query_scalar("SELECT cap_usd::float8 FROM agent_runs WHERE id = $1")
@@ -255,13 +259,16 @@ async fn bad_run_bodies_are_400(db: PgPool) {
     for body in [
         json!({}),
         json!({"issue_number": 1, "label": "agent:fix", "model": "m"}),
-        json!({"issue_number": 1, "label": "agent:fix", "model": "m", "github_run_id": "1"}),
-        json!({"issue_number": 1, "label": "agent:fix", "model": "m", "github_run_id": 0}),
-        json!({"issue_number": 0, "label": "agent:fix", "model": "m", "github_run_id": 1}),
-        json!({"issue_number": 1, "label": "", "model": "m", "github_run_id": 1}),
-        json!({"issue_number": 1, "label": "agent:opus", "model": "m", "github_run_id": 1}),
-        json!({"issue_number": 1, "label": "bug", "model": "m", "github_run_id": 1}),
-        json!({"issue_number": 1, "label": "agent:fix", "model": "m", "github_run_id": 1, "cap_usd": 500}),
+        json!({"issue_number": 1, "label": "agent:fix", "model": "m", "github_run_id": 1}),
+        json!({"issue_number": 1, "label": "agent:fix", "model": "m", "github_run_id": 1, "github_run_attempt": 0}),
+        json!({"issue_number": 1, "label": "agent:fix", "model": "m", "github_run_id": 1, "github_run_attempt": "1"}),
+        json!({"issue_number": 1, "label": "agent:fix", "model": "m", "github_run_id": "1", "github_run_attempt": 1}),
+        json!({"issue_number": 1, "label": "agent:fix", "model": "m", "github_run_id": 0, "github_run_attempt": 1}),
+        json!({"issue_number": 0, "label": "agent:fix", "model": "m", "github_run_id": 1, "github_run_attempt": 1}),
+        json!({"issue_number": 1, "label": "", "model": "m", "github_run_id": 1, "github_run_attempt": 1}),
+        json!({"issue_number": 1, "label": "agent:opus", "model": "m", "github_run_id": 1, "github_run_attempt": 1}),
+        json!({"issue_number": 1, "label": "bug", "model": "m", "github_run_id": 1, "github_run_attempt": 1}),
+        json!({"issue_number": 1, "label": "agent:fix", "model": "m", "github_run_id": 1, "github_run_attempt": 1, "cap_usd": 500}),
     ] {
         let st = send(&t.router, areq("POST", "/api/agent/runs", LEDGER, Some(body.clone()))).await.0;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
@@ -272,7 +279,7 @@ async fn bad_run_bodies_are_400(db: PgPool) {
             "POST",
             "/api/agent/runs",
             LEDGER,
-            Some(json!({"issue_number": 1, "label": "agent:fix", "model": "m", "github_run_id": 1})),
+            Some(json!({"issue_number": 1, "label": "agent:fix", "model": "m", "github_run_id": 1, "github_run_attempt": 1})),
         ),
     )
     .await;
@@ -371,4 +378,34 @@ INFO install {}
         assert!(!s.contains(bad), "{bad} in {s}");
     }
     assert!(s.contains("<id>"), "{s}");
+}
+
+#[sqlx::test]
+async fn one_row_per_github_run_attempt(db: PgPool) {
+    let t = agent(db.clone());
+    let open = |id: i64, attempt: i32| {
+        areq(
+            "POST",
+            "/api/agent/runs",
+            LEDGER,
+            Some(json!({"issue_number": 1, "label": "agent:fix", "model": "m", "github_run_id": id,
+                        "github_run_attempt": attempt})),
+        )
+    };
+    assert_eq!(send(&t.router, open(77, 1)).await.0, StatusCode::CREATED);
+    let (st, v, _) = send(&t.router, open(77, 1)).await;
+    assert_eq!((st, v["code"].as_str()), (StatusCode::CONFLICT, Some("run_exists")));
+    // A re-run attempt gets its own row; another run is unaffected.
+    assert_eq!(send(&t.router, open(77, 2)).await.0, StatusCode::CREATED);
+    assert_eq!(send(&t.router, open(78, 1)).await.0, StatusCode::CREATED);
+    // The database itself refuses a duplicate, whoever inserts it.
+    let dup = sqlx::query(
+        "INSERT INTO agent_runs (issue_number, label, model, github_run_id, github_run_attempt) VALUES (1, 'l', 'm', 77, 1)",
+    )
+    .execute(&db)
+    .await;
+    assert!(dup.is_err());
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM agent_runs WHERE github_run_id = 77").fetch_one(&db).await.unwrap();
+    assert_eq!(rows, 2);
 }

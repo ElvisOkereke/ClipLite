@@ -11,7 +11,7 @@ use cliplite_diagnostics_api::config::{source_warning, ReaperMode};
 use cliplite_diagnostics_api::dashboard::{Dashboard, HttpGitHub};
 use cliplite_diagnostics_api::db::pool_options;
 use cliplite_diagnostics_api::github::GitHubIssues;
-use cliplite_diagnostics_api::llm_proxy::LlmProxy;
+use cliplite_diagnostics_api::llm_proxy::{self, LlmProxy};
 use cliplite_diagnostics_api::oidc::{HttpJwks, OidcPolicy, OidcVerifier};
 use cliplite_diagnostics_api::storage::S3Storage;
 use cliplite_diagnostics_api::{
@@ -40,6 +40,11 @@ async fn main() {
 async fn run(cfg: Config) -> anyhow::Result<()> {
     let db = pool_options().connect(&cfg.database_url).await.context("connect to Postgres")?;
     sqlx::migrate!("./migrations").run(&db).await.context("run migrations")?;
+    // Model calls in flight when the last instance stopped are charged their reservation.
+    let recovered = llm_proxy::recover_reservations(&db).await.context("recover agent reservations")?;
+    if recovered > 0 {
+        tracing::warn!(runs = recovered, "charged agent model reservations left by a previous instance");
+    }
     let storage =
         S3Storage::new(cfg.s3_endpoint.clone(), &cfg.s3_bucket, &cfg.s3_access_key_id, &cfg.s3_secret_access_key)?;
     let mut state = AppState::new(db, Arc::new(storage));

@@ -3,26 +3,39 @@
 //! `/api/agent/llm` is 404, with no normalisation. The caller authenticates with its run
 //! token (`Authorization: Bearer` or `x-api-key`); the gateway key never leaves the server.
 //!
-//! Metering follows the runner-side proxy it replaces (`tools/agent/proxy.mjs`):
-//! - Before forwarding, a request reserves its worst case,
+//! The caller is assumed hostile: it holds a run token and may send anything.
+//! - **Request policy.** Features whose cost the meter cannot see or bound are refused
+//!   with a 400 that names the field (see [`request_policy`]): `speed`, non-custom tools,
+//!   `mcp_servers`, document blocks, url/file sources and `file_id`, and 1-hour cache TTLs.
+//!   `anthropic-beta` values on a denylist are dropped ([`filter_betas`]). A metered request
+//!   whose model has no price is refused.
+//! - **Reservation.** Before forwarding, a metered call reserves
 //!   `(body_bytes / 4) * input_price + max_tokens * output_price` (max_tokens defaults to
-//!   32000), priced by the request's model. A request whose model has no price is refused,
-//!   so nothing is ever priced below what it costs.
-//! - It is refused (429, the Task 6 body) when the run's spend plus its in-flight reservations
-//!   plus this one would pass the run's cap, or when this month's spend plus every in-flight
-//!   reservation plus this one would pass the monthly cap.
-//! - Usage is read from the response only: the JSON `usage`, or the SSE `message_start` and
-//!   `message_delta` events (incrementally, never from content text). The response's model
-//!   is preferred for pricing, then the request's; an unknown model is priced as opus.
-//! - A call settles exactly once. A complete response costs its usage; a complete 2xx
-//!   without usage costs the reservation; a complete non-2xx without usage is free. Any
-//!   incomplete call (client gone, upstream reset, timeout) costs max(usage, reservation),
-//!   because the gateway may already have billed it. Only a failure to connect is free.
-//! - Spend is added to the run's row after every call. In-flight reservations live in
-//!   memory (one Cloud Run instance) behind one lock that also covers the admission check
-//!   and the spend write, so concurrent calls cannot both squeeze under a cap.
+//!   32000), at least [`RESERVATION_FLOOR_USD`]. The reservation is added to the run's
+//!   `reserved_usd` in the database, in a transaction that checks the caps, before anything
+//!   is forwarded; settlement moves it into `est_usd`. A crash leaves it counted, and
+//!   startup charges whatever is left ([`recover_reservations`]).
+//! - **Caps.** A call is refused (429, the Task 6 body) when the run's spend plus its
+//!   reservations plus this one would pass the run's cap, or when this month's spend plus
+//!   reservations plus this one would pass the monthly cap. A run has at most
+//!   [`MAX_IN_FLIGHT_PER_RUN`] metered calls in flight (429 beyond). A stream whose running
+//!   cost passes the run's remaining cap is cut off and charged as incomplete.
+//! - **Usage** is read from the response only: the JSON `usage`, or the SSE `message_start`
+//!   and `message_delta` events (incrementally, never from content text). The response's
+//!   model is used for pricing when it has a price; an unpriced response model costs the
+//!   higher of the request model and opus. Haiku's long-context tier applies above 100K
+//!   input + cache tokens; 1-hour cache writes cost 2x input; usage that reports a
+//!   non-standard speed or server tool use costs six times its usage (at least the
+//!   reservation).
+//! - **Settlement** happens exactly once. A complete response costs its usage; a complete
+//!   2xx without usage costs the reservation; a complete non-2xx without usage is free.
+//!   Any incomplete call (client gone, upstream reset, timeout, cut off) costs
+//!   max(usage, reservation). Only a failure to connect is free.
+//! - **Memory.** At most [`BODY_PERMITS`] request bodies are buffered at once; others wait
+//!   up to [`BODY_WAIT`] and then get 503.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,11 +44,13 @@ use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use sqlx::PgPool;
+use tokio::sync::Semaphore;
 
 use crate::auth::ClientIp;
 use crate::error::AppError;
+use crate::ratelimit::TokenBuckets;
 use crate::routes::agent::{authenticate_run, run_token};
 use crate::AppState;
 
@@ -51,6 +66,26 @@ pub const UPSTREAM_USER_AGENT: &str = "claude-cli/agent-proxy";
 pub const LLM_TIMEOUT: Duration = Duration::from_secs(900);
 /// The models every price table must have.
 pub const REQUIRED_MODELS: [&str; 3] = ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"];
+/// Every metered call reserves at least this much.
+pub const RESERVATION_FLOOR_USD: f64 = 0.50;
+/// Metered calls one run may have in flight.
+pub const MAX_IN_FLIGHT_PER_RUN: usize = 4;
+/// Request bodies buffered at once (across all runs), and how long a request waits for a slot.
+pub const BODY_PERMITS: usize = 4;
+pub const BODY_WAIT: Duration = Duration::from_secs(10);
+/// `count_tokens` calls per run per hour (60 a minute).
+pub const COUNT_TOKENS_PER_HOUR: u32 = 3600;
+/// Failed run-token authentications per client IP per hour (its own limiter, so a noisy
+/// runner cannot lock out the ledger routes).
+pub const AUTH_FAILURES_PER_HOUR: u32 = 30;
+/// `anthropic-beta` values containing any of these are dropped.
+pub const DENIED_BETAS: [&str; 7] = ["context-1m", "mcp", "advisor", "files-api", "fast", "computer", "code-execution"];
+/// Spend whose usage reports a feature the policy should have refused costs this many times
+/// its usage price.
+pub const FLAGGED_USAGE_FACTOR: f64 = 6.0;
+/// Serialises admissions (`pg_advisory_xact_lock`), so the month's total is read and
+/// reserved atomically.
+const SPEND_LOCK_KEY: i64 = 0x636c_6970_5f73_7064; // "clip_spd"
 
 /// JSON responses larger than this are passed through but not parsed for usage (a 2xx is
 /// then charged its reservation).
@@ -60,6 +95,11 @@ const MAX_SSE_LINE: usize = 1024 * 1024;
 
 pub const BUDGET_BODY: &str =
     r#"{"type":"error","error":{"type":"rate_limit_error","message":"agent run budget reached"}}"#;
+pub const CONCURRENCY_BODY: &str =
+    r#"{"type":"error","error":{"type":"rate_limit_error","message":"too many concurrent agent model calls"}}"#;
+pub const COUNT_RATE_BODY: &str =
+    r#"{"type":"error","error":{"type":"rate_limit_error","message":"too many count_tokens calls"}}"#;
+pub const BUSY_BODY: &str = r#"{"type":"error","error":{"type":"overloaded_error","message":"agent proxy busy"}}"#;
 pub const NOT_FOUND_BODY: &str = r#"{"type":"error","error":{"type":"not_found_error","message":"not found"}}"#;
 pub const TOO_LARGE_BODY: &str =
     r#"{"type":"error","error":{"type":"request_too_large","message":"request body too large"}}"#;
@@ -81,17 +121,72 @@ pub struct ModelPrice {
     pub output: f64,
     pub cache_read: f64,
     pub cache_write: f64,
+    /// Higher prices for calls whose input + cache tokens exceed `above_tokens`.
+    #[serde(default)]
+    pub long_context: Option<LongContextPrice>,
+}
+
+/// A long-context price tier (USD per million tokens).
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LongContextPrice {
+    pub above_tokens: u64,
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+}
+
+/// The four rates that apply to one call.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rates {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+}
+
+impl ModelPrice {
+    /// The rates for a call with `context_tokens` of input + cache tokens.
+    pub fn rates(&self, context_tokens: f64) -> Rates {
+        match self.long_context {
+            Some(lc) if context_tokens > lc.above_tokens as f64 => {
+                Rates { input: lc.input, output: lc.output, cache_read: lc.cache_read, cache_write: lc.cache_write }
+            }
+            _ => Rates {
+                input: self.input,
+                output: self.output,
+                cache_read: self.cache_read,
+                cache_write: self.cache_write,
+            },
+        }
+    }
 }
 
 pub type Prices = BTreeMap<String, ModelPrice>;
 
-/// The Global Constraints table (same values as `tools/agent/prices.json`).
+/// The Global Constraints table (same base values as `tools/agent/prices.json`), plus
+/// haiku-5-5's long-context tier above 100K tokens (ruling R9).
 pub fn default_prices() -> Prices {
-    let p = |input, output, cache_read, cache_write| ModelPrice { input, output, cache_read, cache_write };
+    let p = |input, output, cache_read, cache_write| ModelPrice {
+        input,
+        output,
+        cache_read,
+        cache_write,
+        long_context: None,
+    };
+    let mut haiku = p(0.10, 0.50, 0.01, 0.125);
+    haiku.long_context = Some(LongContextPrice {
+        above_tokens: 100_000,
+        input: 0.50,
+        output: 2.50,
+        cache_read: 0.05,
+        cache_write: 0.625,
+    });
     BTreeMap::from([
         ("claude-sonnet-5-5".to_string(), p(2.0, 10.0, 0.10, 2.50)),
         ("claude-opus-5-5".to_string(), p(4.0, 20.0, 0.20, 5.00)),
-        ("claude-haiku-5-5".to_string(), p(0.10, 0.50, 0.01, 0.125)),
+        ("claude-haiku-5-5".to_string(), haiku),
     ])
 }
 
@@ -109,9 +204,21 @@ pub fn validate_prices(prices: &Prices) -> Result<(), String> {
         }
     }
     for (m, p) in prices {
-        for (f, v) in
-            [("input", p.input), ("output", p.output), ("cache_read", p.cache_read), ("cache_write", p.cache_write)]
-        {
+        let mut fields = vec![
+            ("input", p.input),
+            ("output", p.output),
+            ("cache_read", p.cache_read),
+            ("cache_write", p.cache_write),
+        ];
+        if let Some(lc) = p.long_context {
+            fields.extend([
+                ("long_context.input", lc.input),
+                ("long_context.output", lc.output),
+                ("long_context.cache_read", lc.cache_read),
+                ("long_context.cache_write", lc.cache_write),
+            ]);
+        }
+        for (f, v) in fields {
             if !v.is_finite() || v < 0.0 {
                 return Err(format!("{m}.{f} must be a non-negative number"));
             }
@@ -155,60 +262,84 @@ pub struct Usage {
     pub output_tokens: u64,
     pub cache_read_input_tokens: u64,
     pub cache_creation_input_tokens: u64,
+    /// The part of `cache_creation_input_tokens` written with a 1-hour TTL.
+    pub cache_write_1h_tokens: u64,
+    /// The usage reports a non-standard speed or server tool use (features the policy
+    /// refuses); such a call is charged pessimistically.
+    pub flagged: bool,
 }
 
 /// Usage fields that were present (a `message_delta` overrides only what it carries).
 #[derive(Debug, Clone, Copy, Default)]
-struct PartialUsage([Option<u64>; 4]);
+struct PartialUsage {
+    vals: [Option<u64>; 5],
+    flagged: bool,
+}
 
 const USAGE_KEYS: [&str; 4] =
     ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"];
 
+fn count(v: Option<&Value>) -> Option<u64> {
+    v.and_then(Value::as_f64).filter(|n| n.is_finite()).map(|n| n.clamp(0.0, 1e15) as u64)
+}
+
 impl PartialUsage {
     fn pick(v: Option<&Value>) -> Self {
-        let mut out = [None; 4];
+        let mut out = PartialUsage::default();
         if let Some(o) = v.and_then(Value::as_object) {
             for (i, k) in USAGE_KEYS.iter().enumerate() {
-                out[i] = o.get(*k).and_then(Value::as_f64).filter(|n| n.is_finite()).map(|n| n.clamp(0.0, 1e15) as u64);
+                out.vals[i] = count(o.get(*k));
             }
+            out.vals[4] = count(o.get("cache_creation").and_then(|c| c.get("ephemeral_1h_input_tokens")));
+            let speed = o.get("speed").and_then(Value::as_str).is_some_and(|s| s != "standard");
+            let server_tools = o
+                .get("server_tool_use")
+                .and_then(Value::as_object)
+                .is_some_and(|t| t.values().any(|n| n.as_f64().is_some_and(|n| n > 0.0)));
+            out.flagged = speed || server_tools;
         }
-        PartialUsage(out)
+        out
     }
 
     fn merge(start: &Self, delta: &Self) -> Usage {
-        let f = |i: usize| delta.0[i].or(start.0[i]).unwrap_or(0);
+        let f = |i: usize| delta.vals[i].or(start.vals[i]).unwrap_or(0);
         Usage {
             input_tokens: f(0),
             output_tokens: f(1),
             cache_read_input_tokens: f(2),
             cache_creation_input_tokens: f(3),
+            cache_write_1h_tokens: f(4),
+            flagged: start.flagged || delta.flagged,
         }
     }
 }
 
-/// Cost of `usage` at `model`'s price (an unknown model costs as opus).
+/// Cost of `usage` at `model`'s price (an unknown model costs as opus), with the
+/// long-context tier and 1-hour cache writes at 2x input.
 pub fn cost_of(usage: &Usage, model: Option<&str>, prices: &Prices) -> f64 {
-    let p = price_of(model, prices);
-    (usage.input_tokens as f64 * p.input
-        + usage.output_tokens as f64 * p.output
-        + usage.cache_read_input_tokens as f64 * p.cache_read
-        + usage.cache_creation_input_tokens as f64 * p.cache_write)
+    let context = (usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens) as f64;
+    let r = price_of(model, prices).rates(context);
+    let one_hour = usage.cache_write_1h_tokens.min(usage.cache_creation_input_tokens) as f64;
+    (usage.input_tokens as f64 * r.input
+        + usage.output_tokens as f64 * r.output
+        + usage.cache_read_input_tokens as f64 * r.cache_read
+        + usage.cache_creation_input_tokens as f64 * r.cache_write
+        + one_hour * (2.0 * r.input - r.cache_write).max(0.0))
         / 1e6
 }
 
 /// The worst case of a request: its body as input tokens (4 bytes each) plus `max_tokens`
-/// of output.
+/// of output, at least [`RESERVATION_FLOOR_USD`].
 pub fn reservation(body_len: usize, max_tokens: f64, price: &ModelPrice) -> f64 {
-    ((body_len as f64 / 4.0) * price.input + max_tokens * price.output) / 1e6
+    let input = body_len as f64 / 4.0;
+    let r = price.rates(input);
+    ((input * r.input + max_tokens * r.output) / 1e6).max(RESERVATION_FLOOR_USD)
 }
 
 /// The request's `model` and `max_tokens` (32000 unless a positive number).
-pub fn request_params(body: &[u8]) -> (Option<String>, f64) {
-    let Ok(v) = serde_json::from_slice::<Value>(body) else {
-        return (None, DEFAULT_MAX_TOKENS);
-    };
-    let model = v.get("model").and_then(Value::as_str).map(str::to_string);
-    let max = v.get("max_tokens").and_then(Value::as_f64).filter(|n| n.is_finite() && *n > 0.0);
+pub fn request_params(body: &Value) -> (Option<String>, f64) {
+    let model = body.get("model").and_then(Value::as_str).map(str::to_string);
+    let max = body.get("max_tokens").and_then(Value::as_f64).filter(|n| n.is_finite() && *n > 0.0);
     (model, max.unwrap_or(DEFAULT_MAX_TOKENS))
 }
 
@@ -287,13 +418,19 @@ impl SseUsageParser {
         }
     }
 
-    /// The usage so far (and the response's model), or `None` if no usage event was seen.
+    /// The usage of the complete lines so far, or `None` if no usage event was seen.
+    pub fn current(&self) -> Option<(Usage, Option<String>)> {
+        self.seen.then(|| (PartialUsage::merge(&self.start, &self.delta), self.model.clone()))
+    }
+
+    /// The usage so far (a trailing unterminated line included), or `None` if no usage
+    /// event was seen.
     pub fn result(&mut self) -> Option<(Usage, Option<String>)> {
         if !self.line.is_empty() && !self.skipping {
             let line = std::mem::take(&mut self.line);
             self.line_done(&line);
         }
-        self.seen.then(|| (PartialUsage::merge(&self.start, &self.delta), self.model.clone()))
+        self.current()
     }
 }
 
@@ -310,6 +447,115 @@ pub fn usage_from_json(body: &[u8]) -> Option<(Usage, Option<String>)> {
     let usage = v.get("usage").filter(|u| u.is_object())?;
     let model = v.get("model").and_then(Value::as_str).map(str::to_string);
     Some((PartialUsage::merge(&PartialUsage::default(), &PartialUsage::pick(Some(usage))), model))
+}
+
+// ---------------------------------------------------------------------------------------
+// Request policy
+
+/// A short, log- and JSON-safe rendering of a client value.
+fn shown(v: &Value) -> String {
+    match v.as_str() {
+        Some(s) => s.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')).take(64).collect(),
+        None => "non-string".into(),
+    }
+}
+
+fn one_hour_ttl(block: &Value) -> bool {
+    block.get("cache_control").and_then(|c| c.get("ttl")).and_then(Value::as_str) == Some("1h")
+}
+
+/// Content blocks (`messages[i].content`, `system`, nested `tool_result` content).
+fn check_blocks(blocks: &[Value], path: &str) -> Result<(), String> {
+    for (j, b) in blocks.iter().enumerate() {
+        let p = format!("{path}[{j}]");
+        if b.get("type").and_then(Value::as_str) == Some("document") {
+            return Err(format!("{p}.type=document"));
+        }
+        if let Some(src) = b.get("source") {
+            if let Some(t) = src.get("type").filter(|t| matches!(t.as_str(), Some("url" | "file"))) {
+                return Err(format!("{p}.source.type={}", shown(t)));
+            }
+            if src.get("file_id").is_some() {
+                return Err(format!("{p}.source.file_id"));
+            }
+        }
+        if b.get("file_id").is_some() {
+            return Err(format!("{p}.file_id"));
+        }
+        if one_hour_ttl(b) {
+            return Err(format!("{p}.cache_control.ttl=1h"));
+        }
+        if let Some(inner) = b.get("content").and_then(Value::as_array) {
+            check_blocks(inner, &format!("{p}.content"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Ruling R9: refuses what the meter cannot price or bound. `Err` names the field.
+pub fn request_policy(body: &Value) -> Result<(), String> {
+    let Some(o) = body.as_object() else { return Ok(()) };
+    for k in ["speed", "mcp_servers"] {
+        if o.contains_key(k) {
+            return Err(k.to_string());
+        }
+    }
+    if one_hour_ttl(body) {
+        return Err("cache_control.ttl=1h".into());
+    }
+    if let Some(tools) = o.get("tools").and_then(Value::as_array) {
+        for (i, t) in tools.iter().enumerate() {
+            if let Some(ty) = t.get("type").filter(|ty| ty.as_str() != Some("custom")) {
+                return Err(format!("tools[{i}].type={}", shown(ty)));
+            }
+            if one_hour_ttl(t) {
+                return Err(format!("tools[{i}].cache_control.ttl=1h"));
+            }
+        }
+    }
+    if let Some(system) = o.get("system").and_then(Value::as_array) {
+        check_blocks(system, "system")?;
+    }
+    if let Some(messages) = o.get("messages").and_then(Value::as_array) {
+        for (i, m) in messages.iter().enumerate() {
+            if let Some(content) = m.get("content").and_then(Value::as_array) {
+                check_blocks(content, &format!("messages[{i}].content"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn policy_error(field: &str) -> Response {
+    let body = json!({ "type": "error", "error": {
+        "type": "invalid_request_error",
+        "message": format!("the agent proxy does not allow {field}"),
+    }});
+    (StatusCode::BAD_REQUEST, [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))], body.to_string())
+        .into_response()
+}
+
+/// The `anthropic-beta` values to forward: every comma-separated value of every header,
+/// minus those containing a [`DENIED_BETAS`] substring. `None` when nothing is left.
+pub fn filter_betas<'a>(values: impl Iterator<Item = &'a HeaderValue>) -> Option<HeaderValue> {
+    let mut kept: Vec<String> = Vec::new();
+    for v in values {
+        let Ok(s) = v.to_str() else { continue };
+        for beta in s.split(',').map(str::trim).filter(|b| !b.is_empty()) {
+            let lower = beta.to_ascii_lowercase();
+            if DENIED_BETAS.iter().any(|d| lower.contains(d)) {
+                let name = shown(&serde_json::Value::String(beta.to_string()));
+                tracing::info!("llm proxy: dropped anthropic-beta {name:?}");
+            } else {
+                kept.push(beta.to_string());
+            }
+        }
+    }
+    if kept.is_empty() {
+        None
+    } else {
+        HeaderValue::from_str(&kept.join(",")).ok()
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -351,114 +597,171 @@ impl LlmProxy {
     }
 }
 
-#[derive(Default)]
-struct MeterState {
-    /// In-flight reservations per run.
-    reserved: HashMap<i64, f64>,
-    /// Charges whose database write failed, still counted against the caps.
-    unpersisted: HashMap<i64, f64>,
-    in_flight: usize,
+/// Per-instance limits around the database-backed spend: in-flight calls per run, buffered
+/// bodies, and two rate limits.
+pub struct Meter {
+    slots: std::sync::Mutex<HashMap<i64, usize>>,
+    /// Admitted metered calls whose settlement has not been written yet.
+    pending: AtomicUsize,
+    bodies: Arc<Semaphore>,
+    body_wait: Duration,
+    count_tokens: TokenBuckets<i64>,
+    auth_failures: TokenBuckets<String>,
 }
 
-/// In-flight reservations, shared by every request of this instance.
-#[derive(Default)]
-pub struct Meter {
-    state: tokio::sync::Mutex<MeterState>,
+impl Default for Meter {
+    fn default() -> Self {
+        Meter::with_limits(BODY_PERMITS, BODY_WAIT)
+    }
+}
+
+/// One of a run's [`MAX_IN_FLIGHT_PER_RUN`] slots, released on drop.
+struct RunSlot {
+    meter: Arc<Meter>,
+    run_id: i64,
+}
+
+impl Drop for RunSlot {
+    fn drop(&mut self) {
+        let mut slots = self.meter.slots.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(n) = slots.get_mut(&self.run_id) {
+            *n -= 1;
+            if *n == 0 {
+                slots.remove(&self.run_id);
+            }
+        }
+    }
 }
 
 enum Admission {
-    Admitted,
+    /// Reserved; `remaining` is what the run had left before this call's reservation.
+    Admitted {
+        remaining: f64,
+    },
     OverBudget,
     /// The run finished or its token expired since authentication.
     Closed,
 }
 
 impl Meter {
-    /// Metered calls not yet settled (settlement finishes on a spawned task).
+    /// A meter with `body_permits` buffered bodies, each request waiting up to `body_wait`.
+    pub fn with_limits(body_permits: usize, body_wait: Duration) -> Self {
+        Meter {
+            slots: Default::default(),
+            pending: AtomicUsize::new(0),
+            bodies: Arc::new(Semaphore::new(body_permits)),
+            body_wait,
+            count_tokens: TokenBuckets::new(COUNT_TOKENS_PER_HOUR),
+            auth_failures: TokenBuckets::new(AUTH_FAILURES_PER_HOUR),
+        }
+    }
+
+    /// Metered calls admitted but not yet settled in the database.
     pub async fn in_flight(&self) -> usize {
-        self.state.lock().await.in_flight
+        self.pending.load(Ordering::SeqCst)
     }
 
-    /// Checks both caps and, if the call fits, reserves `reservation` for it (a metered call
-    /// is then in flight until settled). Holds the lock across the read, so admissions are
-    /// serialised with each other and with settlements.
-    async fn admit(
-        &self,
-        db: &PgPool,
-        run_id: i64,
-        reservation: f64,
-        monthly_cap: f64,
-        metered: bool,
-    ) -> Result<Admission, sqlx::Error> {
-        let mut st = self.state.lock().await;
-        let row: Option<(f64, Option<f64>, bool, f64)> = sqlx::query_as(
-            "SELECT COALESCE(r.est_usd, 0)::float8, r.cap_usd::float8,
-                    r.finished_at IS NULL AND r.token_expires_at > now(),
-                    (SELECT COALESCE(SUM(est_usd), 0)::float8 FROM agent_runs
-                     WHERE started_at >= date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
-             FROM agent_runs r WHERE r.id = $1",
-        )
-        .bind(run_id)
-        .fetch_optional(db)
-        .await?;
-        let Some((run_spent, cap, live, month_spent)) = row else { return Ok(Admission::Closed) };
-        if !live {
-            return Ok(Admission::Closed);
+    fn take_slot(self: &Arc<Self>, run_id: i64) -> Option<RunSlot> {
+        let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+        let n = slots.entry(run_id).or_insert(0);
+        if *n >= MAX_IN_FLIGHT_PER_RUN {
+            return None;
         }
-        let Some(cap) = cap else { return Ok(Admission::OverBudget) };
-        let run_spent = run_spent + st.unpersisted.get(&run_id).copied().unwrap_or(0.0);
-        let run_reserved = st.reserved.get(&run_id).copied().unwrap_or(0.0);
-        let month = month_spent + st.unpersisted.values().sum::<f64>();
-        let all_reserved: f64 = st.reserved.values().sum();
-        if run_spent >= cap
-            || run_spent + run_reserved + reservation > cap
-            || month >= monthly_cap
-            || month + all_reserved + reservation > monthly_cap
-        {
-            return Ok(Admission::OverBudget);
-        }
-        if metered {
-            *st.reserved.entry(run_id).or_default() += reservation;
-            st.in_flight += 1;
-        }
-        Ok(Admission::Admitted)
+        *n += 1;
+        Some(RunSlot { meter: self.clone(), run_id })
     }
+}
 
-    /// Writes a charge (if any) and then releases the reservation, under the lock.
-    async fn persist(&self, db: PgPool, run_id: i64, reservation: f64, charge: Option<(f64, Usage)>) {
-        let mut st = self.state.lock().await;
-        if let Some((cost, u)) = charge {
-            let n = |v: u64| v.min(i64::MAX as u64) as i64;
-            let r = sqlx::query(
-                "UPDATE agent_runs SET est_usd = COALESCE(est_usd, 0) + $2::float8::numeric,
-                        input_tokens = COALESCE(input_tokens, 0) + $3,
-                        output_tokens = COALESCE(output_tokens, 0) + $4,
-                        cache_read_tokens = COALESCE(cache_read_tokens, 0) + $5,
-                        cache_write_tokens = COALESCE(cache_write_tokens, 0) + $6,
+/// Checks both caps against the persisted spend and reservations and, if the call fits,
+/// adds `reservation` to the run's `reserved_usd`, all in one transaction under a global
+/// advisory lock (so concurrent admissions see each other).
+async fn admit(db: &PgPool, run_id: i64, reservation: f64, monthly_cap: f64) -> Result<Admission, sqlx::Error> {
+    let mut tx = db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(SPEND_LOCK_KEY).execute(&mut *tx).await?;
+    let row: Option<(f64, f64, Option<f64>, bool)> = sqlx::query_as(
+        "SELECT COALESCE(est_usd, 0)::float8, reserved_usd::float8, cap_usd::float8,
+                finished_at IS NULL AND token_expires_at > now()
+         FROM agent_runs WHERE id = $1 FOR UPDATE",
+    )
+    .bind(run_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((spent, reserved, cap, live)) = row else { return Ok(Admission::Closed) };
+    if !live {
+        return Ok(Admission::Closed);
+    }
+    let Some(cap) = cap else { return Ok(Admission::OverBudget) };
+    let month: f64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(COALESCE(est_usd, 0) + reserved_usd), 0)::float8 FROM agent_runs
+         WHERE started_at >= date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let used = spent + reserved;
+    if spent >= cap || used + reservation > cap || month >= monthly_cap || month + reservation > monthly_cap {
+        return Ok(Admission::OverBudget);
+    }
+    if reservation > 0.0 {
+        sqlx::query("UPDATE agent_runs SET reserved_usd = reserved_usd + $2::float8::numeric WHERE id = $1")
+            .bind(run_id)
+            .bind(reservation)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(Admission::Admitted { remaining: cap - used })
+}
+
+/// Releases a reservation and records a charge (if any) in one statement. On failure the
+/// reservation stays in the database: still counted, and charged at the next startup.
+async fn persist(meter: Arc<Meter>, db: PgPool, run_id: i64, reservation: f64, charge: Option<(f64, Usage)>) {
+    let n = |v: u64| v.min(i64::MAX as u64) as i64;
+    let r =
+        match charge {
+            Some((cost, u)) => {
+                sqlx::query(
+                    "UPDATE agent_runs SET reserved_usd = GREATEST(reserved_usd - $2::float8::numeric, 0),
+                        est_usd = COALESCE(est_usd, 0) + $3::float8::numeric,
+                        input_tokens = COALESCE(input_tokens, 0) + $4,
+                        output_tokens = COALESCE(output_tokens, 0) + $5,
+                        cache_read_tokens = COALESCE(cache_read_tokens, 0) + $6,
+                        cache_write_tokens = COALESCE(cache_write_tokens, 0) + $7,
                         llm_requests = llm_requests + 1
                  WHERE id = $1",
+                )
+                .bind(run_id)
+                .bind(reservation)
+                .bind(cost)
+                .bind(n(u.input_tokens))
+                .bind(n(u.output_tokens))
+                .bind(n(u.cache_read_input_tokens))
+                .bind(n(u.cache_creation_input_tokens))
+                .execute(&db)
+                .await
+            }
+            None => sqlx::query(
+                "UPDATE agent_runs SET reserved_usd = GREATEST(reserved_usd - $2::float8::numeric, 0) WHERE id = $1",
             )
             .bind(run_id)
-            .bind(cost)
-            .bind(n(u.input_tokens))
-            .bind(n(u.output_tokens))
-            .bind(n(u.cache_read_input_tokens))
-            .bind(n(u.cache_creation_input_tokens))
+            .bind(reservation)
             .execute(&db)
-            .await;
-            if let Err(e) = r {
-                tracing::error!(run_id, "llm proxy: could not record spend, keeping it in memory: {e}");
-                *st.unpersisted.entry(run_id).or_default() += cost;
-            }
-        }
-        if let Some(r) = st.reserved.get_mut(&run_id) {
-            *r -= reservation;
-            if *r <= 1e-12 {
-                st.reserved.remove(&run_id);
-            }
-        }
-        st.in_flight = st.in_flight.saturating_sub(1);
+            .await,
+        };
+    if let Err(e) = r {
+        tracing::error!(run_id, "llm proxy: could not settle a call; its reservation stays counted: {e}");
     }
+    meter.pending.fetch_sub(1, Ordering::SeqCst);
+}
+
+/// Startup: a reservation left by a crash (or a failed settlement) is charged as spend.
+/// Returns the number of runs charged.
+pub async fn recover_reservations(db: &PgPool) -> Result<u64, sqlx::Error> {
+    let r = sqlx::query(
+        "UPDATE agent_runs SET est_usd = COALESCE(est_usd, 0) + reserved_usd, reserved_usd = 0 WHERE reserved_usd > 0",
+    )
+    .execute(db)
+    .await?;
+    Ok(r.rows_affected())
 }
 
 /// How a call ended.
@@ -485,10 +788,13 @@ struct Metered {
     proxy: Arc<LlmProxy>,
     run_id: i64,
     reservation: f64,
+    /// The run's cap minus its spend and other reservations, at admission.
+    remaining: f64,
     request_model: Option<String>,
     observer: Observer,
     status_ok: bool,
     settled: bool,
+    _slot: RunSlot,
 }
 
 impl Metered {
@@ -498,10 +804,17 @@ impl Metered {
             if sse { Observer::Sse(Box::default()) } else { Observer::Json { buf: Vec::new(), overflow: false } };
     }
 
-    fn observe(&mut self, chunk: &[u8]) {
+    /// Feeds a response chunk; `true` when the running cost has passed what the run has left.
+    fn observe(&mut self, chunk: &[u8]) -> bool {
         match &mut self.observer {
-            Observer::None => {}
-            Observer::Sse(p) => p.push(chunk),
+            Observer::None => false,
+            Observer::Sse(p) => {
+                p.push(chunk);
+                match p.current() {
+                    Some((u, m)) => self.usage_cost(&u, m.as_deref()) > self.remaining,
+                    None => false,
+                }
+            }
             Observer::Json { buf, overflow } => {
                 if !*overflow {
                     if buf.len() + chunk.len() > MAX_JSON_USAGE_BYTES {
@@ -511,6 +824,7 @@ impl Metered {
                         buf.extend_from_slice(chunk);
                     }
                 }
+                false
             }
         }
     }
@@ -529,6 +843,18 @@ impl Metered {
         }
     }
 
+    /// The response's model when it has a price; for an unpriced one, the higher of the
+    /// request model and the fallback; without one, the request model.
+    fn usage_cost(&self, u: &Usage, response_model: Option<&str>) -> f64 {
+        let prices = &self.proxy.prices;
+        let by_request = cost_of(u, self.request_model.as_deref(), prices);
+        match response_model.filter(|m| !m.is_empty()) {
+            Some(m) if resolve_model(m, prices).is_some() => cost_of(u, Some(m), prices),
+            Some(_) => by_request.max(cost_of(u, None, prices)),
+            None => by_request,
+        }
+    }
+
     fn settle(&mut self, outcome: Outcome) {
         if std::mem::replace(&mut self.settled, true) {
             return;
@@ -537,14 +863,18 @@ impl Metered {
             Outcome::Free => None,
             _ => self.usage(),
         };
-        let prices = &self.proxy.prices;
-        // The response's model when it names a priced one, else the request's.
-        let model = usage
-            .as_ref()
-            .and_then(|(_, m)| m.as_deref())
-            .filter(|m| resolve_model(m, prices).is_some())
-            .or(self.request_model.as_deref());
-        let actual = usage.as_ref().map(|(u, _)| cost_of(u, model, prices));
+        let actual = usage.as_ref().map(|(u, m)| {
+            let c = self.usage_cost(u, m.as_deref());
+            if u.flagged {
+                tracing::warn!(
+                    run_id = self.run_id,
+                    "llm proxy: usage reports a refused feature; charged {FLAGGED_USAGE_FACTOR}x"
+                );
+                (c * FLAGGED_USAGE_FACTOR).max(self.reservation)
+            } else {
+                c
+            }
+        });
         let cost = match outcome {
             Outcome::Free => None,
             Outcome::Incomplete => Some(actual.unwrap_or(0.0).max(self.reservation)),
@@ -559,8 +889,9 @@ impl Metered {
             (self.state.meter.clone(), self.state.db.clone(), self.run_id, self.reservation);
         match tokio::runtime::Handle::try_current() {
             Ok(h) => {
-                h.spawn(async move { meter.persist(db, run_id, reservation, charge).await });
+                h.spawn(persist(meter, db, run_id, reservation, charge));
             }
+            // The reservation stays in the database and is charged at the next startup.
             Err(_) => tracing::error!(run_id, "llm proxy: no runtime to settle a call on"),
         }
     }
@@ -597,11 +928,14 @@ pub async fn count_tokens(state: State<AppState>, ip: ClientIp, headers: HeaderM
     proxy(state, ip, headers, uri, body, "/v1/messages/count_tokens", false).await
 }
 
-/// Request headers passed to the gateway; everything else (the run token included) stays.
-const FORWARDED: [&str; 3] = ["anthropic-version", "anthropic-beta", "content-type"];
-/// Response headers not passed back.
-const DROPPED: [&str; 7] =
-    ["connection", "keep-alive", "proxy-connection", "upgrade", "transfer-encoding", "content-length", "set-cookie"];
+/// Request headers passed to the gateway (`anthropic-beta` after [`filter_betas`]);
+/// everything else, the run token included, stays here.
+const FORWARDED: [&str; 2] = ["anthropic-version", "content-type"];
+
+/// Response headers passed back to the caller.
+fn passed_back(name: &str) -> bool {
+    matches!(name, "content-type" | "request-id" | "retry-after" | "x-should-retry") || name.starts_with("anthropic-")
+}
 
 async fn proxy(
     State(state): State<AppState>,
@@ -613,8 +947,8 @@ async fn proxy(
     metered: bool,
 ) -> Response {
     let Some(proxy) = state.llm.clone() else { return json(StatusCode::NOT_FOUND, NOT_FOUND_BODY) };
-    // Authentication before the body is read. Failures count against the per-IP limit
-    // (successes do not: one run makes hundreds of calls).
+    // Authentication before the body is read. Failures count against their own per-IP
+    // limit (successes do not: one run makes hundreds of calls).
     let auth = match run_token(&headers) {
         Some(_) => match authenticate_run(&state, &headers).await {
             Ok(a) => a,
@@ -623,48 +957,76 @@ async fn proxy(
         None => None,
     };
     let Some(run) = auth else {
-        if let Err(retry) = state.limiter.per_ip_agent.check(&ip) {
+        if let Err(retry) = state.meter.auth_failures.check(&ip) {
             return AppError::rate_limited(retry).into_response();
         }
         return json(StatusCode::UNAUTHORIZED, AUTH_BODY);
+    };
+    let slot = if metered {
+        match state.meter.take_slot(run.id) {
+            Some(s) => Some(s),
+            None => return json(StatusCode::TOO_MANY_REQUESTS, CONCURRENCY_BODY),
+        }
+    } else {
+        if state.meter.count_tokens.check(&run.id).is_err() {
+            return json(StatusCode::TOO_MANY_REQUESTS, COUNT_RATE_BODY);
+        }
+        None
     };
     let declared =
         headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
     if declared.is_some_and(|n| n > MAX_BODY_BYTES as u64) {
         return too_large();
     }
+    // Bounded memory: a slot to buffer the body in, held until the gateway has it.
+    let permit = match tokio::time::timeout(state.meter.body_wait, state.meter.bodies.clone().acquire_owned()).await {
+        Ok(Ok(p)) => p,
+        _ => return json(StatusCode::SERVICE_UNAVAILABLE, BUSY_BODY),
+    };
     let Ok(body) = axum::body::to_bytes(body, MAX_BODY_BYTES).await else { return too_large() };
 
-    let (request_model, reserve) = if metered {
-        let (model, max_tokens) = request_params(&body);
-        let Some(key) = model.as_deref().and_then(|m| resolve_model(m, &proxy.prices)) else {
-            return json(StatusCode::BAD_REQUEST, BAD_MODEL_BODY);
-        };
-        let r = reservation(body.len(), max_tokens, &proxy.prices[key]);
-        (Some(key.to_string()), r)
-    } else {
-        (None, 0.0)
+    let (request_model, reserve) = match slot.as_ref() {
+        Some(_) => {
+            let Ok(parsed) = serde_json::from_slice::<Value>(&body) else {
+                return json(StatusCode::BAD_REQUEST, BAD_MODEL_BODY);
+            };
+            if let Err(field) = request_policy(&parsed) {
+                tracing::info!(run_id = run.id, "llm proxy: refused request field {field}");
+                return policy_error(&field);
+            }
+            let (model, max_tokens) = request_params(&parsed);
+            let Some(key) = model.as_deref().and_then(|m| resolve_model(m, &proxy.prices)) else {
+                return json(StatusCode::BAD_REQUEST, BAD_MODEL_BODY);
+            };
+            (Some(key.to_string()), round_up(reservation(body.len(), max_tokens, &proxy.prices[key])))
+        }
+        None => (None, 0.0),
     };
-    match state.meter.admit(&state.db, run.id, reserve, state.agent_monthly_cap_usd, metered).await {
-        Ok(Admission::Admitted) => {}
+    let remaining = match admit(&state.db, run.id, reserve, state.agent_monthly_cap_usd).await {
+        Ok(Admission::Admitted { remaining }) => remaining,
         Ok(Admission::OverBudget) => return json(StatusCode::TOO_MANY_REQUESTS, BUDGET_BODY),
         Ok(Admission::Closed) => return json(StatusCode::UNAUTHORIZED, AUTH_BODY),
         Err(e) => {
             tracing::error!("llm proxy: admission failed: {e}");
             return json(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_BODY);
         }
-    }
+    };
     // From here a metered call is reserved; dropping `meter` (the client leaving while we
     // wait for the gateway) settles it as incomplete.
-    let mut meter = metered.then(|| Metered {
-        state: state.clone(),
-        proxy: proxy.clone(),
-        run_id: run.id,
-        reservation: reserve,
-        request_model,
-        observer: Observer::None,
-        status_ok: false,
-        settled: false,
+    let mut meter = slot.map(|slot| {
+        state.meter.pending.fetch_add(1, Ordering::SeqCst);
+        Metered {
+            state: state.clone(),
+            proxy: proxy.clone(),
+            run_id: run.id,
+            reservation: reserve,
+            remaining,
+            request_model,
+            observer: Observer::None,
+            status_ok: false,
+            settled: false,
+            _slot: slot,
+        }
     });
 
     let mut url = format!("{}{}", proxy.base, path);
@@ -683,7 +1045,12 @@ async fn proxy(
             req = req.header(name, v.clone());
         }
     }
-    let upstream = match req.body(body).send().await {
+    if let Some(betas) = filter_betas(headers.get_all("anthropic-beta").iter()) {
+        req = req.header("anthropic-beta", betas);
+    }
+    let sent = req.body(body).send().await;
+    drop(permit);
+    let upstream = match sent {
         Ok(r) => r,
         Err(e) => {
             // Free only if the connection was never made (nothing was sent).
@@ -706,7 +1073,7 @@ async fn proxy(
     }
     let mut out = Response::builder().status(status);
     for (k, v) in upstream.headers() {
-        if !DROPPED.contains(&k.as_str()) {
+        if passed_back(k.as_str()) {
             out = out.header(k, v);
         }
     }
@@ -715,7 +1082,11 @@ async fn proxy(
         match upstream.chunk().await {
             Ok(Some(chunk)) => {
                 if let Some(m) = meter.as_mut() {
-                    m.observe(&chunk);
+                    if m.observe(&chunk) {
+                        m.settle(Outcome::Incomplete);
+                        tracing::warn!(run_id = m.run_id, "llm proxy: stream cut off at the run's cap");
+                        return Some((Err(std::io::Error::other("agent run budget reached")), None));
+                    }
                 }
                 Some((Ok::<Bytes, std::io::Error>(chunk), Some((upstream, meter))))
             }
@@ -763,7 +1134,13 @@ mod tests {
     );
 
     fn u(i: u64, o: u64, r: u64, w: u64) -> Usage {
-        Usage { input_tokens: i, output_tokens: o, cache_read_input_tokens: r, cache_creation_input_tokens: w }
+        Usage {
+            input_tokens: i,
+            output_tokens: o,
+            cache_read_input_tokens: r,
+            cache_creation_input_tokens: w,
+            ..Default::default()
+        }
     }
 
     fn near(a: f64, b: f64) -> bool {
@@ -773,7 +1150,10 @@ mod tests {
     #[test]
     fn default_prices_match_prices_json() {
         let file: Prices = serde_json::from_str(include_str!("../../../tools/agent/prices.json")).unwrap();
-        assert_eq!(default_prices(), file);
+        let mut ours = default_prices();
+        // The long-context tier is the server's addition (ruling R9).
+        ours.get_mut("claude-haiku-5-5").unwrap().long_context = None;
+        assert_eq!(ours, file);
     }
 
     #[test]
@@ -783,8 +1163,31 @@ mod tests {
         assert!(near(cost_of(&u(0, 0, 1_000_000, 1_000_000), Some("claude-sonnet-5-5"), &p), 2.6));
         assert!(near(cost_of(&u(1_000_000, 0, 0, 0), Some("mystery"), &p), 4.0), "unknown is opus");
         assert!(near(cost_of(&u(1_000_000, 0, 0, 0), None, &p), 4.0));
-        assert!(near(cost_of(&u(1_000_000, 0, 0, 0), Some("claude-haiku-5-5@default"), &p), 0.1));
         assert!(near(cost_of(&u(1_000_000, 0, 0, 0), Some("claude-sonnet-5-5-20261201"), &p), 2.0));
+    }
+
+    #[test]
+    fn haiku_has_a_long_context_tier_above_100k() {
+        let p = default_prices();
+        let h = Some("claude-haiku-5-5");
+        // At 100K exactly: base rates.
+        assert!(near(cost_of(&u(100_000, 1_000, 0, 0), h, &p), (100_000.0 * 0.10 + 1_000.0 * 0.50) / 1e6));
+        // Above (input + cache tokens): every rate is the tier's.
+        assert!(near(
+            cost_of(&u(60_000, 1_000, 30_000, 20_000), h, &p),
+            (60_000.0 * 0.5 + 1_000.0 * 2.5 + 30_000.0 * 0.05 + 20_000.0 * 0.625) / 1e6
+        ));
+        assert!(near(cost_of(&u(1_000_000, 0, 0, 0), Some("claude-haiku-5-5@default"), &p), 0.5));
+        // Other models have no tier.
+        assert!(near(cost_of(&u(1_000_000, 0, 0, 0), Some("claude-sonnet-5-5"), &p), 2.0));
+    }
+
+    #[test]
+    fn one_hour_cache_writes_cost_twice_input() {
+        let p = default_prices();
+        let mut x = u(0, 0, 0, 1_000_000);
+        x.cache_write_1h_tokens = 1_000_000;
+        assert!(near(cost_of(&x, Some("claude-sonnet-5-5"), &p), 4.0));
     }
 
     #[test]
@@ -800,16 +1203,100 @@ mod tests {
     }
 
     #[test]
-    fn reservations() {
+    fn reservations_have_a_floor() {
         let p = default_prices();
-        let body = br#"{"model":"claude-sonnet-5-5","max_tokens":1000}"#;
-        let (m, max) = request_params(body);
-        assert_eq!((m.as_deref(), max), (Some("claude-sonnet-5-5"), 1000.0));
-        let r = reservation(body.len(), max, &p["claude-sonnet-5-5"]);
-        assert!(near(r, ((body.len() as f64 / 4.0) * 2.0 + 10_000.0) / 1e6));
-        for b in [&b"{}"[..], br#"{"max_tokens":"9"}"#, br#"{"max_tokens":-1}"#, br#"{"max_tokens":0}"#, b"junk"] {
-            assert_eq!(request_params(b).1, 32000.0, "{}", String::from_utf8_lossy(b));
+        let body: Value = serde_json::from_str(r#"{"model":"claude-sonnet-5-5","max_tokens":100000}"#).unwrap();
+        let (m, max) = request_params(&body);
+        assert_eq!((m.as_deref(), max), (Some("claude-sonnet-5-5"), 100000.0));
+        let r = reservation(4000, max, &p["claude-sonnet-5-5"]);
+        assert!(near(r, (1000.0 * 2.0 + 100_000.0 * 10.0) / 1e6));
+        assert_eq!(reservation(40, 1.0, &p["claude-haiku-5-5"]), RESERVATION_FLOOR_USD);
+        // A haiku body over 400 KB (100K tokens) reserves at the long-context tier.
+        let big = reservation(800_000, 400_000.0, &p["claude-haiku-5-5"]);
+        assert!(near(big, (200_000.0 * 0.5 + 400_000.0 * 2.5) / 1e6), "{big}");
+        for b in [json!({}), json!({"max_tokens": "9"}), json!({"max_tokens": -1}), json!({"max_tokens": 0}), json!(5)]
+        {
+            assert_eq!(request_params(&b).1, 32000.0, "{b}");
         }
+    }
+
+    #[test]
+    fn the_request_policy_names_what_it_refuses() {
+        let ok = json!({"model": "m", "max_tokens": 10,
+            "system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral"}}],
+            "tools": [{"name": "Bash", "input_schema": {"type": "object"}}, {"type": "custom", "name": "x"}],
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "hi", "cache_control": {"type": "ephemeral", "ttl": "5m"}},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}},
+                {"type": "tool_result", "tool_use_id": "t", "content": [{"type": "text", "text": "ok"}]}
+            ]}, {"role": "assistant", "content": "plain"}]});
+        assert_eq!(request_policy(&ok), Ok(()));
+        let cases: [(Value, &str); 12] = [
+            (json!({"speed": "fast"}), "speed"),
+            (json!({"speed": "standard"}), "speed"),
+            (json!({"mcp_servers": []}), "mcp_servers"),
+            (
+                json!({"tools": [{"type": "web_search_20250305", "name": "web_search"}]}),
+                "tools[0].type=web_search_20250305",
+            ),
+            (json!({"tools": [{"name": "a"}, {"type": "computer_20250124"}]}), "tools[1].type=computer_20250124"),
+            (json!({"tools": [{"name": "a", "cache_control": {"ttl": "1h"}}]}), "tools[0].cache_control.ttl=1h"),
+            (json!({"cache_control": {"type": "ephemeral", "ttl": "1h"}}), "cache_control.ttl=1h"),
+            (
+                json!({"messages": [{"content": [{"type": "document", "source": {"type": "base64"}}]}]}),
+                "messages[0].content[0].type=document",
+            ),
+            (
+                json!({"messages": [{"content": [{"type": "image", "source": {"type": "url", "url": "x"}}]}]}),
+                "messages[0].content[0].source.type=url",
+            ),
+            (
+                json!({"messages": [{"content": [{"type": "image", "source": {"type": "file", "file_id": "f"}}]}]}),
+                "messages[0].content[0].source.type=file",
+            ),
+            (
+                json!({"messages": [{}, {"content": [{"type": "tool_result", "content": [{"type": "text", "file_id": "f"}]}]}]}),
+                "messages[1].content[0].content[0].file_id",
+            ),
+            (
+                json!({"system": [{"type": "text", "text": "s", "cache_control": {"ttl": "1h"}}]}),
+                "system[0].cache_control.ttl=1h",
+            ),
+        ];
+        for (body, field) in cases {
+            assert_eq!(request_policy(&body), Err(field.to_string()), "{body}");
+        }
+        let img_file_id =
+            json!({"messages": [{"content": [{"type": "image", "source": {"type": "base64", "file_id": "f"}}]}]});
+        assert_eq!(request_policy(&img_file_id), Err("messages[0].content[0].source.file_id".into()));
+        // Odd values are rendered safely.
+        let odd = json!({"tools": [{"type": "x\"}<script>"}]});
+        assert_eq!(request_policy(&odd), Err("tools[0].type=xscript".into()));
+    }
+
+    #[test]
+    fn betas_on_the_denylist_are_dropped() {
+        let hv = |s: &'static str| HeaderValue::from_static(s);
+        let kept = filter_betas(
+            [
+                hv("claude-code-20250219, context-1m-2025-08-07"),
+                hv("interleaved-thinking-2025-05-14,MCP-client-2025-04-04"),
+            ]
+            .iter(),
+        );
+        assert_eq!(kept.unwrap(), "claude-code-20250219,interleaved-thinking-2025-05-14");
+        for denied in [
+            "context-1m-2025-08-07",
+            "mcp-client-2025-11-20",
+            "advisor-tool-2026-03-01",
+            "files-api-2025-04-14",
+            "fast-mode-2026-02-01",
+            "computer-use-2025-01-24",
+            "code-execution-2025-08-25",
+        ] {
+            assert_eq!(filter_betas([HeaderValue::from_static(denied)].iter()), None, "{denied}");
+        }
+        assert_eq!(filter_betas(std::iter::empty()), None);
     }
 
     #[test]
@@ -820,6 +1307,24 @@ mod tests {
             r#""usage":{"input_tokens":400,"output_tokens":54,"cache_read_input_tokens":0}"#,
         );
         assert_eq!(usage_from_sse(t.as_bytes()), Some(u(400, 54, 0, 10)));
+    }
+
+    #[test]
+    fn usage_flags_refused_features_and_reads_one_hour_writes() {
+        let fast = SSE.replace(r#""speed":"standard""#, r#""speed":"fast""#);
+        assert!(usage_from_sse(fast.as_bytes()).unwrap().flagged);
+        assert!(!usage_from_sse(SSE.as_bytes()).unwrap().flagged);
+        let (x, _) =
+            usage_from_json(br#"{"usage":{"input_tokens":1,"server_tool_use":{"web_search_requests":2}}}"#).unwrap();
+        assert!(x.flagged);
+        let (x, _) =
+            usage_from_json(br#"{"usage":{"input_tokens":1,"server_tool_use":{"web_search_requests":0}}}"#).unwrap();
+        assert!(!x.flagged);
+        let (x, _) = usage_from_json(
+            br#"{"usage":{"cache_creation_input_tokens":30,"cache_creation":{"ephemeral_1h_input_tokens":20}}}"#,
+        )
+        .unwrap();
+        assert_eq!((x.cache_creation_input_tokens, x.cache_write_1h_tokens), (30, 20));
     }
 
     #[test]
@@ -874,13 +1379,20 @@ mod tests {
     #[test]
     fn price_tables_are_validated() {
         let ok = include_str!("../../../tools/agent/prices.json");
-        assert_eq!(parse_prices(ok).unwrap(), default_prices());
+        let parsed = parse_prices(ok).unwrap();
+        assert_eq!(parsed["claude-sonnet-5-5"], default_prices()["claude-sonnet-5-5"]);
         let missing = r#"{"claude-sonnet-5-5":{"input":2,"output":10,"cache_read":0.1,"cache_write":2.5}}"#;
         assert!(parse_prices(missing).unwrap_err().contains("claude-opus-5-5"));
         let negative = ok.replace(r#""input": 4,"#, r#""input": -4,"#);
         assert!(parse_prices(&negative).is_err());
         assert!(parse_prices("[]").is_err());
         assert!(parse_prices(&ok.replace("cache_write", "cache_writes")).is_err());
+        let tier = ok.replace(
+            r#""cache_write": 0.125 }"#,
+            r#""cache_write": 0.125, "long_context": {"above_tokens": 100000, "input": 0.5, "output": 2.5, "cache_read": 0.05, "cache_write": 0.625} }"#,
+        );
+        assert_eq!(parse_prices(&tier).unwrap(), default_prices());
+        assert!(parse_prices(&tier.replace(r#""output": 2.5"#, r#""output": -2.5"#)).is_err());
     }
 
     #[test]
