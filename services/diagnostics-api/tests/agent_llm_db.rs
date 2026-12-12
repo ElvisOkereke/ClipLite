@@ -39,7 +39,7 @@ async fn swaps_auth_streams_and_meters_from_usage_events_only(db: PgPool) {
     assert_eq!(s.headers["authorization"], format!("Bearer {KEY}").as_str());
     assert_eq!(s.headers["user-agent"], "claude-cli/agent-proxy");
     assert_eq!(s.headers["anthropic-version"], "2023-06-01");
-    assert_eq!(s.headers["anthropic-beta"], "foo");
+    assert_eq!(s.headers["anthropic-beta"], "claude-code-20250219", "an unlisted beta is dropped");
     assert_eq!(s.headers["content-type"], "application/json");
     for never in ["x-api-key", "cookie", "x-forwarded-for", "fly-client-ip"] {
         assert!(s.headers.get(never).is_none(), "{never} forwarded");
@@ -421,14 +421,14 @@ async fn each_unbounded_request_shape_is_refused_with_its_field_named(db: PgPool
 }
 
 #[sqlx::test]
-async fn denied_betas_are_dropped_before_the_gateway(db: PgPool) {
+async fn unlisted_betas_are_dropped_before_the_gateway(db: PgPool) {
     let up = upstream(sse_handler()).await;
     let t = llm_app(db.clone(), &up.base);
     let (_, token) = make_run(&db, 5.0).await;
     let mut r = llm_req("/v1/messages", Auth::Bearer(&token), SONNET_BODY);
     r.headers_mut().insert(
         "anthropic-beta",
-        "claude-code-20250219, context-1m-2025-08-07,fast-mode-2026-02-01,interleaved-thinking-2025-05-14"
+        "claude-code-20250219, context-1m-2025-08-07,compact-2026-01-12,interleaved-thinking-2025-05-14,x-unknown"
             .parse()
             .unwrap(),
     );
@@ -495,7 +495,7 @@ async fn reservations_are_persisted_before_forwarding_and_survive_a_crash(db: Pg
 }
 
 #[sqlx::test]
-async fn a_run_has_at_most_four_metered_calls_in_flight(db: PgPool) {
+async fn a_run_has_at_most_two_metered_calls_in_flight(db: PgPool) {
     let slow: Handler = Arc::new(|_| {
         Box::pin(async {
             tokio::time::sleep(Duration::from_millis(600)).await;
@@ -508,17 +508,17 @@ async fn a_run_has_at_most_four_metered_calls_in_flight(db: PgPool) {
     let up = upstream(slow).await;
     let t = llm_app(db.clone(), &up.base);
     let (_, token) = make_run(&db, 20.0).await;
-    let calls: Vec<_> = (0..4)
+    let calls: Vec<_> = (0..2)
         .map(|_| {
             let (r, token) = (t.router.clone(), token.clone());
             tokio::spawn(async move { r.oneshot(llm_req("/v1/messages", Auth::Bearer(&token), SONNET_BODY)).await })
         })
         .collect();
-    wait_for(&up, 4).await;
+    wait_for(&up, 2).await;
     let (st, _, out) = call(&t, llm_req("/v1/messages", Auth::Bearer(&token), SONNET_BODY)).await;
     assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
     assert!(out.contains("too many concurrent"), "{out}");
-    assert_eq!(up.count(), 4);
+    assert_eq!(up.count(), 2);
     for c in calls {
         let r = c.await.unwrap().unwrap();
         assert_eq!(r.status(), StatusCode::OK);
@@ -557,26 +557,213 @@ async fn a_stream_is_cut_off_once_its_cost_passes_the_remaining_cap(db: PgPool) 
     assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
 }
 
+/// A request body that sends a few bytes and then never finishes.
+fn dripping() -> Body {
+    Body::from_stream(
+        futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"{\"model\""))])
+            .chain(futures_util::stream::pending()),
+    )
+}
+
+fn with_meter(t: TestApp, meter: cliplite_diagnostics_api::llm_proxy::Meter) -> TestApp {
+    let mut state = t.state.clone();
+    state.meter = Arc::new(meter);
+    TestApp { router: cliplite_diagnostics_api::router(state.clone()), state, ..t }
+}
+
+fn spawn_call(t: &TestApp, path: &'static str, token: &str, body: Body) -> tokio::task::JoinHandle<Response> {
+    let (r, token) = (t.router.clone(), token.to_string());
+    tokio::spawn(async move { r.oneshot(llm_req(path, Auth::Bearer(&token), body)).await.unwrap() })
+}
+
 #[sqlx::test]
-async fn buffered_bodies_are_bounded_and_the_rest_get_503(db: PgPool) {
+async fn bodies_being_read_are_bounded_and_the_rest_get_503(db: PgPool) {
     let up = upstream(hanging()).await;
-    let mut t = llm_app(db.clone(), &up.base);
-    t.state.meter = Arc::new(cliplite_diagnostics_api::llm_proxy::Meter::with_limits(1, Duration::from_millis(200)));
-    let t = TestApp { router: cliplite_diagnostics_api::router(t.state.clone()), ..t };
+    let t = llm_app(db.clone(), &up.base);
+    let t = with_meter(t, cliplite_diagnostics_api::llm_proxy::Meter::with_limits(1, Duration::from_millis(200)));
     let (_, token) = make_run(&db, 5.0).await;
     let (_, token2) = make_run(&db, 5.0).await;
-    let first = {
-        let (r, token) = (t.router.clone(), token.clone());
-        tokio::spawn(async move { r.oneshot(llm_req("/v1/messages", Auth::Bearer(&token), SONNET_BODY)).await })
-    };
-    wait_for(&up, 1).await; // it holds the only body slot while it waits for the gateway
+    let first = spawn_call(&t, "/v1/messages", &token, dripping()); // holds the only permit
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let started = std::time::Instant::now();
     let (st, _, out) = call(&t, llm_req("/v1/messages", Auth::Bearer(&token2), SONNET_BODY)).await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
     assert!(out.contains("overloaded_error"), "{out}");
     assert!(started.elapsed() >= Duration::from_millis(200));
-    assert_eq!(up.count(), 1);
+    assert_eq!(up.count(), 0);
     first.abort();
+}
+
+#[sqlx::test]
+async fn the_body_permit_is_released_before_the_upstream_wait(db: PgPool) {
+    let up = upstream(hanging()).await;
+    let t = llm_app(db.clone(), &up.base);
+    let t = with_meter(t, cliplite_diagnostics_api::llm_proxy::Meter::with_limits(1, Duration::from_millis(200)));
+    let (_, token) = make_run(&db, 5.0).await;
+    let (_, token2) = make_run(&db, 5.0).await;
+    // A slow gateway holds the first call, but not the only body permit.
+    let first = spawn_call(&t, "/v1/messages", &token, Body::from(SONNET_BODY));
+    wait_for(&up, 1).await;
+    let second = spawn_call(&t, "/v1/messages", &token2, Body::from(SONNET_BODY));
+    wait_for(&up, 2).await;
+    first.abort();
+    second.abort();
+}
+
+#[sqlx::test]
+async fn a_body_that_takes_too_long_gets_408(db: PgPool) {
+    let up = upstream(sse_handler()).await;
+    let t = llm_app(db.clone(), &up.base);
+    let meter = cliplite_diagnostics_api::llm_proxy::Meter::with_limits(4, Duration::from_secs(10))
+        .with_body_deadline(Duration::from_millis(300));
+    let t = with_meter(t, meter);
+    let (id, token) = make_run(&db, 5.0).await;
+    let started = std::time::Instant::now();
+    let (st, _, out) = call(&t, llm_req("/v1/messages", Auth::Bearer(&token), dripping())).await;
+    assert_eq!(st, StatusCode::REQUEST_TIMEOUT);
+    assert!(out.contains("timeout_error"), "{out}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(up.count(), 0);
+    settled(&t).await;
+    assert_eq!(spend(&db, id).await.requests, 0);
+    // The permit and the slot were returned.
+    assert_eq!(
+        call(&t, llm_req("/v1/messages/count_tokens", Auth::Bearer(&token), SONNET_BODY)).await.0,
+        StatusCode::OK
+    );
+}
+
+#[sqlx::test]
+async fn count_tokens_has_one_slot_per_run(db: PgPool) {
+    let up = upstream(hanging()).await;
+    let t = llm_app(db.clone(), &up.base);
+    let (_, token) = make_run(&db, 5.0).await;
+    let (_, token2) = make_run(&db, 5.0).await;
+    let first = spawn_call(&t, "/v1/messages/count_tokens", &token, Body::from(SONNET_BODY));
+    wait_for(&up, 1).await;
+    let (st, _, out) = call(&t, llm_req("/v1/messages/count_tokens", Auth::Bearer(&token), SONNET_BODY)).await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    assert!(out.contains("too many concurrent"), "{out}");
+    // Another run, and this run's metered calls, are unaffected.
+    let other = spawn_call(&t, "/v1/messages/count_tokens", &token2, Body::from(SONNET_BODY));
+    let metered = spawn_call(&t, "/v1/messages", &token, Body::from(SONNET_BODY));
+    wait_for(&up, 3).await;
+    // Once the first finishes, the slot is free again.
+    first.abort();
+    let _ = first.await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let again = spawn_call(&t, "/v1/messages/count_tokens", &token, Body::from(SONNET_BODY));
+    wait_for(&up, 4).await;
+    for h in [other, metered, again] {
+        h.abort();
+    }
+}
+
+#[sqlx::test]
+async fn one_run_holds_at_most_two_of_the_body_permits(db: PgPool) {
+    let up = upstream(hanging()).await;
+    let t = llm_app(db.clone(), &up.base);
+    let t = with_meter(t, cliplite_diagnostics_api::llm_proxy::Meter::with_limits(4, Duration::from_millis(200)));
+    let (_, token) = make_run(&db, 20.0).await;
+    let (_, token2) = make_run(&db, 5.0).await;
+    // Two dripping bodies (its two metered slots) hold two permits ...
+    let a = spawn_call(&t, "/v1/messages", &token, dripping());
+    let b = spawn_call(&t, "/v1/messages", &token, dripping());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    // ... so its count_tokens body gets no third, although two are free.
+    let started = std::time::Instant::now();
+    let (st, _, out) = call(&t, llm_req("/v1/messages/count_tokens", Auth::Bearer(&token), SONNET_BODY)).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{out}");
+    assert!(started.elapsed() < Duration::from_millis(200), "refused at once, not after the wait");
+    // Another run still gets one.
+    let other = spawn_call(&t, "/v1/messages/count_tokens", &token2, Body::from(SONNET_BODY));
+    wait_for(&up, 1).await;
+    for h in [a, b, other] {
+        h.abort();
+    }
+}
+
+#[sqlx::test]
+async fn the_cut_off_counts_the_running_cost_of_all_the_runs_calls(db: PgPool) {
+    // Each stream reports 800K sonnet input ($1.60) and then hangs. Against a $3 cap neither
+    // passes it alone; together they do, so the second is cut off.
+    let start = concat!(
+        "event: message_start\n",
+        r#"data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","usage":{"input_tokens":800000,"output_tokens":1}}}"#,
+        "\n\n"
+    );
+    let handler: Handler = Arc::new(move |_| {
+        Box::pin(async move {
+            let s = futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(start.as_bytes()))])
+                .chain(futures_util::stream::pending());
+            Response::builder().header("content-type", "text/event-stream").body(Body::from_stream(s)).unwrap()
+        })
+    });
+    let up = upstream(handler).await;
+    let t = llm_app(db.clone(), &up.base);
+    let (id, token) = make_run(&db, 3.0).await;
+    let first = t.router.clone().oneshot(llm_req("/v1/messages", Auth::Bearer(&token), SONNET_BODY)).await.unwrap();
+    let mut first_body = first.into_body();
+    let frame = tokio::time::timeout(Duration::from_secs(5), first_body.frame()).await.unwrap().unwrap();
+    assert!(frame.is_ok(), "the first call alone is under the cap");
+    let second = t.router.clone().oneshot(llm_req("/v1/messages", Auth::Bearer(&token), SONNET_BODY)).await.unwrap();
+    let body = tokio::time::timeout(Duration::from_secs(5), second.into_body().collect()).await;
+    assert!(matches!(body, Ok(Err(_))), "the second is cut off");
+    drop(first_body);
+    settled(&t).await;
+    // Both are charged at least their usage: 2 x (800K x $2 + 1 x $10) per million.
+    let sp = spend(&db, id).await;
+    assert!(close(sp.usd, 2.0 * (1.6 + 10.0 / 1e6)), "{sp:?}");
+}
+
+#[sqlx::test]
+async fn an_unlisted_field_is_refused_and_the_forwarded_body_is_reserialised(db: PgPool) {
+    let up = upstream(sse_handler()).await;
+    let t = llm_app(db.clone(), &up.base);
+    let (_, token) = make_run(&db, 5.0).await;
+    for (body, field) in [
+        (
+            r#"{"model":"claude-sonnet-5-5","max_tokens":10,"messages":[],"fallbacks":[{"model":"claude-opus-5"}]}"#,
+            "fallbacks",
+        ),
+        (r#"{"model":"claude-sonnet-5-5","max_tokens":10,"messages":[],"thread":{"id":"t"}}"#, "thread"),
+        (
+            r#"{"model":"claude-sonnet-5-5","max_tokens":10,"messages":[],"context_management":{"edits":[{"type":"compact_20260112"}]}}"#,
+            "context_management.edits[0].type=compact_20260112",
+        ),
+    ] {
+        let (st, _, out) = call(&t, llm_req("/v1/messages", Auth::Bearer(&token), body)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(out.contains(&format!("does not allow {field}")), "{out}");
+    }
+    assert_eq!(up.count(), 0);
+    // A duplicate key: serde keeps the last (empty) tools array, which passes. What is sent
+    // is that parsed view, so the server tool in the first array never reaches the gateway.
+    let dup = r#"{"model":"claude-sonnet-5-5","max_tokens":10,"tools":[{"type":"web_search_20250305","name":"w"}],"tools":[],"messages":[]}"#;
+    assert_eq!(call(&t, llm_req("/v1/messages", Auth::Bearer(&token), dup)).await.0, StatusCode::OK);
+    let sent = up.first().body;
+    let sent = std::str::from_utf8(&sent).unwrap();
+    assert!(!sent.contains("web_search"), "{sent}");
+    let v: Value = serde_json::from_str(sent).unwrap();
+    assert_eq!(v["tools"], json!([]));
+}
+
+#[sqlx::test]
+async fn usage_iterations_are_charged_each_at_its_own_model(db: PgPool) {
+    // A compaction pass on haiku (900K input: long-context tier) plus the message on sonnet;
+    // the top-level usage only shows the message.
+    let body = r#"{"model":"claude-sonnet-5-5","usage":{"input_tokens":10,"output_tokens":5,"iterations":[
+        {"type":"compaction","model":"claude-haiku-5-5","input_tokens":900000,"output_tokens":3000},
+        {"type":"message","input_tokens":10,"output_tokens":5}]}}"#;
+    let up = upstream(json_reply(200, body)).await;
+    let t = llm_app(db.clone(), &up.base);
+    let (id, token) = make_run(&db, 5.0).await;
+    call(&t, llm_req("/v1/messages", Auth::Bearer(&token), SONNET_BODY)).await;
+    settled(&t).await;
+    let expected = (900_000.0 * 0.5 + 3_000.0 * 2.5) / 1e6 + (10.0 * 2.0 + 5.0 * 10.0) / 1e6;
+    let sp = spend(&db, id).await;
+    assert!(close(sp.usd, expected), "{sp:?} vs {expected}");
+    assert_eq!((sp.input, sp.output), (900_010, 3_005));
 }
 
 #[sqlx::test]

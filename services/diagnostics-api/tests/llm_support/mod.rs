@@ -226,7 +226,7 @@ pub fn llm_req(path: &str, auth: Auth, body: impl Into<Body>) -> Request<Body> {
         .header("fly-client-ip", "203.0.113.7")
         .header("content-type", "application/json")
         .header("anthropic-version", "2023-06-01")
-        .header("anthropic-beta", "foo")
+        .header("anthropic-beta", "claude-code-20250219, foo")
         .header("user-agent", "curl/8")
         .header("cookie", "cl_session=dummy-cookie")
         .header("x-forwarded-for", "dummy-xff");
