@@ -7,7 +7,10 @@
 //! `CLIENT_IP_SOURCE`, `CLIENT_IP_TRUSTED_HOPS` (default 1), `TRUST_FLY_CLIENT_IP`,
 //! `GLOBAL_CREATES_PER_HOUR` (default 30), `PER_IP_CREATES_PER_HOUR` (default 6),
 //! `REAPER_MODE` (`internal` default, or `external`) and `REAPER_TOKEN` (at least 32
-//! characters, required with `external`). Startup fails with a list of every missing or
+//! characters, required with `external`), `AGENT_EVIDENCE_TOKEN` and `AGENT_LEDGER_TOKEN`
+//! (each at least 32 characters; each enables its own `/api/agent/*` routes),
+//! `AGENT_MIN_CONSENT_VERSION` (default 2) and `AGENT_MONTHLY_CAP_USD` (default 50).
+//! Startup fails with a list of every missing or
 //! invalid variable.
 //!
 //! `CLIENT_IP_SOURCE` (`peer`, `fly` or `cloud_run`) decides where the per-IP rate limit
@@ -50,6 +53,14 @@ pub const MIN_GLOBAL_TO_PER_IP_RATIO: u32 = 5;
 /// Shortest accepted `REAPER_TOKEN` when the external reaper is on.
 pub const MIN_REAPER_TOKEN_LEN: usize = 32;
 
+/// Shortest accepted `AGENT_EVIDENCE_TOKEN` / `AGENT_LEDGER_TOKEN`.
+pub const MIN_AGENT_TOKEN_LEN: usize = 32;
+/// Default for `AGENT_MIN_CONSENT_VERSION`: reports that agreed to an older consent text
+/// (or none) are never shown to the agent.
+pub const DEFAULT_AGENT_MIN_CONSENT_VERSION: i32 = 2;
+/// Default for `AGENT_MONTHLY_CAP_USD`.
+pub const DEFAULT_AGENT_MONTHLY_CAP_USD: f64 = 50.0;
+
 /// Shortest accepted `SESSION_KEY` (bytes).
 pub const MIN_SESSION_KEY_LEN: usize = 32;
 
@@ -79,6 +90,14 @@ pub struct Config {
     pub reaper_mode: ReaperMode,
     /// Bearer token for `POST /internal/reap`; unset disables the endpoint.
     pub reaper_token: Option<String>,
+    /// Bearer token for the agent evidence route; unset disables it.
+    pub agent_evidence_token: Option<String>,
+    /// Bearer token for the agent budget and run-ledger routes; unset disables them.
+    pub agent_ledger_token: Option<String>,
+    /// Lowest `reports.consent_version` the evidence route returns.
+    pub agent_min_consent_version: i32,
+    /// Monthly spending cap of the agent, in USD (UTC calendar month).
+    pub agent_monthly_cap_usd: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,6 +234,29 @@ impl Config {
                 Some(_) => {}
             }
         }
+        let mut agent_token = |k: &str| {
+            let t = trimmed(k);
+            if t.as_ref().is_some_and(|t| t.len() < MIN_AGENT_TOKEN_LEN) {
+                problems.push(format!("{k} must be at least {MIN_AGENT_TOKEN_LEN} characters"));
+            }
+            t
+        };
+        let agent_evidence_token = agent_token("AGENT_EVIDENCE_TOKEN");
+        let agent_ledger_token = agent_token("AGENT_LEDGER_TOKEN");
+        let agent_min_consent_version = match trimmed("AGENT_MIN_CONSENT_VERSION") {
+            None => DEFAULT_AGENT_MIN_CONSENT_VERSION,
+            Some(v) => v.parse::<i32>().ok().filter(|n| *n >= 1).unwrap_or_else(|| {
+                problems.push("AGENT_MIN_CONSENT_VERSION must be a whole number, at least 1".into());
+                DEFAULT_AGENT_MIN_CONSENT_VERSION
+            }),
+        };
+        let agent_monthly_cap_usd = match trimmed("AGENT_MONTHLY_CAP_USD") {
+            None => DEFAULT_AGENT_MONTHLY_CAP_USD,
+            Some(v) => v.parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0).unwrap_or_else(|| {
+                problems.push("AGENT_MONTHLY_CAP_USD must be a number greater than 0".into());
+                DEFAULT_AGENT_MONTHLY_CAP_USD
+            }),
+        };
         if !problems.is_empty() {
             return Err(ConfigError(problems));
         }
@@ -237,6 +279,10 @@ impl Config {
             per_ip_creates_per_hour,
             reaper_mode,
             reaper_token,
+            agent_evidence_token,
+            agent_ledger_token,
+            agent_min_consent_version,
+            agent_monthly_cap_usd,
         })
     }
 }
@@ -312,6 +358,10 @@ impl fmt::Debug for Config {
             .field("per_ip_creates_per_hour", &self.per_ip_creates_per_hour)
             .field("reaper_mode", &self.reaper_mode)
             .field("reaper_token", &self.reaper_token.as_ref().map(|_| "<redacted>"))
+            .field("agent_evidence_token", &self.agent_evidence_token.as_ref().map(|_| "<redacted>"))
+            .field("agent_ledger_token", &self.agent_ledger_token.as_ref().map(|_| "<redacted>"))
+            .field("agent_min_consent_version", &self.agent_min_consent_version)
+            .field("agent_monthly_cap_usd", &self.agent_monthly_cap_usd)
             .finish()
     }
 }
@@ -351,6 +401,49 @@ mod tests {
         assert_eq!(c.global_creates_per_hour, 30);
         assert_eq!(c.reaper_mode, ReaperMode::Internal);
         assert_eq!(c.reaper_token, None);
+        assert_eq!((c.agent_evidence_token, c.agent_ledger_token), (None, None));
+        assert_eq!((c.agent_min_consent_version, c.agent_monthly_cap_usd), (2, 50.0));
+    }
+
+    #[test]
+    fn agent_settings() {
+        let mut m = full();
+        let (e, l) = ("e".repeat(32), "l".repeat(40));
+        m.insert("AGENT_EVIDENCE_TOKEN", format!(" {e} "));
+        m.insert("AGENT_LEDGER_TOKEN", l.clone());
+        m.insert("AGENT_MIN_CONSENT_VERSION", "3".into());
+        m.insert("AGENT_MONTHLY_CAP_USD", "12.5".into());
+        let c = load(&m).unwrap();
+        assert_eq!((c.agent_evidence_token, c.agent_ledger_token), (Some(e), Some(l)));
+        assert_eq!((c.agent_min_consent_version, c.agent_monthly_cap_usd), (3, 12.5));
+        // Blank means unset.
+        m.insert("AGENT_EVIDENCE_TOKEN", " ".into());
+        assert_eq!(load(&m).unwrap().agent_evidence_token, None);
+    }
+
+    #[test]
+    fn agent_tokens_must_be_long_when_set_and_values_valid() {
+        for k in ["AGENT_EVIDENCE_TOKEN", "AGENT_LEDGER_TOKEN"] {
+            let mut m = full();
+            m.insert(k, "t".repeat(31));
+            let e = load(&m).unwrap_err().to_string();
+            assert!(e.contains(k) && e.contains("32"), "{e}");
+            m.insert(k, "t".repeat(32));
+            assert!(load(&m).is_ok());
+        }
+        for (k, bad) in [
+            ("AGENT_MIN_CONSENT_VERSION", "0"),
+            ("AGENT_MIN_CONSENT_VERSION", "x"),
+            ("AGENT_MONTHLY_CAP_USD", "0"),
+            ("AGENT_MONTHLY_CAP_USD", "-5"),
+            ("AGENT_MONTHLY_CAP_USD", "NaN"),
+            ("AGENT_MONTHLY_CAP_USD", "inf"),
+            ("AGENT_MONTHLY_CAP_USD", "lots"),
+        ] {
+            let mut m = full();
+            m.insert(k, bad.into());
+            assert!(load(&m).unwrap_err().to_string().contains(k), "{k}={bad}");
+        }
     }
 
     #[test]
@@ -549,9 +642,19 @@ mod tests {
     fn debug_never_prints_secrets() {
         let mut m = full();
         m.insert("REAPER_TOKEN", "reap-secret-token".into());
+        m.insert("AGENT_EVIDENCE_TOKEN", "evid-secret-token-0123456789-abcdefgh".into());
+        m.insert("AGENT_LEDGER_TOKEN", "ledg-secret-token-0123456789-abcdefgh".into());
         let s = format!("{:?}", load(&m).unwrap());
-        for secret in ["dbpass", "AKIDSECRETISH", "r2-secret-value", "kkkkkkkk", "gh-secret-value", "reap-secret-token"]
-        {
+        for secret in [
+            "dbpass",
+            "AKIDSECRETISH",
+            "r2-secret-value",
+            "kkkkkkkk",
+            "gh-secret-value",
+            "reap-secret-token",
+            "evid-secret",
+            "ledg-secret",
+        ] {
             assert!(!s.contains(secret), "{s}");
         }
     }

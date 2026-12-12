@@ -13,6 +13,7 @@ pub mod config;
 pub mod dashboard;
 pub mod db;
 pub mod error;
+pub mod evidence;
 pub mod grouping;
 pub mod logs;
 pub mod ratelimit;
@@ -62,6 +63,14 @@ pub struct AppState {
     pub reaper_mode: config::ReaperMode,
     /// `REAPER_TOKEN`; the reap endpoint answers 404 while it is unset.
     pub reaper_token: Option<Arc<str>>,
+    /// `AGENT_EVIDENCE_TOKEN`; the evidence route answers 404 while it is unset.
+    pub agent_evidence_token: Option<Arc<str>>,
+    /// `AGENT_LEDGER_TOKEN`; the budget and run-ledger routes answer 404 while it is unset.
+    pub agent_ledger_token: Option<Arc<str>>,
+    /// Lowest `reports.consent_version` the evidence route returns.
+    pub agent_min_consent_version: i32,
+    /// Monthly agent spending cap (USD).
+    pub agent_monthly_cap_usd: f64,
     /// Set while a reap pass runs, so passes never overlap.
     pub reap_running: Arc<std::sync::atomic::AtomicBool>,
     /// Bounds concurrent bundle downloads and scans in `complete`.
@@ -81,6 +90,10 @@ impl AppState {
             client_ip_hops: 1,
             reaper_mode: config::ReaperMode::Internal,
             reaper_token: None,
+            agent_evidence_token: None,
+            agent_ledger_token: None,
+            agent_min_consent_version: config::DEFAULT_AGENT_MIN_CONSENT_VERSION,
+            agent_monthly_cap_usd: config::DEFAULT_AGENT_MONTHLY_CAP_USD,
             reap_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             scan_permits: Arc::new(Semaphore::new(SCAN_PERMITS)),
             scan_wait: SCAN_WAIT,

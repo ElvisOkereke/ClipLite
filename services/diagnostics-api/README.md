@@ -36,6 +36,10 @@ All settings come from the environment; a bad or missing required one stops star
 | `PER_IP_CREATES_PER_HOUR` | `6` | New reports one client IP may create per hour (on top of the general per-IP limit), so one client cannot use up the global ceiling; whole number, at least 1. |
 | `REAPER_MODE` | `internal` | `internal` runs the clean-up hourly in the process; `external` disables that loop and enables `POST /internal/reap`. |
 | `REAPER_TOKEN` | unset | Bearer token for `POST /internal/reap`; at least 32 characters, and required (startup fails without it) when `REAPER_MODE=external`. |
+| `AGENT_EVIDENCE_TOKEN` | unset | Bearer token for `GET /api/agent/issues/{n}/evidence`; at least 32 characters. Unset: the route answers 404. |
+| `AGENT_LEDGER_TOKEN` | unset | Bearer token for `GET /api/agent/budget`, `POST /api/agent/runs` and `POST /api/agent/runs/{id}/finish`; at least 32 characters, and not interchangeable with the evidence token (401). Unset: those routes answer 404. All agent routes share a 30 per hour per-IP limit. |
+| `AGENT_MIN_CONSENT_VERSION` | `2` | Evidence only includes complete reports whose consent version is at least this (legacy reports with none are never included). |
+| `AGENT_MONTHLY_CAP_USD` | `50` | Monthly agent spend cap reported by the budget route (UTC calendar month); must be greater than 0. |
 
 **Limits are per instance.** Every rate limiter (per install, per IP, the global create ceiling) lives in the memory of one process and resets on restart or scale-to-zero. The "all clients" guarantee of `GLOBAL_CREATES_PER_HOUR` therefore holds only with a **maximum of one instance** (Cloud Run `max-instances=1`); with N instances the effective ceiling is up to N times higher.
 

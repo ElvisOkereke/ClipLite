@@ -1,6 +1,7 @@
 //! HTTP routes: the ingest API (`/v1/*`), and the owner-only dashboard (`/auth/*`,
 //! `/api/*`, pages and static files).
 
+pub mod agent;
 pub mod auth;
 pub mod dashboard_api;
 pub mod ingest;
@@ -55,7 +56,15 @@ pub fn router(state: AppState) -> Router {
         .route(cliplite_diag::PATH_SEEN_AGAIN, post(ingest::seen_again))
         .route("/v1/installs/{id}", delete(ingest::delete_install))
         .layer(timeout(REQUEST_TIMEOUT));
-    let mut app = complete.merge(rest).merge(dashboard(&state));
+    // The agent routes are always registered: the dashboard's `/api` fallback would answer
+    // 401 for them otherwise. A handler answers 404 while its token is unset.
+    let agent = Router::new()
+        .route("/api/agent/issues/{number}/evidence", get(agent::evidence))
+        .route("/api/agent/budget", get(agent::budget))
+        .route("/api/agent/runs", post(agent::start_run))
+        .route("/api/agent/runs/{id}/finish", post(agent::finish_run))
+        .layer(timeout(COMPLETE_TIMEOUT));
+    let mut app = complete.merge(rest).merge(agent).merge(dashboard(&state));
     // Only with `REAPER_MODE=external` and a token: otherwise the path does not exist
     // (404 for every method). One pass lists and deletes objects, so it gets the longer timeout.
     if state.reaper_mode == ReaperMode::External && state.reaper_token.is_some() {

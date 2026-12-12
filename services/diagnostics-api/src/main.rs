@@ -54,6 +54,10 @@ async fn run(cfg: Config) -> anyhow::Result<()> {
     ));
     state.reaper_mode = cfg.reaper_mode;
     state.reaper_token = cfg.reaper_token.as_deref().map(Arc::from);
+    state.agent_evidence_token = cfg.agent_evidence_token.as_deref().map(Arc::from);
+    state.agent_ledger_token = cfg.agent_ledger_token.as_deref().map(Arc::from);
+    state.agent_min_consent_version = cfg.agent_min_consent_version;
+    state.agent_monthly_cap_usd = cfg.agent_monthly_cap_usd;
     state.dashboard = Arc::new(dashboard(&cfg)?);
     match cfg.reaper_mode {
         ReaperMode::Internal => {
