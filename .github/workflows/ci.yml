@@ -8,12 +8,20 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Read-only token everywhere: these jobs run code from PRs, including agent PRs.
+permissions:
+  contents: read
+
 jobs:
   build-test:
     name: Build & test (Windows)
     runs-on: windows-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -77,5 +85,26 @@ jobs:
         with:
           manifest-path: ${{ matrix.manifest }}
           rust-version: stable
+          # --config is a global cargo-deny option (before `check`), which is where
+          # the action puts `arguments`; checked against the cargo-deny 0.22 CLI.
           arguments: --all-features --config deny.toml
           command-arguments: advisories bans sources
+
+  # The agent-loop helpers' tests (PR-text leak guard, patch precheck, preflight,
+  # the diagnostics API contract).
+  agent-tools:
+    name: Agent tool tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - name: node --test
+        run: node --test tools/agent/*.test.mjs

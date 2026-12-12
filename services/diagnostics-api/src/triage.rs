@@ -1,7 +1,10 @@
 //! Triage: turns diagnostics groups into GitHub issues and announces regressions on them.
 //!
 //! A group qualifies for an issue when `status = 'new'`, it has no `issue_url` yet and it has
-//! enough installs and reports. Creating the issue only stores `issue_url` (the status stays,
+//! enough installs and reports. Only reports whose `consent_version` is at least
+//! `AGENT_MIN_CONSENT_VERSION` count (ruling R22): the thresholds, the counts, dates and
+//! versions in the body and the histogram all come from those reports alone, so a group
+//! with too few consented reports never qualifies. Creating the issue only stores `issue_url` (the status stays,
 //! and a stored URL means the group never qualifies again). A regressed group with an issue
 //! gets one comment per `regressed_on` version, tracked by `regression_notified_on`.
 //!
@@ -13,6 +16,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::Context;
+use chrono::{DateTime, Utc};
 use cliplite_diag::leak::redact_leaks;
 use cliplite_diag::{FingerprintInputs, FpsBucket, GpuVendor, TriggerKind};
 use serde::Serialize;
@@ -299,15 +303,22 @@ pub async fn triage_once(state: &AppState, issues: &dyn IssueTracker) -> anyhow:
 
 async fn create_issues(state: &AppState, issues: &dyn IssueTracker, stats: &mut TriageStats) -> anyhow::Result<()> {
     // Both thresholds must be met (AND, ruling R5): an issue is public, so it must never
-    // describe a single install's hardware, however many reports that install sent.
+    // describe a single install's hardware, however many reports that install sent. They
+    // are checked on the stored counts and on the consented reports alone (R22).
     let ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM groups
-         WHERE status = 'new' AND issue_url IS NULL AND install_count >= $1 AND report_count >= $2
-         ORDER BY id LIMIT $3",
+        "WITH c AS (SELECT group_id, count(*) AS reports, count(DISTINCT install_id) AS installs
+                    FROM reports WHERE state <> 'pending' AND consent_version >= $4
+                    GROUP BY group_id)
+         SELECT g.id FROM groups g JOIN c ON c.group_id = g.id
+         WHERE g.status = 'new' AND g.issue_url IS NULL
+           AND g.install_count >= $1 AND g.report_count >= $2
+           AND c.installs >= $1 AND c.reports >= $2
+         ORDER BY g.id LIMIT $3",
     )
     .bind(state.triage_min_installs)
     .bind(state.triage_min_reports)
     .bind(MAX_CREATES_PER_PASS)
+    .bind(state.agent_min_consent_version)
     .fetch_all(&state.db)
     .await
     .context("list qualifying groups")?;
@@ -336,19 +347,45 @@ async fn create_one(state: &AppState, issues: &dyn IssueTracker, id: i64) -> any
     };
     let fingerprint: String = row.get("fingerprint");
     let mut g = group_row(&row);
-    g.versions =
-        sqlx::query_scalar("SELECT DISTINCT app_version FROM reports WHERE group_id = $1 AND state <> 'pending'")
-            .bind(id)
-            .fetch_all(&state.db)
-            .await?;
+    let min_consent = state.agent_min_consent_version;
+
+    // The public summary describes consented reports only (R22), so its counts and dates
+    // are recomputed from them rather than taken from the group row.
+    let (reports, installs, first, last): (i64, i64, Option<DateTime<Utc>>, Option<DateTime<Utc>>) = sqlx::query_as(
+        "SELECT count(*), count(DISTINCT install_id), min(created_at), max(coalesce(completed_at, created_at))
+             FROM reports WHERE group_id = $1 AND state <> 'pending' AND consent_version >= $2",
+    )
+    .bind(id)
+    .bind(min_consent)
+    .fetch_one(&state.db)
+    .await?;
+    if installs < state.triage_min_installs || reports < state.triage_min_reports {
+        return Ok(false);
+    }
+    g.report_count = reports;
+    g.install_count = installs;
+    if let (Some(first), Some(last)) = (first, last) {
+        g.first_seen = first;
+        g.last_seen = last;
+    }
+    g.versions = sqlx::query_scalar(
+        "SELECT DISTINCT app_version FROM reports
+         WHERE group_id = $1 AND state <> 'pending' AND consent_version >= $2",
+    )
+    .bind(id)
+    .bind(min_consent)
+    .fetch_all(&state.db)
+    .await?;
     g.versions.sort_by(|a, b| version_cmp(a, b));
 
     let systems: Vec<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('system', manifest->'system') FROM reports
-         WHERE group_id = $1 AND state = 'complete' ORDER BY created_at DESC LIMIT $2",
+         WHERE group_id = $1 AND state = 'complete' AND consent_version >= $3
+         ORDER BY created_at DESC LIMIT $2",
     )
     .bind(id)
     .bind(HISTOGRAM_SAMPLE)
+    .bind(min_consent)
     .fetch_all(&state.db)
     .await?;
     let mut histogram = Histogram::default();
@@ -359,9 +396,11 @@ async fn create_one(state: &AppState, issues: &dyn IssueTracker, id: i64) -> any
     // Every report of a group shares these inputs (they are what the fingerprint hashes).
     let inputs: Option<Value> = sqlx::query_scalar(
         "SELECT manifest->'fingerprint_inputs' FROM reports
-         WHERE group_id = $1 AND state = 'complete' ORDER BY created_at DESC LIMIT 1",
+         WHERE group_id = $1 AND state = 'complete' AND consent_version >= $2
+         ORDER BY created_at DESC LIMIT 1",
     )
     .bind(id)
+    .bind(min_consent)
     .fetch_optional(&state.db)
     .await?
     .flatten();

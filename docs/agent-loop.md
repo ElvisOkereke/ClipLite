@@ -85,7 +85,7 @@ The proxy only forwards the request shapes Claude Code is known to send. It refu
 
 ### Secrets
 
-The agent job holds no secrets. It trades a GitHub OIDC token for a short-lived run token, which only reads that run's evidence snapshot and calls the model proxy, and which dies when the run finishes. The model key, the GitHub App key and the ledger token live in Secret Manager or in the `agent-ledger` environment, used only by the Ubuntu preflight and publish jobs, which run no agent code. The evidence is frozen as a snapshot when the session opens, so the agent and the publish leak check see the same data.
+The agent job holds no secrets. It trades a GitHub OIDC token for a short-lived run token, which only reads that run's evidence snapshot and calls the model proxy, and which dies when the run finishes. The model key and the GitHub App key live only in Secret Manager (the server uses them). The ledger token lives in Secret Manager and in the `agent-ledger` environment, used only by the Ubuntu preflight and publish jobs, which run no agent code. The evidence is frozen as a snapshot when the session opens, so the agent and the publish leak check see the same data.
 
 ### Reading the dashboard Agent page
 
@@ -101,4 +101,6 @@ GitHub runners have no GPU. When a change touches capture, encoding, the overlay
 - `agent:upkeep` can't push edits under `.github/workflows/`; do those by hand.
 - The concurrency group allows one run at a time. GitHub keeps one pending run and cancels older queued ones, so a label added while others are waiting may be cancelled. Re-add the label.
 - The patch the agent can publish is capped at about 360 KB.
-- A re-run ("Re-run all jobs") opens its own `<label>:rerun` row and is charged the full cap.
+- A re-run ("Re-run all jobs") opens its own `<label>:rerun` row with the label's full cap (spend is metered as usual).
+- Debug logging is refused. A run with debug logging on ("Re-run with debug logging", or `ACTIONS_STEP_DEBUG` / `ACTIONS_RUNNER_DEBUG` set) would print the agent's notes and patch into the public log, so the agent and publish jobs stop at their first step with a fixed message, and the issue gets an `error` comment. Re-run without debug logging.
+- Don't deploy the diagnostics API (a Terraform apply that rolls a revision, or the deploy workflow) while an agent run is in flight. Max instances 1 is per revision, so a rollout briefly runs the old and new revisions together, and the new instance's startup recovery charges the run's open reservation: a deploy mid-run can over-count that run's spend (never under-count).

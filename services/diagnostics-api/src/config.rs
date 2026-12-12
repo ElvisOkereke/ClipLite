@@ -635,6 +635,31 @@ mod tests {
         }
     }
 
+    /// The Terraform deploy before `agent_loop_enabled` (R21): the plain agent env is set,
+    /// the five agent-loop secrets are not mounted. The server must start with every agent
+    /// feature off.
+    #[test]
+    fn starts_with_agent_features_off_when_no_agent_secret_is_mounted() {
+        let mut m = full();
+        m.insert("REAPER_MODE", "external".into());
+        m.insert("REAPER_TOKEN", "r".repeat(40));
+        for (k, v) in [
+            ("TRIAGE_MIN_INSTALLS", "2"),
+            ("TRIAGE_MIN_REPORTS", "3"),
+            ("AGENT_MIN_CONSENT_VERSION", "2"),
+            ("AGENT_MONTHLY_CAP_USD", "50"),
+            ("GITHUB_REPO", "ElvisOkereke/ClipLite"),
+            ("GITHUB_REPOSITORY_ID", "1226809013"),
+            ("FUELIX_BASE_URL", "https://api.fuelix.ai"),
+        ] {
+            m.insert(k, v.into());
+        }
+        let c = load(&m).unwrap();
+        assert_eq!((c.agent_ledger_token.as_deref(), c.fuelix_api_key.as_deref()), (None, None));
+        assert_eq!((c.github_app_id, c.github_app_installation_id), (None, None));
+        assert_eq!(c.github_app_private_key.as_deref(), None);
+    }
+
     #[test]
     fn loads_a_full_environment() {
         let c = load(&full()).unwrap();

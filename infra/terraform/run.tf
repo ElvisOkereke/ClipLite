@@ -36,9 +36,11 @@ resource "google_cloud_run_v2_service" "api" {
 
     # Max 1 is a hard ceiling on compute and keeps the in-memory rate limiter
     # correct; min 0 scales to zero between reports. Keep it at 1: startup
-    # recovery of agent run reservations assumes a single instance with no
-    # overlap (deferred minor N4), and a second instance (or a rolling revision
-    # overlapping the old one) could release a reservation still in use.
+    # recovery of agent run reservations assumes a single instance. Max 1 is per
+    # revision, so it does NOT stop a rollout overlapping the old revision: the
+    # new instance's recovery then charges in-flight reservations (spend is
+    # over-counted, never under). Don't deploy while an agent run is in flight
+    # (docs/agent-loop.md, Known limits).
     scaling {
       min_instance_count = 0
       max_instance_count = 1
@@ -127,7 +129,22 @@ resource "google_cloud_run_v2_service" "api" {
       # Secrets by `latest` version. A revision cannot start until every one of
       # them has a version: add them (README.md) before the first real deploy.
       dynamic "env" {
-        for_each = google_secret_manager_secret.app
+        for_each = { for k, v in google_secret_manager_secret.app : k => v if contains(local.secret_ids, k) }
+        content {
+          name = env.key
+          value_source {
+            secret_key_ref {
+              secret  = env.value.secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
+
+      # Agent-loop secrets, mounted only with agent_loop_enabled = true (README.md,
+      # "Agent loop setup"). Unset, the server starts with every agent feature off.
+      dynamic "env" {
+        for_each = { for k, v in google_secret_manager_secret.app : k => v if var.agent_loop_enabled && contains(local.agent_secret_ids, k) }
         content {
           name = env.key
           value_source {

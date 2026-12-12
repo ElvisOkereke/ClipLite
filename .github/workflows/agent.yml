@@ -26,6 +26,11 @@ name: agent
 #   scan) from a trusted copy of the tooling before pushing.
 # - Evidence is never printed, uploaded or committed, and is deleted in always() steps.
 #   No artifacts are uploaded.
+# - Debug logging (re-run with debug, or ACTIONS_STEP_DEBUG / ACTIONS_RUNNER_DEBUG) prints
+#   evaluated expressions and step env, which would put the agent's notes and patch in the
+#   public log. The agent and publish jobs stop at once when runner.debug is '1'.
+# - DIAG_API_URL is a repository variable (infra/terraform/README.md, Agent loop setup).
+#   There is no fallback: unset, preflight stops with budget_unavailable.
 
 on:
   issues:
@@ -79,7 +84,7 @@ jobs:
         continue-on-error: true
         env:
           AGENT_LEDGER_TOKEN: ${{ secrets.AGENT_LEDGER_TOKEN }}
-          DIAG_API_URL: ${{ vars.DIAG_API_URL || 'https://cliplite-diagnostics-259831913953.us-east4.run.app' }}
+          DIAG_API_URL: ${{ vars.DIAG_API_URL }}
         run: node tools/agent/api.mjs budget --out "$RUNNER_TEMP/budget.json"
 
       - name: Decide
@@ -98,7 +103,7 @@ jobs:
         if: steps.decide.outputs.run == 'true'
         env:
           AGENT_LEDGER_TOKEN: ${{ secrets.AGENT_LEDGER_TOKEN }}
-          DIAG_API_URL: ${{ vars.DIAG_API_URL || 'https://cliplite-diagnostics-259831913953.us-east4.run.app' }}
+          DIAG_API_URL: ${{ vars.DIAG_API_URL }}
           ISSUE: ${{ steps.decide.outputs.issue }}
           LABEL: ${{ steps.decide.outputs.label }}
           MODEL: ${{ steps.decide.outputs.model }}
@@ -163,6 +168,15 @@ jobs:
       patch_3: ${{ steps.handoff.outputs.patch_3 }}
       patch_4: ${{ steps.handoff.outputs.patch_4 }}
     steps:
+      # Before anything else: debug logging would print the hand-off outputs (see header).
+      - name: Refuse debug logging
+        if: runner.debug == '1'
+        run: |
+          mkdir -p "$RUNNER_TEMP/agent-run"
+          echo error > "$RUNNER_TEMP/agent-run/reason"
+          echo "debug logging is not allowed on agent runs; re-run without it"
+          exit 1
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
@@ -193,7 +207,7 @@ jobs:
       - name: Open the run session
         id: session
         env:
-          DIAG_API_URL: ${{ vars.DIAG_API_URL || 'https://cliplite-diagnostics-259831913953.us-east4.run.app' }}
+          DIAG_API_URL: ${{ vars.DIAG_API_URL }}
           OIDC_AUDIENCE: ${{ vars.OIDC_AUDIENCE }}
           RUN_ID: ${{ needs.preflight.outputs.run_id }}
           ROW_ATTEMPT: ${{ needs.preflight.outputs.row_attempt }}
@@ -212,7 +226,7 @@ jobs:
 
       - name: Fetch evidence
         env:
-          DIAG_API_URL: ${{ vars.DIAG_API_URL || 'https://cliplite-diagnostics-259831913953.us-east4.run.app' }}
+          DIAG_API_URL: ${{ vars.DIAG_API_URL }}
           RUN_ID: ${{ needs.preflight.outputs.run_id }}
           AGENT_RUN_TOKEN: ${{ steps.session.outputs.run_token }}
         run: |
@@ -273,7 +287,7 @@ jobs:
       - name: Run Claude Code
         id: claude
         env:
-          DIAG_API_URL: ${{ vars.DIAG_API_URL || 'https://cliplite-diagnostics-259831913953.us-east4.run.app' }}
+          DIAG_API_URL: ${{ vars.DIAG_API_URL }}
           ANTHROPIC_AUTH_TOKEN: ${{ steps.session.outputs.run_token }}
           ANTHROPIC_MODEL: ${{ needs.preflight.outputs.model }}
           ANTHROPIC_DEFAULT_HAIKU_MODEL: claude-haiku-5-5
@@ -470,6 +484,16 @@ jobs:
             echo "$r" > "$T/reason"
           fi
 
+      # Debug logging would print the agent's notes and patch (see header). Stops before
+      # any step that reads them; the always() steps below still comment and finish the
+      # ledger row, with reason "error".
+      - name: Refuse debug logging
+        if: runner.debug == '1'
+        run: |
+          echo error > "$RUNNER_TEMP/reason"
+          echo "debug logging is not allowed on agent runs; re-run without it"
+          exit 1
+
       - name: Receive patch
         id: receive
         if: needs.agent.outputs.outcome == 'ready' && steps.trusted.outputs.rerun == 'false'
@@ -510,7 +534,7 @@ jobs:
         if: steps.precheck.outputs.ok == 'true'
         env:
           AGENT_LEDGER_TOKEN: ${{ secrets.AGENT_LEDGER_TOKEN }}
-          DIAG_API_URL: ${{ vars.DIAG_API_URL || 'https://cliplite-diagnostics-259831913953.us-east4.run.app' }}
+          DIAG_API_URL: ${{ vars.DIAG_API_URL }}
           RUN_ID: ${{ needs.preflight.outputs.run_id }}
         run: |
           echo evidence_unavailable > "$RUNNER_TEMP/reason"
@@ -643,7 +667,7 @@ jobs:
         if: always() && needs.preflight.outputs.run_id != ''
         env:
           AGENT_LEDGER_TOKEN: ${{ secrets.AGENT_LEDGER_TOKEN }}
-          DIAG_API_URL: ${{ vars.DIAG_API_URL || 'https://cliplite-diagnostics-259831913953.us-east4.run.app' }}
+          DIAG_API_URL: ${{ vars.DIAG_API_URL }}
           RUN_ID: ${{ needs.preflight.outputs.run_id }}
           OUTCOME: ${{ steps.final.outputs.outcome }}
           PR_URL: ${{ steps.pr.outputs.pr_url }}

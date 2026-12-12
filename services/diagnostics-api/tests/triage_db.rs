@@ -48,6 +48,7 @@ async fn upload(t: &TestApp) -> (String, String) {
 async fn upload_with(t: &TestApp, tune: impl FnOnce(&mut cliplite_diag::ReportManifest)) -> (String, String) {
     let i = Install::new();
     let mut m = manifest(&i.id);
+    m.consent_version = Some(2);
     tune(&mut m);
     m.settings = json!({ "game": "VALORANT", "buffer_secs": 30 });
     let mut bm = m.clone();
@@ -162,6 +163,33 @@ async fn one_install_is_below_the_install_threshold_even_with_many_reports(db: P
     sqlx::query("UPDATE groups SET install_count = 1").execute(&db).await.unwrap();
     let (_, v) = triage(&t).await;
     assert_eq!(v["created"].as_i64(), Some(0), "{v}");
+}
+
+#[sqlx::test]
+async fn only_consented_reports_count_toward_an_issue(db: PgPool) {
+    let fake = Arc::new(FakeIssues::new(REPO));
+    let t = triage_app(db.clone(), Some(fake.clone()));
+    // Two consented reports plus two from older clients (NULL) and one at consent v1: the
+    // group has 5 reports from 5 installs, but only 2 count, below the 3-report threshold.
+    upload(&t).await;
+    upload(&t).await;
+    for v in [None, None, Some(1)] {
+        upload_with(&t, |m| m.consent_version = v).await;
+    }
+    let (count, installs): (i64, i64) =
+        sqlx::query_as("SELECT report_count, install_count FROM groups").fetch_one(&db).await.unwrap();
+    assert_eq!((count, installs), (5, 5));
+    let (_, v) = triage(&t).await;
+    assert_eq!(v["created"].as_i64(), Some(0), "{v}");
+    assert!(fake.created.lock().unwrap().is_empty());
+
+    // One more consented report qualifies it, and the body counts the 3 consented ones only.
+    upload(&t).await;
+    let (_, v) = triage(&t).await;
+    assert_eq!(v["created"].as_i64(), Some(1), "{v}");
+    let body = fake.created.lock().unwrap()[0].body.clone();
+    assert!(body.contains("3 reports from 3 installs"), "{body}");
+    assert!(body.contains("sample of 3 reports"), "{body}");
 }
 
 #[sqlx::test]

@@ -149,9 +149,15 @@ gh variable set GCP_DEPLOYER_SA  --repo ElvisOkereke/ClipLite --body "diag-deplo
 
 After rotating any secret, disable or destroy the old version (`gcloud secrets versions disable`): old versions stay enabled and billed. If you rotate `REAPER_TOKEN`, update the headers of `diag-reap` and `diag-triage` too (`gcloud scheduler jobs update http <job> --update-headers ...`).
 
-## Agent loop setup (one time, after the apply)
+## Agent loop setup (one time)
 
 The agent loop adds five empty secrets (`FUELIX_API_KEY`, `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY`, `AGENT_LEDGER_TOKEN`) and plain Cloud Run env (`TRIAGE_MIN_INSTALLS=2`, `TRIAGE_MIN_REPORTS=3`, `AGENT_MIN_CONSENT_VERSION=2`, `AGENT_MONTHLY_CAP_USD=50`, `GITHUB_REPO`, `GITHUB_REPOSITORY_ID`, `FUELIX_BASE_URL`). The triage thresholds are both required: an issue opens only when a problem is seen on at least 2 installs **and** in at least 3 reports. The request timeout is 900 s for streaming, and max instances stays 1 (startup recovery of run reservations assumes one instance). `OIDC_AUDIENCE` is unset, so it defaults to `PUBLIC_BASE_URL`. The old `AGENT_EVIDENCE_TOKEN` and `GITHUB_ISSUES_TOKEN` are retired; the service ignores them if set.
+
+The five secrets and their IAM grants are always created, but Cloud Run mounts them only when the Terraform variable `agent_loop_enabled` is `true` (default `false`). A revision can't start while a mounted secret has no version, and the server treats each missing value as "that feature is off", so the order is:
+
+1. `terraform apply` as usual. The five secrets are created empty and **not** mounted; the service keeps running with every agent feature off (no ledger, no model proxy, no triage).
+2. Add the values (steps 1-3 below). If the GitHub App doesn't exist yet, wait: all five must have a version before the next step.
+3. `terraform apply -var agent_loop_enabled=true` (or set `agent_loop_enabled = true` in your local `terraform.tfvars`, so a later plain apply doesn't unmount them). This rolls a revision that reads all five.
 
 Git Bash, same variables as above (`P`, `R`, `URL`). Every pipe strips `\r`, and no value is printed.
 
@@ -178,8 +184,9 @@ done
 tr -d '\r' < "$D/github-app.pem" | gcloud secrets versions add GITHUB_APP_PRIVATE_KEY --project "$P" --data-file=-
 rm -f "$D/github-app.txt" "$D/github-app.pem"
 
-# 4. GitHub environments, main only. `agent` holds no secrets, only the variable
-#    the workflow reads; `agent-ledger` holds the ledger token.
+# 4. GitHub environments, main only. `agent` holds no secrets; `agent-ledger`
+#    holds the ledger token. DIAG_API_URL is a repository variable, so preflight,
+#    the agent job and publish all read it (the workflow has no fallback URL).
 for E in agent agent-ledger; do
   gh api -X PUT "repos/ElvisOkereke/ClipLite/environments/$E" --input - <<JSON
 {"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}
@@ -187,7 +194,8 @@ JSON
   gh api -X POST "repos/ElvisOkereke/ClipLite/environments/$E/deployment-branch-policies" \
     -f name=main -f type=branch   # an error saying main already exists is fine
 done
-gh variable set DIAG_API_URL --env agent --repo ElvisOkereke/ClipLite --body "$URL"
+gh variable set DIAG_API_URL --repo ElvisOkereke/ClipLite --body "$URL"
+gh variable delete DIAG_API_URL --env agent --repo ElvisOkereke/ClipLite   # an earlier setup's copy; "not found" is fine
 # Remove what the old design left in `agent` (a "not found" is fine):
 for S in FUELIX_API_KEY AGENT_LEDGER_TOKEN AGENT_EVIDENCE_TOKEN; do
   gh secret delete "$S" --env agent --repo ElvisOkereke/ClipLite
@@ -211,7 +219,7 @@ done
 gh api -X PATCH repos/ElvisOkereke/ClipLite/code-scanning/default-setup -f state=configured
 ```
 
-Order: do steps 1-3 before the first deploy of a revision that reads these secrets (a revision cannot start while a secret has no version). `GITHUB_APP_*` must be all present or all absent. How the loop works and how to use it: [`docs/agent-loop.md`](../../docs/agent-loop.md).
+Order: do steps 1-3 before applying with `agent_loop_enabled=true` (a revision cannot start while a mounted secret has no version). The server also refuses to start with only some of `GITHUB_APP_*` set, so give all three a value. Don't deploy (apply or `gcloud run deploy`) while an agent run is in flight: see `docs/agent-loop.md`, Known limits. How the loop works and how to use it: [`docs/agent-loop.md`](../../docs/agent-loop.md).
 
 ## The kill switch
 

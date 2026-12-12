@@ -52,8 +52,13 @@ These services handle report data on ClipLite's behalf:
 - **Google Cloud** (hosting and file storage, US region): receives and stores every report.
 - **Neon** (database, US region): stores the report summary data (the fields listed above, without logs). While a report is being used to work on fixing a bug, it also holds a temporary copy of the scrubbed reports used (including the end of their logs), for at most a few hours.
 - **Fuel iX**, and its upstream model provider **Anthropic**: receive scrubbed report contents only when a report is used to work on fixing a bug. Their own data-use terms apply to what they receive.
+- **GitHub** (Actions runners): while a report is used to work on fixing a bug, a temporary copy of the scrubbed reports used (including the end of their logs) is on the GitHub-hosted machine doing that work, for the length of that one run. It is deleted when the run ends and is never printed, uploaded or published.
 
 No other service receives report contents.
+
+### Public problem summaries
+
+ClipLite's code and issue tracker are public on GitHub. When the same problem is seen on at least 2 installs **and** in at least 3 reports, ClipLite's bot opens a public GitHub issue for it. The issue holds only a summary: counts, first- and last-seen dates, app versions, and a breakdown of the hardware involved (GPU vendor and family, driver major version, Windows build, encoder, capture method). It never contains logs, game or app names, notes, install or report ids, or anything else from inside a report. Only reports sent after you agreed to a version of this notice that describes these summaries are counted in them.
 
 ## How it is sent and kept
 

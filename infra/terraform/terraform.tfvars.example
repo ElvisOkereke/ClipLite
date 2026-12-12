@@ -8,3 +8,4 @@ billing_account = "000000-000000-000000"
 # budget_usd      = 5
 # alert_email     = "you@example.com"
 # public_base_url = "https://diagnostics.example.com"
+# agent_loop_enabled = true   # only after all five agent-loop secrets have a value (README.md)
