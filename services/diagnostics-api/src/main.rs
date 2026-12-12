@@ -65,6 +65,9 @@ async fn run(cfg: Config) -> anyhow::Result<()> {
     if cfg.agent_evidence_token_ignored {
         tracing::warn!("AGENT_EVIDENCE_TOKEN is retired and ignored: evidence is read with a run token");
     }
+    if cfg.github_issues_token_ignored {
+        tracing::warn!("GITHUB_ISSUES_TOKEN is ignored; replaced by the GitHub App settings");
+    }
     state.agent_ledger_token = cfg.agent_ledger_token.as_deref().map(Arc::from);
     state.oidc = Some(Arc::new(OidcVerifier::new(
         Arc::new(HttpJwks::new()?),

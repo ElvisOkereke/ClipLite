@@ -111,6 +111,8 @@ pub struct Config {
     pub reaper_token: Option<String>,
     /// `AGENT_EVIDENCE_TOKEN` was set: it is retired and ignored (main warns).
     pub agent_evidence_token_ignored: bool,
+    /// The retired `GITHUB_ISSUES_TOKEN` is set (and ignored).
+    pub github_issues_token_ignored: bool,
     /// Bearer token for the agent budget and run-ledger routes; unset disables them (and
     /// the session and run evidence routes).
     pub agent_ledger_token: Option<String>,
@@ -286,6 +288,7 @@ impl Config {
             t
         };
         let agent_evidence_token_ignored = trimmed("AGENT_EVIDENCE_TOKEN").is_some();
+        let github_issues_token_ignored = trimmed("GITHUB_ISSUES_TOKEN").is_some();
         let agent_ledger_token = agent_token("AGENT_LEDGER_TOKEN");
         let fuelix_api_key = trimmed("FUELIX_API_KEY");
         if fuelix_api_key.as_ref().is_some_and(|k| k.chars().any(|c| c.is_control())) {
@@ -410,6 +413,7 @@ impl Config {
             reaper_mode,
             reaper_token,
             agent_evidence_token_ignored,
+            github_issues_token_ignored,
             agent_ledger_token,
             fuelix_api_key,
             fuelix_base_url,
@@ -507,6 +511,7 @@ impl fmt::Debug for Config {
             .field("reaper_mode", &self.reaper_mode)
             .field("reaper_token", &self.reaper_token.as_ref().map(|_| "<redacted>"))
             .field("agent_evidence_token_ignored", &self.agent_evidence_token_ignored)
+            .field("github_issues_token_ignored", &self.github_issues_token_ignored)
             .field("agent_ledger_token", &self.agent_ledger_token.as_ref().map(|_| "<redacted>"))
             .field("fuelix_api_key", &self.fuelix_api_key.as_ref().map(|_| "<redacted>"))
             .field("fuelix_base_url", &self.fuelix_base_url.as_str())
@@ -588,6 +593,17 @@ mod tests {
         m.insert("GITHUB_APP_PRIVATE_KEY", k.pkcs8.replace('\n', "\\n"));
         let c = load(&m).unwrap();
         assert_eq!(c.github_app_private_key.as_deref(), Some(k.pkcs8.trim()));
+    }
+
+    #[test]
+    fn the_retired_issues_token_is_flagged_and_ignored() {
+        let mut m = full();
+        assert!(!load(&m).unwrap().github_issues_token_ignored);
+        m.insert("GITHUB_ISSUES_TOKEN", "ghp_old_secret".into());
+        let c = load(&m).unwrap();
+        assert!(c.github_issues_token_ignored);
+        assert_eq!(c.github_app_id, None);
+        assert!(!format!("{c:?}").contains("ghp_old_secret"));
     }
 
     #[test]

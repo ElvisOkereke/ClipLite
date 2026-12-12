@@ -183,7 +183,15 @@ impl GitHubIssues {
 
     async fn post(&self, url: &str, body: serde_json::Value) -> anyhow::Result<bytes::Bytes> {
         let token = self.installation_token().await?;
-        let (status, bytes) = self.send(url, &token, Some(body)).await?;
+        let (mut status, mut bytes) = self.send(url, &token, Some(body.clone())).await?;
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            // The installation token was revoked or invalidated before its expiry: drop it,
+            // exchange again and retry once.
+            tracing::warn!("GitHub rejected the installation token; exchanging a new one");
+            self.token.lock().await.take();
+            let token = self.installation_token().await?;
+            (status, bytes) = self.send(url, &token, Some(body)).await?;
+        }
         if !status.is_success() {
             bail!("GitHub answered {status}");
         }
@@ -345,6 +353,10 @@ pub(crate) mod tests {
         /// Lifetime the next issued token claims, in seconds.
         expires_in: AtomicI64,
         fail_issues: AtomicBool,
+        /// The next issue call answers 401 whatever its token (a revoked token).
+        revoke_next: AtomicBool,
+        /// Every issue call answers 401.
+        revoke_all: AtomicBool,
         /// (request kind, Authorization header, all headers)
         calls: std::sync::Mutex<Vec<(String, String, HeaderMap)>>,
     }
@@ -371,6 +383,9 @@ pub(crate) mod tests {
         async fn issue(State(s): State<Arc<FakeGh>>, h: HeaderMap) -> (StatusCode, String) {
             let auth = auth_of(&h);
             s.calls.lock().unwrap().push(("issue".into(), auth.clone(), h));
+            if s.revoke_all.load(Ordering::SeqCst) || s.revoke_next.swap(false, Ordering::SeqCst) {
+                return (StatusCode::UNAUTHORIZED, "revoked".into());
+            }
             if s.fail_issues.load(Ordering::SeqCst) {
                 return (StatusCode::INTERNAL_SERVER_ERROR, format!("boom, you sent {auth}"));
             }
@@ -494,6 +509,33 @@ pub(crate) mod tests {
         assert_eq!(fake.exchanges.load(Ordering::SeqCst), 2, "refreshed: expires in under 5 minutes");
         let calls = fake.calls.lock().unwrap();
         assert_eq!(calls.last().unwrap().1, "Bearer ghs_installtoken_2");
+    }
+
+    #[tokio::test]
+    async fn a_401_clears_the_cache_and_retries_once_with_a_fresh_token() {
+        let fake = fake_state(3600);
+        let gh = client(&spawn_fake(fake.clone()).await);
+        gh.create_issue("a", "b", &[]).await.unwrap();
+        assert_eq!(fake.exchanges.load(Ordering::SeqCst), 1);
+        fake.revoke_next.store(true, Ordering::SeqCst);
+        let url = gh.create_issue("c", "d", &[]).await.unwrap();
+        assert_eq!(url, "https://github.com/o/r/issues/7");
+        assert_eq!(fake.exchanges.load(Ordering::SeqCst), 2);
+        let calls = fake.calls.lock().unwrap();
+        let last = calls.last().unwrap();
+        assert_eq!((last.0.as_str(), last.1.as_str()), ("issue", "Bearer ghs_installtoken_2"));
+    }
+
+    #[tokio::test]
+    async fn a_second_401_is_an_error_and_is_not_retried_again() {
+        let fake = fake_state(3600);
+        let gh = client(&spawn_fake(fake.clone()).await);
+        fake.revoke_all.store(true, Ordering::SeqCst);
+        let e = gh.create_issue("a", "b", &[]).await.unwrap_err().to_string();
+        assert!(e.contains("401"), "{e}");
+        assert_eq!(fake.exchanges.load(Ordering::SeqCst), 2, "one exchange, one re-exchange");
+        let issue_calls = fake.calls.lock().unwrap().iter().filter(|c| c.0 == "issue").count();
+        assert_eq!(issue_calls, 2);
     }
 
     #[derive(Clone, Default)]
