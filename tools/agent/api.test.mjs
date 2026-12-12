@@ -1,7 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import crypto from 'node:crypto';
-import { finishRun, createRunBody, handoffKey, seal, unseal, requestOidc, openSession, apiBase } from './api.mjs';
+import { finishRun, createRunBody, requestOidc, openSession, apiBase, oidcAudience, evidenceDisposition } from './api.mjs';
 
 function fakeServer(responses) {
   const calls = [];
@@ -16,24 +15,42 @@ function fakeServer(responses) {
 
 const quiet = () => {};
 
+const noSleep = async () => {};
+
 test('finishRun: posts outcome and pr_url only, once', async () => {
   const s = fakeServer([{ status: 200 }]);
   const body = { outcome: 'pr', pr_url: 'https://github.com/o/r/pull/3' };
-  assert.equal(await finishRun({ id: 7, body, call: s.call, log: quiet }), true);
+  assert.equal(await finishRun({ id: 7, body, call: s.call, log: quiet, sleep: noSleep }), true);
   assert.equal(s.calls.length, 1);
   assert.equal(s.calls[0].path, '/api/agent/runs/7/finish');
   assert.deepEqual(s.calls[0].body, body);
 });
 
-test('finishRun: a 409 (re-run of failed jobs reusing a finished row) is success and opens no new row', async () => {
+test('finishRun: a 409 is success only on a re-run of failed jobs (row from an earlier attempt); no new row', async () => {
   const s = fakeServer([{ status: 409 }]);
-  assert.equal(await finishRun({ id: 7, body: { outcome: 'error' }, call: s.call, log: quiet }), true);
+  assert.equal(await finishRun({ id: 7, body: { outcome: 'error' }, rerun: true, call: s.call, log: quiet, sleep: noSleep }), true);
   assert.equal(s.calls.length, 1);
+  const own = fakeServer([{ status: 409 }]);
+  assert.equal(await finishRun({ id: 7, body: { outcome: 'error' }, rerun: false, call: own.call, log: quiet, sleep: noSleep }), false,
+    'on its own attempt, something else finished the row');
 });
 
-test('finishRun: other errors report failure', async () => {
-  for (const status of [400, 401, 404, 500]) {
-    assert.equal(await finishRun({ id: 1, body: { outcome: 'error' }, call: fakeServer([{ status }]).call, log: quiet }), false);
+test('finishRun: retries 5xx and network errors twice, not 4xx', async () => {
+  const s = fakeServer([{ status: 503 }, { status: 502 }, { status: 200 }]);
+  const slept = [];
+  assert.equal(await finishRun({ id: 1, body: { outcome: 'pr' }, call: s.call, log: quiet, sleep: async (ms) => slept.push(ms) }), true);
+  assert.equal(s.calls.length, 3);
+  assert.deepEqual(slept, [2000, 5000]);
+  const down = fakeServer([{ status: 500 }, { status: 500 }, { status: 500 }, { status: 200 }]);
+  assert.equal(await finishRun({ id: 1, body: { outcome: 'pr' }, call: down.call, log: quiet, sleep: noSleep }), false);
+  assert.equal(down.calls.length, 3, 'three attempts in all');
+  let n = 0;
+  const flaky = async () => { if (n++ === 0) throw Object.assign(new Error('x'), { name: 'TimeoutError' }); return { status: 200 }; };
+  assert.equal(await finishRun({ id: 1, body: { outcome: 'pr' }, call: flaky, log: quiet, sleep: noSleep }), true);
+  for (const status of [400, 401, 404]) {
+    const c = fakeServer([{ status }, { status: 200 }]);
+    assert.equal(await finishRun({ id: 1, body: { outcome: 'error' }, call: c.call, log: quiet, sleep: noSleep }), false);
+    assert.equal(c.calls.length, 1);
   }
 });
 
@@ -50,30 +67,22 @@ test('createRunBody: carries the GitHub run id and attempt; attempt 2+ is a :rer
   }
 });
 
-test('handoff: the key is deterministic per (ledger token, row) and differs otherwise', () => {
-  const a = handoffKey('ledger-secret', 7);
-  assert.equal(a.publicB64, handoffKey('ledger-secret', 7).publicB64);
-  assert.notEqual(a.publicB64, handoffKey('ledger-secret', 8).publicB64);
-  assert.notEqual(a.publicB64, handoffKey('other-secret', 7).publicB64);
-  assert.equal(Buffer.from(a.publicB64, 'base64url').length, 32);
-  assert.ok(!a.publicB64.includes('ledger'));
+test('evidenceDisposition: the agent job treats any 404 as none; publish only the server\'s no_evidence', async () => {
+  const r = (status, json) => ({ status, json: async () => json });
+  assert.equal(await evidenceDisposition(r(200), { strictNone: true }), 'write');
+  assert.equal(await evidenceDisposition(r(404, { code: 'not_found' }), { strictNone: false }), 'none');
+  assert.equal(await evidenceDisposition(r(404, { code: 'no_evidence' }), { strictNone: true }), 'none');
+  for (const res of [r(404, { code: 'not_found' }), r(404, {}), { status: 404, json: async () => { throw new SyntaxError('x'); } },
+    r(409, { code: 'no_session' }), r(409, { code: 'already_finished' }), r(401), r(500)]) {
+    assert.equal(await evidenceDisposition(res, { strictNone: true }), 'fail', JSON.stringify(res.status));
+  }
+  assert.equal(await evidenceDisposition(r(401), { strictNone: false }), 'fail');
 });
 
-test('handoff: seal/unseal round trip; the sealed form does not contain the token; wrong key or tamper fails', () => {
-  const token = crypto.randomBytes(32).toString('base64url');
-  const k = handoffKey('ledger-secret', 7);
-  const sealed = seal(token, k.publicB64);
-  assert.ok(!sealed.includes(token));
-  assert.ok(!sealed.includes(Buffer.from(token).toString('base64')));
-  assert.match(sealed, /^[A-Za-z0-9_-]+$/);
-  assert.notEqual(sealed, seal(token, k.publicB64), 'ephemeral key and iv: a fresh ciphertext each time');
-  assert.equal(unseal(sealed, k.privateKey), token);
-  assert.throws(() => unseal(sealed, handoffKey('ledger-secret', 8).privateKey), /does not open/);
-  const buf = Buffer.from(sealed, 'base64url');
-  buf[buf.length - 1] ^= 1;
-  assert.throws(() => unseal(buf.toString('base64url'), k.privateKey), /does not open/);
-  assert.throws(() => unseal('', k.privateKey), /malformed/);
-  assert.throws(() => seal(token, 'short'), /malformed/);
+test('oidcAudience: OIDC_AUDIENCE when set (https, no trailing slash), else the API origin', () => {
+  assert.equal(oidcAudience({ DIAG_API_URL: 'https://diag.example/x' }), 'https://diag.example');
+  assert.equal(oidcAudience({ DIAG_API_URL: 'https://diag.example', OIDC_AUDIENCE: 'https://run.app.example/' }), 'https://run.app.example');
+  assert.throws(() => oidcAudience({ DIAG_API_URL: 'https://diag.example', OIDC_AUDIENCE: 'http://x' }));
 });
 
 test('requestOidc: asks for the API audience with the runner token and returns the JWT', async () => {

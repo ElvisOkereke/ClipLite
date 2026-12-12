@@ -5,6 +5,7 @@
 //!   repeated uploads, leftovers of a failed delete)
 //! - metadata older than the 1-year retention
 //! - groups left with no reports, no seen-again rows and no triage notes
+//! - agent evidence snapshots of finished runs, or of runs older than their token window
 
 use std::collections::HashSet;
 use std::time::Duration as StdDuration;
@@ -13,6 +14,7 @@ use chrono::{DateTime, Utc};
 use sqlx::Row;
 
 use crate::grouping::refresh_counts;
+use crate::routes::agent::RUN_HOURS;
 use crate::{AppState, PENDING_TTL_HOURS};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
@@ -66,6 +68,17 @@ pub async fn reap_once(state: &AppState, now: DateTime<Utc>) -> anyhow::Result<R
     .execute(&mut *tx)
     .await?
     .rows_affected();
+    // 3b. Agent evidence snapshots outlive neither their run nor its token window (finish
+    // clears them; this catches runs whose publish job never finished them).
+    sqlx::query(
+        "UPDATE agent_runs SET evidence_snapshot = NULL
+         WHERE evidence_snapshot IS NOT NULL
+           AND (finished_at IS NOT NULL OR started_at < $1 - make_interval(hours => $2))",
+    )
+    .bind(now)
+    .bind(RUN_HOURS + 1)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     for r in &stale {
         if r.get::<String, _>("state") == "pending" {

@@ -7,12 +7,19 @@ name: agent
 # Rules this file keeps (do not break them when editing):
 # - Untrusted text (issue title and body, label name, evidence, agent output) is never put
 #   into a script with ${{ }}. Scripts read it from the event file, env vars or files.
-# - The agent job (where agent-written code runs) holds no secrets. The model key lives
-#   only in the diagnostics API (Cloud Run); the ledger token only in preflight and publish,
-#   which run on Ubuntu and execute no agent code. The agent job exchanges a GitHub OIDC
-#   token for a per-run token (masked) that works only for this run's evidence and its
-#   server-metered model calls, and dies when publish finishes the run. Its GITHUB_TOKEN
-#   is contents: read with no credentials left in .git/config.
+# - No repository or environment secret is delivered to the agent job (where agent-written
+#   code runs). The model key lives only in the diagnostics API (Cloud Run). The ledger
+#   token lives in environment "agent-ledger", used only by preflight and publish, which
+#   run on Ubuntu and execute no agent code; environment "agent" (the agent job's, which
+#   the server's OIDC check requires) holds no secrets. The agent job exchanges a GitHub
+#   OIDC token for a per-run token (masked) that works only for this run's evidence and
+#   its server-metered model calls, and dies when publish finishes the run.
+# - That is not a sandbox: agent code runs as the runner's admin user, so it can still
+#   reach what the runner itself holds (the run token, the read-only GITHUB_TOKEN, the
+#   Actions runtime token and the OIDC request variables, via process memory or later
+#   steps). `env -u` on the agent and check steps is defence in depth. Hence: rust-cache
+#   is restore-only, the session is single-use, environment "agent" must never be trusted
+#   by cloud OIDC (WIF requires "production"), and publish re-checks everything.
 # - Spend is metered by the server, per call, against the run cap and the monthly cap.
 #   No cost is taken from the runner.
 # - Only the publish job can push, and it re-checks the patch itself (guard, evidence leak
@@ -38,7 +45,8 @@ jobs:
     # Cheap filter only; preflight.mjs re-checks the owner, issue-vs-PR and label from the payload.
     if: github.event.sender.id == 57872669 && startsWith(github.event.label.name, 'agent:')
     runs-on: ubuntu-latest
-    environment: agent
+    # Holds AGENT_LEDGER_TOKEN (and nothing the agent job could see).
+    environment: agent-ledger
     timeout-minutes: 5
     permissions:
       contents: read
@@ -54,11 +62,9 @@ jobs:
       timeout_minutes: ${{ steps.decide.outputs.timeout_minutes }}
       issue: ${{ steps.decide.outputs.issue }}
       design_files: ${{ steps.decide.outputs.design_files }}
-      # The ledger row (not secret), the GitHub run attempt it was opened for, and the
-      # public key the agent job seals its run token to for the publish job.
+      # The ledger row (not secret) and the GitHub run attempt it was opened for.
       run_id: ${{ steps.ledger.outputs.run_id }}
       row_attempt: ${{ steps.ledger.outputs.row_attempt }}
-      handoff_pub: ${{ steps.ledger.outputs.handoff_pub }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -134,7 +140,7 @@ jobs:
     if: needs.preflight.outputs.run == 'true'
     runs-on: windows-latest
     # The server only issues a run token to an OIDC token from this workflow on main in
-    # environment "agent". This job references no secrets, so none are in its env.
+    # environment "agent". That environment holds no secrets, and this job references none.
     environment: agent
     # fix/upkeep 60, design 30, build 120 (from preflight). Claude Code 2.1.333 has no
     # --max-turns; time and --max-budget-usd bound the run, and the server enforces the
@@ -149,9 +155,6 @@ jobs:
     outputs:
       outcome: ${{ steps.collect.outputs.outcome }}
       reason: ${{ steps.collect.outputs.reason }}
-      # The run token sealed to preflight's handoff key: only a job holding the ledger
-      # token can open it. Publish uses it for its own evidence fetch.
-      run_token_sealed: ${{ steps.session.outputs.run_token_sealed }}
       checks: ${{ steps.checks.outputs.checks }}
       notes_b64: ${{ steps.handoff.outputs.notes_b64 }}
       patch_sha256: ${{ steps.handoff.outputs.patch_sha256 }}
@@ -183,25 +186,28 @@ jobs:
       #
       # Runs before any agent code exists on this runner, and uses up the run's only
       # session, so code that runs later cannot open another one. The OIDC token and the
-      # run token are masked before anything else happens with them.
+      # run token are masked before anything else happens with them. The server freezes
+      # the run's evidence at this moment; the agent and publish both read that snapshot.
+      # The audience (logged; not secret) must equal the server's configured audience:
+      # vars.OIDC_AUDIENCE if set, else the DIAG_API_URL origin.
       - name: Open the run session
         id: session
         env:
           DIAG_API_URL: ${{ vars.DIAG_API_URL || 'https://cliplite-diagnostics-259831913953.us-east4.run.app' }}
+          OIDC_AUDIENCE: ${{ vars.OIDC_AUDIENCE }}
           RUN_ID: ${{ needs.preflight.outputs.run_id }}
           ROW_ATTEMPT: ${{ needs.preflight.outputs.row_attempt }}
           GH_RUN_ATTEMPT: ${{ github.run_attempt }}
-          HANDOFF_PUB: ${{ needs.preflight.outputs.handoff_pub }}
         run: |
           T="$RUNNER_TEMP"
           # "Re-run failed jobs" reuses preflight's row from an earlier attempt; the server
           # binds a session to the row's own attempt, so this attempt cannot open one.
-          if [ "$ROW_ATTEMPT" != "$GH_RUN_ATTEMPT" ]; then
+          if [ -n "$ROW_ATTEMPT" ] && [ "$ROW_ATTEMPT" != "$GH_RUN_ATTEMPT" ]; then
             echo rerun_needs_all_jobs > "$T/agent-run/reason"
             echo "the ledger row belongs to attempt $ROW_ATTEMPT; use Re-run all jobs"
             exit 1
           fi
-          node tools/agent/api.mjs session --id "$RUN_ID" --handoff-pub "$HANDOFF_PUB"
+          node tools/agent/api.mjs session --id "$RUN_ID"
           echo evidence_unavailable > "$T/agent-run/reason"
 
       - name: Fetch evidence
@@ -415,7 +421,8 @@ jobs:
     needs: [preflight, agent]
     if: always() && needs.preflight.outputs.run == 'true'
     runs-on: ubuntu-latest
-    environment: agent
+    # Holds AGENT_LEDGER_TOKEN (and nothing the agent job could see).
+    environment: agent-ledger
     timeout-minutes: 15
     permissions:
       contents: write
@@ -436,17 +443,28 @@ jobs:
           node-version: 22
 
       # Copies taken before the patch is applied, so the patch cannot change the checks.
+      # A "Re-run failed jobs" attempt reuses preflight's row from an earlier attempt: its
+      # evidence snapshot is gone once that row was finished, so this attempt only reports
+      # (rerun_needs_all_jobs) and closes the row.
       - name: Keep trusted copies of the tooling
+        id: trusted
         env:
           AGENT_OUTCOME: ${{ needs.agent.outputs.outcome }}
           AGENT_REASON: ${{ needs.agent.outputs.reason }}
+          ROW_ATTEMPT: ${{ needs.preflight.outputs.row_attempt }}
+          GH_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           T="$RUNNER_TEMP"
           mkdir -p "$T/trusted"
           cp tools/agent/guard.mjs tools/agent/compose.mjs tools/agent/api.mjs .github/pull_request_template.md "$T/trusted/"
-          if [ "$AGENT_OUTCOME" = ready ]; then
+          if [ -n "$ROW_ATTEMPT" ] && [ "$ROW_ATTEMPT" != "$GH_RUN_ATTEMPT" ]; then
+            echo rerun_needs_all_jobs > "$T/reason"
+            echo "rerun=true" >> "$GITHUB_OUTPUT"
+          elif [ "$AGENT_OUTCOME" = ready ]; then
+            echo "rerun=false" >> "$GITHUB_OUTPUT"
             echo patch_missing > "$T/reason"
           else
+            echo "rerun=false" >> "$GITHUB_OUTPUT"
             r="$AGENT_REASON"
             [[ "$r" =~ ^[a-z_]{1,40}$ ]] || r=error
             echo "$r" > "$T/reason"
@@ -454,7 +472,7 @@ jobs:
 
       - name: Receive patch
         id: receive
-        if: needs.agent.outputs.outcome == 'ready'
+        if: needs.agent.outputs.outcome == 'ready' && steps.trusted.outputs.rerun == 'false'
         env:
           PATCH_1: ${{ needs.agent.outputs.patch_1 }}
           PATCH_2: ${{ needs.agent.outputs.patch_2 }}
@@ -482,20 +500,21 @@ jobs:
           node "$RUNNER_TEMP/trusted/guard.mjs" precheck --patch "$RUNNER_TEMP/patch.diff"
           echo "ok=true" >> "$GITHUB_OUTPUT"
 
-      # Fetched again from the server, not taken from the agent job. The run token arrives
-      # sealed to the handoff key, which only a job holding the ledger token can derive; it
-      # is masked as soon as it is opened. It still works because the run is finished last.
-      # A missing or tampered token fails closed (evidence_unavailable).
+      # Fetched from the server with the ledger token, never taken from the agent job: the
+      # evidence snapshot frozen when the agent's session opened, i.e. exactly what the
+      # agent saw. Only the server's 404 `no_evidence` (the session opened without
+      # evidence) lets the leak check run with no evidence file; anything else (no session,
+      # finished run, unknown run, network) fails closed with evidence_unavailable.
       - name: Fetch evidence for the leak check
         if: steps.precheck.outputs.ok == 'true'
         env:
           AGENT_LEDGER_TOKEN: ${{ secrets.AGENT_LEDGER_TOKEN }}
           DIAG_API_URL: ${{ vars.DIAG_API_URL || 'https://cliplite-diagnostics-259831913953.us-east4.run.app' }}
           RUN_ID: ${{ needs.preflight.outputs.run_id }}
-          SEALED_RUN_TOKEN: ${{ needs.agent.outputs.run_token_sealed }}
         run: |
           echo evidence_unavailable > "$RUNNER_TEMP/reason"
-          node "$RUNNER_TEMP/trusted/api.mjs" evidence --id "$RUN_ID" --out "$RUNNER_TEMP/evidence.json"
+          rm -f "$RUNNER_TEMP/evidence.json"
+          node "$RUNNER_TEMP/trusted/api.mjs" evidence-snapshot --id "$RUN_ID" --out "$RUNNER_TEMP/evidence.json"
 
       # Apply to the clean checkout (persist-credentials: false; no hooks or filters run),
       # then judge git's own view of the index, not our parse of the patch text. The PR body
@@ -615,9 +634,10 @@ jobs:
 
       # Always closes the ledger row opened in preflight, even when everything above failed.
       # Outcome and pr_url only: the server metered every call itself. Finishing also
-      # revokes the run token. A 409 means the row was already finished (a "Re-run failed
-      # jobs" attempt reuses preflight's row, and its agent job cannot open a session on
-      # it, so nothing more was spent); that counts as done.
+      # revokes the run token and clears the evidence snapshot. 5xx and network errors are
+      # retried. A 409 (already finished) counts as done only on a "Re-run failed jobs"
+      # attempt, whose agent job cannot open a session on the earlier attempt's row; on the
+      # row's own attempt it means something else finished the row, and the step fails.
       - name: Finish ledger row
         if: always() && needs.preflight.outputs.run_id != ''
         env:
@@ -626,7 +646,11 @@ jobs:
           RUN_ID: ${{ needs.preflight.outputs.run_id }}
           OUTCOME: ${{ steps.final.outputs.outcome }}
           PR_URL: ${{ steps.pr.outputs.pr_url }}
+          ROW_ATTEMPT: ${{ needs.preflight.outputs.row_attempt }}
+          GH_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           T="$RUNNER_TEMP"
+          rerun=false
+          if [ "$ROW_ATTEMPT" != "$GH_RUN_ATTEMPT" ]; then rerun=true; fi
           node "$T/trusted/compose.mjs" finish-body --outcome "${OUTCOME:-error}" --pr-url "$PR_URL" --out "$T/finish.json"
-          node "$T/trusted/api.mjs" finish-run --id "$RUN_ID" --body "$T/finish.json"
+          node "$T/trusted/api.mjs" finish-run --id "$RUN_ID" --body "$T/finish.json" --rerun "$rerun"

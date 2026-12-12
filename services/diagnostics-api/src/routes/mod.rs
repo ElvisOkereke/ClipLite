@@ -66,6 +66,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/agent/runs/{id}/finish", post(agent::finish_run))
         .route("/api/agent/runs/{id}/session", post(agent::open_session))
         .route("/api/agent/runs/{id}/evidence", get(agent::run_evidence))
+        .route("/api/agent/runs/{id}/evidence-snapshot", get(agent::evidence_snapshot))
         .route("/api/agent/{*rest}", any(agent::not_found))
         .layer(timeout(COMPLETE_TIMEOUT));
     // The model proxy: exactly two POST paths, 404 for anything else under it. Responses

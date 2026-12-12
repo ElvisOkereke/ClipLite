@@ -25,8 +25,12 @@ fn agent_req(method: &str, uri: &str, token: Option<&str>) -> Request<Body> {
 }
 
 /// The ledger routes: (method, uri).
-const LEDGER_ROUTES: [(&str, &str); 3] =
-    [("GET", "/api/agent/budget"), ("POST", "/api/agent/runs"), ("POST", "/api/agent/runs/1/finish")];
+const LEDGER_ROUTES: [(&str, &str); 4] = [
+    ("GET", "/api/agent/budget"),
+    ("POST", "/api/agent/runs"),
+    ("POST", "/api/agent/runs/1/finish"),
+    ("GET", "/api/agent/runs/1/evidence-snapshot"),
+];
 /// The run-session routes (OIDC or run token), which exist only alongside the ledger.
 const RUN_ROUTES: [(&str, &str); 2] = [("GET", "/api/agent/runs/1/evidence"), ("POST", "/api/agent/runs/1/session")];
 

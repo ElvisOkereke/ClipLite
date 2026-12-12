@@ -206,6 +206,8 @@ The owner chose:
    - **Run tokens:** the agent job exchanges a **GitHub Actions OIDC token** for a **run token**. The server checks the issuer, `repository_id = 1226809013`, the workflow ref `.github/workflows/agent.yml@refs/heads/main`, `environment = agent`, and that `run_id` matches the row. The run token is random, stored hashed, and valid for at most 3 h. It only works for that run's issue evidence and its model calls, and it dies when the run finishes.
    - **Metering:** Claude Code points `ANTHROPIC_BASE_URL` at `/api/agent/llm` with the run token. The server meters every call with the Task 6 rules: the path allowlist, reservations, charged aborts, and the run and monthly caps. It records spend itself. **No cost is taken from the runner.**
    - **What the runner holds:** no Fuel iX key, no evidence token and no ledger token. Only preflight and publish hold the ledger token; they run on Ubuntu and execute no agent code.
+   - **Environments (ruling R17):** the ledger token lives in environment `agent-ledger` (main only), used by preflight and publish. Environment `agent`, which the agent job needs for the OIDC check, holds no secrets.
+   - **Evidence snapshot (ruling R17):** when the session opens, the server freezes the run's evidence on the row. The run token reads that snapshot, and publish reads the same snapshot with the ledger token (`GET /api/agent/runs/{id}/evidence-snapshot`) for its leak check. So both see exactly what the agent saw. The snapshot is cleared when the run finishes.
    - **Timeout:** Cloud Run's request timeout rises to 900 s for streaming.
    - **Retired:** `tools/agent/proxy.mjs`.
 2. **A GitHub App creates issues and comments.**

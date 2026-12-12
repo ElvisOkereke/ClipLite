@@ -5,17 +5,19 @@
 //   api.mjs create-run --issue n --label l --model m --gh-run-id r --gh-attempt a
 //                                                                env AGENT_LEDGER_TOKEN
 //       Opens the ledger row for this GitHub run attempt (label + ':rerun' from attempt 2).
-//       Writes run_id, row_attempt and handoff_pub to GITHUB_OUTPUT.
-//   api.mjs session --id n --handoff-pub k                       env ACTIONS_ID_TOKEN_REQUEST_URL/_TOKEN
-//       Requests a GitHub OIDC token (audience DIAG_API_URL) and exchanges it for the run
-//       token. Masks both, writes run_token and run_token_sealed to GITHUB_OUTPUT.
-//   api.mjs evidence --id n --out <file>                         env AGENT_RUN_TOKEN, or
-//                                                                env SEALED_RUN_TOKEN + AGENT_LEDGER_TOKEN
-//       404 = no evidence (exit 0). Masks the evidence log lines.
-//   api.mjs finish-run --id n --body <file>                      env AGENT_LEDGER_TOKEN
-// All take DIAG_API_URL from the environment.
+//       Writes run_id and row_attempt to GITHUB_OUTPUT.
+//   api.mjs session --id n                                       env ACTIONS_ID_TOKEN_REQUEST_URL/_TOKEN
+//       Requests a GitHub OIDC token (audience OIDC_AUDIENCE, default the DIAG_API_URL
+//       origin) and exchanges it for the run token. Masks both; writes run_token to the
+//       step's GITHUB_OUTPUT. The server freezes the run's evidence at this moment.
+//   api.mjs evidence --id n --out <file>                         env AGENT_RUN_TOKEN
+//       The run's evidence snapshot. 404 = no evidence (exit 0, no file).
+//   api.mjs evidence-snapshot --id n --out <file>                env AGENT_LEDGER_TOKEN
+//       The same snapshot for the publish job. Only 404 `no_evidence` (the session opened
+//       without evidence) means "none" (exit 0, no file); anything else fails (exit 1).
+//   api.mjs finish-run --id n --body <file> [--rerun true]       env AGENT_LEDGER_TOKEN
+// Evidence log lines are masked. All take DIAG_API_URL from the environment.
 import fs from 'node:fs';
-import crypto from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { MIN_LEAK_LEN } from './guard.mjs';
 
@@ -31,6 +33,15 @@ export function apiBase(raw = process.env.DIAG_API_URL) {
   const u = new URL(raw || '');
   if (u.protocol !== 'https:') throw new Error('DIAG_API_URL must be https');
   return u.origin;
+}
+
+// The OIDC audience: OIDC_AUDIENCE when set (it must equal the server's configured
+// audience), else the API origin. Not secret.
+export function oidcAudience(env = process.env) {
+  const a = (env.OIDC_AUDIENCE || '').trim();
+  if (!a) return apiBase(env.DIAG_API_URL);
+  if (!/^https:\/\/[^\s]+$/.test(a)) throw new Error('OIDC_AUDIENCE must be an https URL');
+  return a.replace(/\/+$/, '');
 }
 
 function envToken(name) {
@@ -69,6 +80,8 @@ function writeOutputs(obj) {
   fs.appendFileSync(file, lines.join(''));
 }
 
+const mask = (v) => process.stdout.write(`::add-mask::${v}\n`);
+
 // --- Ledger row ----------------------------------------------------------
 
 // The row for one GitHub run attempt. The server keeps one row per (run id, attempt); a
@@ -84,80 +97,31 @@ export function createRunBody({ issue, label, model, ghRunId, ghAttempt }) {
   };
 }
 
-// Closes a row with outcome and pr_url only (the server meters spend itself). A 409 means
-// the row was already finished: a "Re-run failed jobs" attempt reuses preflight's row, and
-// its agent job cannot open a session on it, so nothing more was spent. That is success.
-export async function finishRun({ id, body, call, log = console.log }) {
-  const res = await call('POST', `/api/agent/runs/${id}/finish`, body);
-  log(`finish-run: HTTP ${res.status} outcome=${body.outcome}`);
-  if (res.status >= 200 && res.status < 300) return true;
-  if (res.status === 409) { log('finish-run: the row was already finished (re-run of failed jobs)'); return true; }
-  return false;
-}
+const RETRY_DELAYS_MS = [2000, 5000];
 
-// --- Run-token handoff to the publish job -------------------------------
-//
-// The publish job needs the run token for its authoritative evidence fetch, but a masked
-// value in a job output is dropped, and the token should not sit in GitHub's job-output
-// store in the clear. So the agent job seals it to an X25519 public key that preflight
-// derives from the ledger token and the row id. Only jobs holding the ledger token
-// (preflight, publish) can derive the private key; the agent job never sees it.
-
-const PKCS8_X25519 = Buffer.from('302e020100300506032b656e04220420', 'hex');
-const SPKI_X25519 = Buffer.from('302a300506032b656e032100', 'hex');
-const SEAL_AAD = Buffer.from('cliplite-agent-run-token-v1');
-
-function b64u(buf) { return Buffer.from(buf).toString('base64url'); }
-
-function privateFromRaw(raw) {
-  return crypto.createPrivateKey({ key: Buffer.concat([PKCS8_X25519, raw]), format: 'der', type: 'pkcs8' });
-}
-
-function rawPublic(key) {
-  return crypto.createPublicKey(key).export({ format: 'der', type: 'spki' }).subarray(SPKI_X25519.length);
-}
-
-function publicFromB64(s) {
-  const raw = Buffer.from(String(s || ''), 'base64url');
-  if (raw.length !== 32) throw new Error('handoff key is malformed');
-  return crypto.createPublicKey({ key: Buffer.concat([SPKI_X25519, raw]), format: 'der', type: 'spki' });
-}
-
-export function handoffKey(ledgerToken, rowId) {
-  if (!ledgerToken) throw new Error('ledger token missing');
-  const raw = Buffer.from(crypto.hkdfSync('sha256', ledgerToken, 'cliplite-agent-handoff-v1', `row:${posInt(rowId, 'run id')}`, 32));
-  const privateKey = privateFromRaw(raw);
-  return { privateKey, publicB64: b64u(rawPublic(privateKey)) };
-}
-
-function aeadKey(shared, epkRaw) {
-  return Buffer.from(crypto.hkdfSync('sha256', shared, epkRaw, 'cliplite-agent-seal-v1', 32));
-}
-
-export function seal(plaintext, publicB64) {
-  const pub = publicFromB64(publicB64);
-  const eph = crypto.generateKeyPairSync('x25519');
-  const epkRaw = rawPublic(eph.privateKey);
-  const key = aeadKey(crypto.diffieHellman({ privateKey: eph.privateKey, publicKey: pub }), epkRaw);
-  const iv = crypto.randomBytes(12);
-  const c = crypto.createCipheriv('aes-256-gcm', key, iv);
-  c.setAAD(SEAL_AAD);
-  const ct = Buffer.concat([c.update(String(plaintext), 'utf8'), c.final()]);
-  return b64u(Buffer.concat([epkRaw, iv, c.getAuthTag(), ct]));
-}
-
-export function unseal(sealed, privateKey) {
-  const buf = Buffer.from(String(sealed || ''), 'base64url');
-  if (buf.length < 32 + 12 + 16 + 1) throw new Error('sealed token is malformed');
-  const epkRaw = buf.subarray(0, 32);
-  const key = aeadKey(crypto.diffieHellman({ privateKey, publicKey: publicFromB64(b64u(epkRaw)) }), epkRaw);
-  const d = crypto.createDecipheriv('aes-256-gcm', key, buf.subarray(32, 44));
-  d.setAAD(SEAL_AAD);
-  d.setAuthTag(buf.subarray(44, 60));
-  try {
-    return Buffer.concat([d.update(buf.subarray(60)), d.final()]).toString('utf8');
-  } catch {
-    throw new Error('sealed token does not open');
+// Closes a row with outcome and pr_url only (the server meters spend itself). Retries a
+// 5xx or a network error/timeout up to twice. A 409 means the row was already finished:
+// that is expected only on a "Re-run failed jobs" attempt (`rerun`), which reuses
+// preflight's row from an earlier attempt and cannot open a session on it. On the row's own
+// attempt a 409 means something else finished it, which is reported as a failure.
+export async function finishRun({ id, body, rerun = false, call, log = console.log, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+  for (let i = 0; ; i++) {
+    let status;
+    try {
+      status = (await call('POST', `/api/agent/runs/${id}/finish`, body)).status;
+    } catch (e) {
+      status = `network (${String(e?.name || 'error')})`;
+    }
+    log(`finish-run: ${typeof status === 'number' ? `HTTP ${status}` : status} outcome=${body.outcome}`);
+    if (typeof status === 'number' && status >= 200 && status < 300) return true;
+    if (status === 409) {
+      if (rerun) { log('finish-run: the row was finished by an earlier attempt (re-run of failed jobs)'); return true; }
+      log('finish-run: the row was already finished on its own attempt; something else finished it');
+      return false;
+    }
+    const retryable = typeof status !== 'number' || status >= 500;
+    if (!retryable || i >= RETRY_DELAYS_MS.length) return false;
+    await sleep(RETRY_DELAYS_MS[i]);
   }
 }
 
@@ -190,9 +154,19 @@ export async function openSession({ id, oidcToken, call, mask }) {
   return token;
 }
 
-const mask = (v) => process.stdout.write(`::add-mask::${v}\n`);
-
 // --- Evidence ----------------------------------------------------------------
+
+// What to do with an evidence response: 'write' (200), 'none' or 'fail'. With
+// `strictNone`, only the server's 404 `no_evidence` (the session opened without evidence)
+// counts as none; an unknown run, no session or a finished run fails closed.
+export async function evidenceDisposition(res, { strictNone }) {
+  if (res.status === 200) return 'write';
+  if (res.status !== 404) return 'fail';
+  if (!strictNone) return 'none';
+  let code;
+  try { code = (await res.json())?.code; } catch { code = undefined; }
+  return code === 'no_evidence' ? 'none' : 'fail';
+}
 
 // Masks evidence log lines in the rest of the job's log (best effort; the guard is the check).
 function maskEvidence(evidence) {
@@ -207,12 +181,16 @@ function maskEvidence(evidence) {
   return lines.size;
 }
 
-function runTokenFromEnv(id) {
-  if ((process.env.AGENT_RUN_TOKEN || '').trim()) return envToken('AGENT_RUN_TOKEN');
-  const sealed = envToken('SEALED_RUN_TOKEN');
-  const t = unseal(sealed, handoffKey(envToken('AGENT_LEDGER_TOKEN'), id).privateKey);
-  mask(t);
-  return t;
+async function fetchEvidence({ path, token, out, strictNone, what }) {
+  const res = await call('GET', path, token);
+  const d = await evidenceDisposition(res, { strictNone });
+  if (d === 'none') { console.log(`${what}: none for this run`); return; }
+  if (d === 'fail') { console.log(`${what}: HTTP ${res.status}`); process.exit(1); }
+  const text = await res.text();
+  const ev = JSON.parse(text);
+  const masked = maskEvidence(ev);
+  fs.writeFileSync(out, text, { mode: 0o600 });
+  console.log(`${what}: ${Array.isArray(ev.reports) ? ev.reports.length : 0} report(s), ${masked} line(s) masked`);
 }
 
 async function main() {
@@ -228,50 +206,50 @@ async function main() {
       break;
     }
     case 'create-run': {
-      const ledger = envToken('AGENT_LEDGER_TOKEN');
       const body = createRunBody({ issue: a.issue, label: a.label, model: a.model, ghRunId: a['gh-run-id'], ghAttempt: a['gh-attempt'] });
-      const res = await call('POST', '/api/agent/runs', ledger, body);
+      const res = await call('POST', '/api/agent/runs', envToken('AGENT_LEDGER_TOKEN'), body);
       if (res.status !== 201) { console.log(`create-run: HTTP ${res.status}`); process.exit(1); }
       const id = posInt((await res.json()).id, 'run id');
-      writeOutputs({ run_id: id, row_attempt: body.github_run_attempt, handoff_pub: handoffKey(ledger, id).publicB64 });
+      writeOutputs({ run_id: id, row_attempt: body.github_run_attempt });
       console.log(`create-run: id ${id} (attempt ${body.github_run_attempt})`);
       break;
     }
     case 'session': {
       const id = posInt(a.id, 'run id');
-      publicFromB64(a['handoff-pub']); // fail before spending the one session on a bad key
+      const audience = oidcAudience();
+      console.log(`session: OIDC audience ${audience}`);
       const oidc = await requestOidc({
         requestUrl: process.env.ACTIONS_ID_TOKEN_REQUEST_URL,
         requestToken: process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN,
-        audience: apiBase(),
+        audience,
       });
       mask(oidc);
       const token = await openSession({ id, oidcToken: oidc, call, mask });
-      writeOutputs({ run_token: token, run_token_sealed: seal(token, a['handoff-pub']) });
+      writeOutputs({ run_token: token });
       console.log(`session: opened for run ${id}`);
       break;
     }
     case 'evidence': {
       const id = posInt(a.id, 'run id');
-      const res = await call('GET', `/api/agent/runs/${id}/evidence`, runTokenFromEnv(id));
-      if (res.status === 404) { console.log('evidence: none for this issue'); break; }
-      if (res.status !== 200) { console.log(`evidence: HTTP ${res.status}`); process.exit(1); }
-      const text = await res.text();
-      const ev = JSON.parse(text);
-      const masked = maskEvidence(ev);
-      fs.writeFileSync(a.out, text, { mode: 0o600 });
-      console.log(`evidence: ${Array.isArray(ev.reports) ? ev.reports.length : 0} report(s), ${masked} line(s) masked`);
+      await fetchEvidence({ path: `/api/agent/runs/${id}/evidence`, token: envToken('AGENT_RUN_TOKEN'), out: a.out, strictNone: false, what: 'evidence' });
+      break;
+    }
+    case 'evidence-snapshot': {
+      const id = posInt(a.id, 'run id');
+      await fetchEvidence({ path: `/api/agent/runs/${id}/evidence-snapshot`, token: envToken('AGENT_LEDGER_TOKEN'), out: a.out, strictNone: true, what: 'evidence snapshot' });
       break;
     }
     case 'finish-run': {
       const body = JSON.parse(fs.readFileSync(a.body, 'utf8'));
       const ledger = envToken('AGENT_LEDGER_TOKEN');
-      const ok = await finishRun({ id: posInt(a.id, 'id'), body, call: (method, path, b) => call(method, path, ledger, b) });
+      const ok = await finishRun({
+        id: posInt(a.id, 'id'), body, rerun: a.rerun === 'true', call: (method, path, b) => call(method, path, ledger, b),
+      });
       if (!ok) process.exit(1);
       break;
     }
     default:
-      console.error('usage: api.mjs budget|create-run|session|evidence|finish-run ...');
+      console.error('usage: api.mjs budget|create-run|session|evidence|evidence-snapshot|finish-run ...');
       process.exit(2);
   }
 }

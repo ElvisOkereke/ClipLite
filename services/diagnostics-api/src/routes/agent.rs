@@ -2,8 +2,10 @@
 //!
 //! - **Ledger token** (`AGENT_LEDGER_TOKEN`): the monthly budget, opening a run (with its
 //!   GitHub run id and attempt, one row per attempt; the cap comes from the label) and
-//!   finishing it. Only the workflow's
-//!   preflight and publish jobs hold it; they run no agent code.
+//!   finishing it, and reading a run's evidence snapshot for the publish job's leak check.
+//!   Only the workflow's preflight and publish jobs hold it; they run no agent code.
+//! - **Evidence snapshot:** the run's evidence is frozen on the row when its session opens,
+//!   so the agent and the publish job see the same reports. It is cleared at finish.
 //! - **Sessions:** the agent job exchanges a GitHub Actions OIDC token for a **run token**
 //!   (`POST /api/agent/runs/{id}/session`, see [`crate::oidc`]). One session per run; the
 //!   token is 32 random bytes, stored only as its SHA-256, and valid until the run finishes
@@ -120,7 +122,14 @@ pub async fn not_found() -> AppError {
     AppError::not_found("endpoint")
 }
 
-/// `GET /api/agent/runs/{id}/evidence` (that run's token): the evidence of the run's issue.
+/// 404 `no_evidence`: the run's session opened while its issue had no eligible evidence.
+/// Distinct from every other 404, so a caller can tell "ran without evidence" apart.
+fn no_evidence() -> AppError {
+    AppError::new(StatusCode::NOT_FOUND, "no_evidence", "the run has no evidence")
+}
+
+/// `GET /api/agent/runs/{id}/evidence` (that run's token): the evidence snapshot taken when
+/// the run's session opened, so later reports never change what the run sees.
 pub async fn run_evidence(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
@@ -136,7 +145,51 @@ pub async fn run_evidence(
     if id.parse::<i64>().ok() != Some(run.id) {
         return Err(unauthorized());
     }
-    issue_evidence(&state, run.issue_number).await
+    let snapshot: Option<Value> = sqlx::query_scalar("SELECT evidence_snapshot FROM agent_runs WHERE id = $1")
+        .bind(run.id)
+        .fetch_one(&state.db)
+        .await?;
+    snapshot.map(Json).ok_or_else(no_evidence)
+}
+
+/// `GET /api/agent/runs/{id}/evidence-snapshot` (ledger token): the same snapshot, for the
+/// publish job's leak check. 200 with the snapshot; 404 `no_evidence` when the session
+/// opened without evidence; 409 `no_session` before a session opened; 409
+/// `already_finished` once the run finished (the snapshot is cleared then); 404 for an
+/// unknown run.
+pub async fn evidence_snapshot(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    gate(&state, &ip, &headers)?;
+    let id: i64 = id.parse().map_err(|_| AppError::not_found("run"))?;
+    let row = sqlx::query(
+        "SELECT finished_at IS NOT NULL AS finished, session_opened_at IS NOT NULL AS opened, evidence_snapshot
+         FROM agent_runs WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| AppError::not_found("run"))?;
+    if row.get::<bool, _>("finished") {
+        return Err(AppError::new(StatusCode::CONFLICT, "already_finished", "the run is already finished"));
+    }
+    if !row.get::<bool, _>("opened") {
+        return Err(AppError::new(StatusCode::CONFLICT, "no_session", "the run has not opened a session"));
+    }
+    row.get::<Option<Value>, _>("evidence_snapshot").map(Json).ok_or_else(no_evidence)
+}
+
+/// The evidence of issue `number` as the agent would see it, or `None` when there is none.
+pub async fn issue_evidence_snapshot(state: &AppState, number: i32) -> AppResult<Option<Value>> {
+    match issue_evidence(state, number).await {
+        Ok(Json(v)) => Ok(Some(v)),
+        // Both "no linked group" and "no eligible report" are 404: no evidence.
+        Err(e) if e.status == StatusCode::NOT_FOUND => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// The evidence of issue `number`: the newest eligible reports of the group linked to it.
@@ -224,7 +277,7 @@ pub async fn open_session(
         AppError::new(StatusCode::UNAUTHORIZED, "unauthorized", "invalid OIDC token")
     })?;
     let row = sqlx::query(
-        "SELECT github_run_id, github_run_attempt, finished_at IS NOT NULL AS finished,
+        "SELECT issue_number, github_run_id, github_run_attempt, finished_at IS NOT NULL AS finished,
                 started_at + make_interval(hours => $2) <= now() AS expired,
                 session_opened_at IS NOT NULL AS opened
          FROM agent_runs WHERE id = $1",
@@ -248,12 +301,17 @@ pub async fn open_session(
     if opened {
         return Err(conflict_session());
     }
+    // Freeze the run's evidence now; the token and the snapshot are written by the one
+    // conditional UPDATE below, so a run with a session always has its snapshot (or NULL
+    // when there was no evidence). Built before the UPDATE: it reads bundles from storage.
+    let snapshot = issue_evidence_snapshot(&state, row.get("issue_number")).await?;
     let mut raw = [0u8; 32];
     getrandom::getrandom(&mut raw).map_err(|e| AppError::internal("run token", e))?;
     let token = URL_SAFE_NO_PAD.encode(raw);
     let done = sqlx::query_scalar::<_, i64>(
         "UPDATE agent_runs SET token_hash = $2, session_opened_at = now(),
-                token_expires_at = LEAST(now(), started_at) + make_interval(hours => $4)
+                token_expires_at = LEAST(now(), started_at) + make_interval(hours => $4),
+                evidence_snapshot = $6
          WHERE id = $1 AND session_opened_at IS NULL AND finished_at IS NULL AND github_run_id = $3
                AND github_run_attempt = $5 AND started_at + make_interval(hours => $4) > now()
          RETURNING id",
@@ -263,6 +321,7 @@ pub async fn open_session(
     .bind(identity.run_id)
     .bind(RUN_HOURS)
     .bind(identity.run_attempt)
+    .bind(&snapshot)
     .fetch_optional(&state.db)
     .await?;
     match done {
@@ -398,7 +457,7 @@ pub async fn finish_run(
     }
     let done = sqlx::query_scalar::<_, i64>(
         "UPDATE agent_runs SET finished_at = now(), outcome = $2, pr_url = $3,
-                token_expires_at = LEAST(token_expires_at, now())
+                token_expires_at = LEAST(token_expires_at, now()), evidence_snapshot = NULL
          WHERE id = $1 AND finished_at IS NULL RETURNING id",
     )
     .bind(id)

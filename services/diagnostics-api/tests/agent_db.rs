@@ -61,16 +61,19 @@ async fn link_issue(db: &PgPool, n: i32) {
 }
 
 /// Evidence for issue `n`, read the way the agent does: through a run for that issue,
-/// with the run's token.
+/// with the run's token. The snapshot is built the way a session open builds it (the
+/// session itself is covered with real OIDC tokens in agent_llm_db.rs).
 async fn evidence(t: &TestApp, n: i32) -> (StatusCode, Value) {
     let token = hex::encode(uuid::Uuid::new_v4().as_bytes()) + &hex::encode(uuid::Uuid::new_v4().as_bytes());
+    let snapshot = cliplite_diagnostics_api::routes::agent::issue_evidence_snapshot(&t.state, n).await.unwrap();
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO agent_runs (issue_number, label, model, github_run_id, cap_usd, token_hash, token_expires_at,
-                                 session_opened_at)
-         VALUES ($1, 'agent:fix', 'm', 1, 5, $2, now() + interval '3 hours', now()) RETURNING id",
+                                 session_opened_at, evidence_snapshot)
+         VALUES ($1, 'agent:fix', 'm', 1, 5, $2, now() + interval '3 hours', now(), $3) RETURNING id",
     )
     .bind(n)
     .bind(cliplite_diagnostics_api::auth::secret_hash(&token))
+    .bind(&snapshot)
     .fetch_one(&t.state.db)
     .await
     .unwrap();

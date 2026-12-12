@@ -246,7 +246,7 @@ impl ModelPrice {
 
 pub type Prices = BTreeMap<String, ModelPrice>;
 
-/// The Global Constraints table (same base values as `tools/agent/prices.json`), plus
+/// The Global Constraints table (the base values of the retired `tools/agent/prices.json`), plus
 /// haiku-5-5's long-context tier above 100K tokens (ruling R9).
 pub fn default_prices() -> Prices {
     let p = |input, output, cache_read, cache_write| ModelPrice {
@@ -1493,9 +1493,17 @@ mod tests {
         (a - b).abs() < 1e-9
     }
 
+    /// The Global Constraints table in the `AGENT_PRICES_JSON` format (formerly
+    /// `tools/agent/prices.json`, retired with the runner-side proxy).
+    const PRICES_JSON: &str = r#"{
+  "claude-sonnet-5-5": { "input": 2, "output": 10, "cache_read": 0.10, "cache_write": 2.50 },
+  "claude-opus-5-5": { "input": 4, "output": 20, "cache_read": 0.20, "cache_write": 5.00 },
+  "claude-haiku-5-5": { "input": 0.10, "output": 0.50, "cache_read": 0.01, "cache_write": 0.125 }
+}"#;
+
     #[test]
-    fn default_prices_match_prices_json() {
-        let file: Prices = serde_json::from_str(include_str!("../../../tools/agent/prices.json")).unwrap();
+    fn default_prices_match_the_global_constraints_table() {
+        let file: Prices = serde_json::from_str(PRICES_JSON).unwrap();
         let mut ours = default_prices();
         // The long-context tier is the server's addition (ruling R9).
         ours.get_mut("claude-haiku-5-5").unwrap().long_context = None;
@@ -1917,7 +1925,7 @@ mod tests {
 
     #[test]
     fn price_tables_are_validated() {
-        let ok = include_str!("../../../tools/agent/prices.json");
+        let ok = PRICES_JSON;
         let parsed = parse_prices(ok).unwrap();
         assert_eq!(parsed["claude-sonnet-5-5"], default_prices()["claude-sonnet-5-5"]);
         let missing = r#"{"claude-sonnet-5-5":{"input":2,"output":10,"cache_read":0.1,"cache_write":2.5}}"#;
