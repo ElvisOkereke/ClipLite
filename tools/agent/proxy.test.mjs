@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { costOf, usageFromSse, createProxy } from './proxy.mjs';
+import { costOf, usageFromSse, createProxy, resolveModel } from './proxy.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const prices = JSON.parse(fs.readFileSync(path.join(here, 'prices.json'), 'utf8'));
@@ -76,7 +76,9 @@ function request(port, { method = 'POST', url = '/v1/messages', headers = {}, bo
     const req = http.request({ host: '127.0.0.1', port, method, path: url, headers }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
-      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString() }));
+      const done = () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString() });
+      res.on('end', done);
+      res.on('close', done);
     });
     req.on('error', reject);
     req.end(body);
@@ -284,4 +286,134 @@ test('CLI refuses to start without a key', async () => {
   ], { env: { ...process.env, FUELIX_API_KEY: '' } });
   const code = await new Promise((r) => child.on('exit', r));
   assert.notEqual(code, 0);
+});
+
+test('model ids: @default and dated ids resolve to their price entry', () => {
+  assert.equal(resolveModel('claude-haiku-5-5@default', prices), 'claude-haiku-5-5');
+  assert.equal(resolveModel('claude-sonnet-5-5-20261201', prices), 'claude-sonnet-5-5');
+  assert.equal(resolveModel('claude-sonnet-5-5@20261201', prices), 'claude-sonnet-5-5');
+  assert.equal(resolveModel('mystery', prices), undefined);
+  const one = { input_tokens: 1_000_000 };
+  assert.ok(Math.abs(costOf(one, 'claude-haiku-5-5@default', prices) - 0.1) < 1e-9);
+  assert.ok(Math.abs(costOf(one, 'claude-sonnet-5-5-20261201', prices) - 2) < 1e-9);
+});
+
+test('response model with @default is priced as haiku end to end', async () => {
+  const body = JSON.stringify({ model: 'claude-haiku-5-5@default', usage: { input_tokens: 1_000_000, output_tokens: 0 } });
+  const t = await setup({ capUsd: 100, handler: (q, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(body); } });
+  try {
+    await request(t.port, { body: '{"model":"claude-haiku-5-5","max_tokens":10}' });
+    await sleep(30);
+    const s = t.usages.at(-1);
+    assert.ok(Math.abs(s.total_usd - 0.1) < 1e-9);
+    assert.deepEqual(Object.keys(s.model_costs), ['claude-haiku-5-5']);
+  } finally { t.close(); }
+});
+
+test('path allowlist: everything else is 404 and never reaches upstream', async () => {
+  const t = await setup({ capUsd: 100, handler: sseHandler });
+  try {
+    for (const url of ['/v1//messages', '/v1/messages/', '/v1/./messages', '/v1/%2e/messages', '/v1/models', '/v1/messages%2fcount_tokens', '/v1/messages/count_tokens/', '/V1/messages', '/']) {
+      const r = await request(t.port, { url });
+      assert.equal(r.status, 404, url);
+    }
+    // absolute-form target
+    const r = await new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port: t.port, method: 'POST', path: 'http://evil.example/v1/messages' }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+      req.on('error', reject);
+      req.end('{}');
+    });
+    assert.equal(r, 404);
+    assert.equal(t.seen.length, 0);
+    assert.equal(t.usages.length, 0);
+  } finally { t.close(); }
+});
+
+test('allowed paths keep their query string', async () => {
+  const t = await setup({ capUsd: 100, handler: (q, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); } });
+  try {
+    await request(t.port, { url: '/v1/messages/count_tokens?beta=true&x=1' });
+    assert.equal(t.seen[0].url, '/v1/messages/count_tokens?beta=true&x=1');
+  } finally { t.close(); }
+});
+
+test('concurrent requests: reservations stop the second one', async () => {
+  // opus reservation for a 32000 max_tokens default is about $0.64; cap 1 fits one, not two.
+  const t = await setup({ capUsd: 1, handler: (q, res) => {
+    setTimeout(() => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"model":"claude-opus-5-5","usage":{"input_tokens":1,"output_tokens":1}}'); }, 150);
+  } });
+  try {
+    const [a, b] = await Promise.all([request(t.port), (async () => { await sleep(20); return request(t.port); })()]);
+    assert.equal(a.status, 200);
+    assert.equal(b.status, 429);
+    assert.equal(t.seen.length, 1);
+    // after the first settles, the reservation is released and a new request fits
+    await sleep(30);
+    const c = await request(t.port);
+    assert.equal(c.status, 200);
+  } finally { t.close(); }
+});
+
+test('aborted stream with no usage is charged the reservation', async () => {
+  const t = await setup({ capUsd: 100, handler: (q, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('event: ping\ndata: {"type":"ping"}\n\n');
+    setTimeout(() => res.destroy(), 20);
+  } });
+  try {
+    const reqBody = '{"model":"claude-sonnet-5-5","max_tokens":1000}';
+    await request(t.port, { body: reqBody }).catch(() => {});
+    await sleep(80);
+    const expected = ((Buffer.byteLength(reqBody) / 4) * 2 + 1000 * 10) / 1e6;
+    const s = t.usages.at(-1);
+    assert.ok(s, 'summary written');
+    assert.ok(Math.abs(s.total_usd - expected) < 1e-12, `${s.total_usd} vs ${expected}`);
+  } finally { t.close(); }
+});
+
+test('2xx JSON without usage is charged the reservation', async () => {
+  const t = await setup({ capUsd: 100, handler: (q, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('not json'); } });
+  try {
+    await request(t.port, { body: '{"model":"claude-haiku-5-5","max_tokens":1000}' });
+    await sleep(30);
+    assert.ok(t.usages.at(-1).total_usd > 0);
+  } finally { t.close(); }
+});
+
+test('CLI: key with an embedded newline fails startup without printing it', async () => {
+  const bad = 'sk-secret-part-one\nsk-secret-part-two';
+  const child = spawn(process.execPath, [
+    path.join(here, 'proxy.mjs'), '--port', '0', '--upstream', 'http://127.0.0.1:1', '--cap-usd', '1',
+    '--prices', path.join(here, 'prices.json'), '--summary', path.join(os.tmpdir(), 'x2.json'),
+  ], { env: { ...process.env, FUELIX_API_KEY: bad } });
+  let out = '';
+  child.stdout.on('data', (d) => { out += d; });
+  child.stderr.on('data', (d) => { out += d; });
+  const code = await new Promise((r) => child.on('exit', r));
+  assert.notEqual(code, 0);
+  assert.ok(!out.includes('secret-part'));
+});
+
+test('CLI: prices file missing a model fails startup', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'proxy-prices-'));
+  const pf = path.join(dir, 'p.json');
+  fs.writeFileSync(pf, JSON.stringify({ 'claude-sonnet-5-5': prices['claude-sonnet-5-5'] }));
+  const child = spawn(process.execPath, [
+    path.join(here, 'proxy.mjs'), '--port', '0', '--upstream', 'http://127.0.0.1:1', '--cap-usd', '1',
+    '--prices', pf, '--summary', path.join(dir, 's.json'),
+  ], { env: { ...process.env, FUELIX_API_KEY: REAL_KEY } });
+  const code = await new Promise((r) => child.on('exit', r));
+  assert.notEqual(code, 0);
+});
+
+test('a forward that throws returns 502 and the proxy keeps serving', async () => {
+  const upstream = http.createServer((q, r) => r.end('{}'));
+  const upPort = await listen(upstream);
+  const proxy = createProxy({ upstream: `http://127.0.0.1:${upPort}`, apiKey: 'bad\nkey', capUsd: 1, prices });
+  const port = await listen(proxy);
+  try {
+    assert.equal((await request(port)).status, 502);
+    assert.equal((await request(port)).status, 502);
+    assert.equal((await request(port, { url: '/nope' })).status, 404);
+  } finally { proxy.closeAllConnections?.(); upstream.closeAllConnections?.(); proxy.close(); upstream.close(); }
 });

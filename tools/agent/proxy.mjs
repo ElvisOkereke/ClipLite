@@ -14,8 +14,30 @@ const DROP_REQ = new Set([
 ]);
 const DROP_RES = new Set(['connection', 'keep-alive', 'proxy-connection', 'upgrade']);
 
+export function resolveModel(id, prices) {
+  if (typeof id !== 'string' || !id) return undefined;
+  if (Object.hasOwn(prices, id)) return id;
+  const stripped = id.replace(/@.*$/, '').replace(/-\d{8}$/, '');
+  if (Object.hasOwn(prices, stripped)) return stripped;
+  let best;
+  for (const k of Object.keys(prices)) {
+    if (stripped.startsWith(k) && (!best || k.length > best.length)) best = k;
+  }
+  return best;
+}
+
+export function validatePrices(prices) {
+  for (const m of ['claude-sonnet-5-5', 'claude-opus-5-5', 'claude-haiku-5-5']) {
+    const p = prices?.[m];
+    if (!p) throw new Error(`prices missing entry for ${m}`);
+    for (const f of ['input', 'output', 'cache_read', 'cache_write']) {
+      if (!Number.isFinite(p[f]) || p[f] < 0) throw new Error(`prices.${m}.${f} must be a non-negative number`);
+    }
+  }
+}
+
 export function costOf(usage, model, prices) {
-  const p = prices[model] || prices[FALLBACK_MODEL];
+  const p = prices[resolveModel(model, prices) || FALLBACK_MODEL];
   const u = usage || {};
   const n = (k) => (Number.isFinite(u[k]) ? u[k] : 0);
   return (
@@ -94,11 +116,18 @@ function emptyTokens() {
   return { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
 }
 
+const ROUTE_MESSAGES = '/v1/messages';
+const ROUTE_COUNT = '/v1/messages/count_tokens';
+const DEFAULT_MAX_TOKENS = 32000;
+const BUDGET_BODY = '{"type":"error","error":{"type":"rate_limit_error","message":"agent run budget reached"}}';
+
 export function createProxy({ upstream, apiKey, capUsd, prices, onUsage }) {
+  validatePrices(prices);
   const base = new URL(upstream);
   const transport = base.protocol === 'https:' ? https : http;
   const basePath = base.pathname.replace(/\/+$/, '');
   const state = { model_costs: {}, total_usd: 0, tokens: emptyTokens(), requests: 0, capped: false };
+  let reserved = 0; // worst-case cost of in-flight metered requests
 
   const snapshot = () => ({
     model_costs: { ...state.model_costs },
@@ -108,12 +137,26 @@ export function createProxy({ upstream, apiKey, capUsd, prices, onUsage }) {
     capped: state.capped,
   });
 
-  function record(usage, model) {
-    const cost = costOf(usage, model, prices);
-    const key = prices[model] ? model : FALLBACK_MODEL;
-    state.model_costs[key] = (state.model_costs[key] || 0) + cost;
+  function reply(res, status, body) {
+    if (res.headersSent) { res.destroy(); return; }
+    res.writeHead(status, { 'content-type': 'application/json' });
+    res.end(body);
+  }
+
+  // usage === null means "no usage observed": charge the reservation instead.
+  function settle(usage, modelKey, reservation, chargeReservationIfMissing) {
+    reserved = Math.max(0, reserved - reservation);
+    let cost;
+    if (usage) {
+      cost = costOf(usage, modelKey, prices);
+      for (const k of USAGE_KEYS) state.tokens[k] += usage[k] || 0;
+    } else if (chargeReservationIfMissing) {
+      cost = reservation;
+    } else {
+      return;
+    }
+    state.model_costs[modelKey] = (state.model_costs[modelKey] || 0) + cost;
     state.total_usd += cost;
-    for (const k of USAGE_KEYS) state.tokens[k] += usage[k] || 0;
     state.requests += 1;
     state.capped = state.total_usd >= capUsd;
     if (onUsage) {
@@ -122,27 +165,57 @@ export function createProxy({ upstream, apiKey, capUsd, prices, onUsage }) {
   }
 
   const server = http.createServer((req, res) => {
-    if (state.total_usd >= capUsd) {
-      state.capped = true;
+    const target = req.url || '';
+    // Strict allowlist on the raw target: origin-form only, exact paths, no normalisation.
+    const q = target.indexOf('?');
+    const pathname = q >= 0 ? target.slice(0, q) : target;
+    const query = q >= 0 ? target.slice(q) : '';
+    if (pathname !== ROUTE_MESSAGES && pathname !== ROUTE_COUNT) {
       req.resume();
-      res.writeHead(429, { 'content-type': 'application/json' });
-      res.end('{"type":"error","error":{"type":"rate_limit_error","message":"agent run budget reached"}}');
+      reply(res, 404, '{"type":"error","error":{"type":"not_found_error","message":"not found"}}');
       return;
     }
+    const metered = pathname === ROUTE_MESSAGES;
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
     req.on('error', () => { try { res.destroy(); } catch { /* ignore */ } });
-    req.on('end', () => forward(req, res, Buffer.concat(chunks)));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks);
+      let reqModel;
+      let maxTokens = DEFAULT_MAX_TOKENS;
+      if (metered) {
+        try {
+          const j = JSON.parse(body.toString('utf8'));
+          if (typeof j.model === 'string') reqModel = j.model;
+          if (typeof j.max_tokens === 'number' && Number.isFinite(j.max_tokens) && j.max_tokens > 0) maxTokens = j.max_tokens;
+        } catch { /* defaults */ }
+      }
+      const reqKey = resolveModel(reqModel, prices) || FALLBACK_MODEL;
+      const p = prices[reqKey];
+      const reservation = metered ? ((body.length / 4) * p.input + maxTokens * p.output) / 1e6 : 0;
+
+      if (state.total_usd + reserved + reservation > capUsd || state.total_usd >= capUsd) {
+        state.capped = true;
+        reply(res, 429, BUDGET_BODY);
+        return;
+      }
+      reserved += reservation;
+      let released = false;
+      const settleOnce = (usage, modelKey, charge) => {
+        if (released) return;
+        released = true;
+        settle(usage, modelKey, reservation, charge);
+      };
+      try {
+        forward(req, res, body, { pathname, query, metered, reqKey, settleOnce });
+      } catch {
+        settleOnce(null, reqKey, false);
+        reply(res, 502, '{"type":"error","error":{"type":"api_error","message":"proxy forward failed"}}');
+      }
+    });
   });
 
-  function forward(req, res, body) {
-    const pathname = (req.url || '/').split('?')[0];
-    const counted = pathname === '/v1/messages';
-    let reqModel;
-    if (counted) {
-      try { const m = JSON.parse(body.toString('utf8')).model; if (typeof m === 'string') reqModel = m; } catch { /* ignore */ }
-    }
-
+  function forward(req, res, body, { pathname, query, metered, reqKey, settleOnce }) {
     const headers = {};
     for (const [k, v] of Object.entries(req.headers)) if (!DROP_REQ.has(k)) headers[k] = v;
     headers.host = base.host;
@@ -156,7 +229,7 @@ export function createProxy({ upstream, apiKey, capUsd, prices, onUsage }) {
       hostname: base.hostname,
       port: base.port || undefined,
       method: req.method,
-      path: basePath + req.url,
+      path: basePath + pathname + query,
       headers,
     }, (ures) => {
       const isSse = String(ures.headers['content-type'] || '').includes('text/event-stream');
@@ -168,27 +241,30 @@ export function createProxy({ upstream, apiKey, capUsd, prices, onUsage }) {
 
       const decoder = new TextDecoder();
       let done = false;
-      const finish = () => {
+      const finish = (complete) => {
         if (done) return;
         done = true;
-        if (!counted) return;
-        let usage; let model = reqModel;
-        if (isSse) {
-          sse.push(decoder.decode());
-          if (!sse.seen) return;
-          usage = sse.result();
-          model = sse.model || model;
-        } else {
-          const parsed = usageFromJson(Buffer.concat(jsonChunks).toString('utf8'));
-          if (!parsed) return;
-          usage = parsed.usage;
-          model = parsed.model || model;
-        }
-        record(usage, model);
+        if (!metered) return;
+        const ok = ures.statusCode >= 200 && ures.statusCode < 300;
+        let usage = null;
+        let respModel;
+        try {
+          if (isSse) {
+            sse.push(decoder.decode());
+            if (sse.seen) { usage = sse.result(); respModel = sse.model; }
+          } else {
+            const parsed = usageFromJson(Buffer.concat(jsonChunks).toString('utf8'));
+            if (parsed) { usage = parsed.usage; respModel = parsed.model; }
+          }
+        } catch { usage = null; }
+        const key = resolveModel(respModel, prices) || reqKey;
+        // No usage: charge the reservation for aborted or successful-but-unparsable
+        // responses; a complete non-2xx without usage is a rejection and costs nothing.
+        settleOnce(usage, key, !complete || ok);
       };
 
       ures.on('data', (chunk) => {
-        if (counted) {
+        if (metered) {
           if (isSse) sse.push(decoder.decode(chunk, { stream: true }));
           else jsonChunks.push(chunk);
         }
@@ -197,16 +273,15 @@ export function createProxy({ upstream, apiKey, capUsd, prices, onUsage }) {
           res.once('drain', () => ures.resume());
         }
       });
-      ures.on('end', () => { finish(); res.end(); });
-      ures.on('error', () => { finish(); res.destroy(); });
-      ures.on('aborted', () => { finish(); res.destroy(); });
-      res.on('close', () => { if (!ures.complete) { finish(); ures.destroy(); } });
+      ures.on('end', () => { finish(true); res.end(); });
+      ures.on('error', () => { finish(false); res.destroy(); });
+      ures.on('aborted', () => { finish(false); res.destroy(); });
+      res.on('close', () => { if (!ures.complete) { finish(false); ures.destroy(); } });
     });
 
     up.on('error', () => {
-      if (res.headersSent) { res.destroy(); return; }
-      res.writeHead(502, { 'content-type': 'application/json' });
-      res.end('{"type":"error","error":{"type":"api_error","message":"upstream connection failed"}}');
+      settleOnce(null, reqKey, false);
+      reply(res, 502, '{"type":"error","error":{"type":"api_error","message":"upstream connection failed"}}');
     });
     res.on('close', () => { if (!res.writableFinished) up.destroy(); });
     up.end(body);
@@ -232,19 +307,26 @@ function parseArgs(argv) {
 
 function main() {
   const a = parseArgs(process.argv.slice(2));
-  const apiKey = process.env.FUELIX_API_KEY;
+  const apiKey = (process.env.FUELIX_API_KEY || '').trim();
   if (!apiKey) { console.error('FUELIX_API_KEY is not set'); process.exit(2); }
+  if (/[\x00-\x1f\x7f]/.test(apiKey)) { console.error('FUELIX_API_KEY contains control characters'); process.exit(2); }
   const capUsd = Number(a['cap-usd']);
   if (!a.upstream || !a.prices || !a.summary || !Number.isFinite(capUsd)) {
     console.error('usage: proxy.mjs --port <p> --upstream <url> --cap-usd <n> --prices <file> --summary <file>');
     process.exit(2);
   }
-  const prices = JSON.parse(fs.readFileSync(a.prices, 'utf8'));
   const summaryFile = a.summary;
-  const server = createProxy({
-    upstream: a.upstream, apiKey, capUsd, prices,
-    onUsage: (s) => writeSummaryAtomic(summaryFile, s),
-  });
+  let server;
+  try {
+    const prices = JSON.parse(fs.readFileSync(a.prices, 'utf8'));
+    server = createProxy({
+      upstream: a.upstream, apiKey, capUsd, prices,
+      onUsage: (s) => writeSummaryAtomic(summaryFile, s),
+    });
+  } catch (e) {
+    console.error(`startup failed: ${String(e?.message || e).split(apiKey).join('[redacted]')}`);
+    process.exit(2);
+  }
   const shutdown = () => {
     try { writeSummaryAtomic(summaryFile, server.getSummary()); } catch { /* ignore */ }
     process.exit(0);
