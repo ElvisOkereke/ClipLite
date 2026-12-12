@@ -479,7 +479,8 @@ const AGENT_RUNS_LIMIT: i64 = 50;
 
 /// `GET /api/agent-runs`: month-to-date agent spend against the cap, and the newest runs.
 /// Spend counts finished cost plus still-reserved budget, like the admission check. Token
-/// hashes and evidence columns are never selected.
+/// hashes and evidence columns are never selected. `in_flight` can be true for a run from
+/// an earlier month, which the month sum (filtered on `started_at`) excludes, as admission does.
 pub async fn agent_runs(_s: Session, State(state): State<AppState>) -> AppResult<Json<Value>> {
     let month = sqlx::query(
         "SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM') AS month,

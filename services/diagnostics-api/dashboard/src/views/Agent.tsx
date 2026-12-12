@@ -5,9 +5,11 @@ import type { AgentRun, AgentRuns } from "../types";
 
 const usd = (n: number | null | undefined) => (n == null ? "—" : `$${n.toFixed(2)}`);
 
-/** `url` only when it is a pull request on `repo`; anything else is shown as plain text. */
-export function prLink(url: string | null, repo: string): string | null {
-  return url && url.startsWith(`https://github.com/${repo}/pull/`) ? url : null;
+/** The PR number when `url` is exactly a pull request URL on `repo`, else null. */
+export function prNumber(url: string | null, repo: string): string | null {
+  if (!url) return null;
+  const escaped = repo.replace(/[.*+?^${}()|[\]\\/-]/g, "\\$&");
+  return new RegExp(`^https://github\\.com/${escaped}/pull/(\\d+)$`).exec(url)?.[1] ?? null;
 }
 
 function Outcome({ run }: { run: AgentRun }) {
@@ -64,7 +66,7 @@ export function AgentView({ data }: { data: AgentRuns }) {
             </thead>
             <tbody>
               {data.runs.map((r) => {
-                const pr = prLink(r.pr_url, repo);
+                const pr = prNumber(r.pr_url, repo);
                 return (
                   <tr key={r.id}>
                     <td title={dateTime(r.started_at)}>{relativeTime(r.started_at)}</td>
@@ -81,8 +83,8 @@ export function AgentView({ data }: { data: AgentRuns }) {
                     </td>
                     <td>
                       {pr ? (
-                        <a href={pr} target="_blank" rel="noreferrer">
-                          #{pr.split("/").pop()}
+                        <a href={`https://github.com/${repo}/pull/${pr}`} target="_blank" rel="noreferrer">
+                          #{pr}
                         </a>
                       ) : r.pr_url ? (
                         <span className="muted">{r.pr_url}</span>

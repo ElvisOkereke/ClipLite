@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import { AgentView, prLink } from "./Agent";
+import { AgentView, prNumber } from "./Agent";
 import type { AgentRuns } from "../types";
 
 const REPO = "ElvisOkereke/ClipLite";
@@ -61,13 +61,18 @@ describe("Agent page", () => {
       "https://github.com/other/repo/pull/1",
       `https://github.com/${REPO}/pullx/1`,
       `http://github.com/${REPO}/pull/1`,
+      `https://github.com/${REPO}/pull/1/../../evil`,
+      `https://github.com/${REPO}/pull/1?x=y`,
+      `https://github.com/${REPO}/pull/1#f`,
+      `https://github.com/${REPO}/pull/1x`,
     ]) {
-      expect(prLink(bad, REPO)).toBeNull();
+      expect(prNumber(bad, REPO)).toBeNull();
       const html = render(data([run({ pr_url: bad })]));
       expect(html).not.toContain(`href="${bad}"`);
       expect(html).toContain(bad.replace(/&/g, "&amp;"));
     }
-    expect(prLink(`https://github.com/${REPO}/pull/3`, REPO)).not.toBeNull();
+    expect(prNumber(`https://github.com/${REPO}/pull/3`, REPO)).toBe("3");
+    expect(prNumber("https://github.com/ElvisOkereke/ClipLiteX/pull/3", "ElvisOkereke/ClipLite")).toBeNull();
   });
 
   it("marks in-flight runs and handles missing cost and outcome", () => {
