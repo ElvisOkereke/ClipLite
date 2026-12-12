@@ -519,6 +519,8 @@ test('a 33 MiB body gets 413 without contacting upstream', async () => {
   try {
     const r = await request(t.port, { body: Buffer.alloc(33 * 1024 * 1024, 0x20) });
     assert.equal(r.status, 413);
+  } finally {
     assert.equal(t.seen.length, 0);
-  } finally { t.close(); }
+    t.close();
+  }
 });

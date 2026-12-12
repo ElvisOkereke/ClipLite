@@ -184,21 +184,31 @@ export function createProxy({ upstream, apiKey, capUsd, prices, onUsage }) {
     const chunks = [];
     let size = 0;
     let tooBig = false;
+    let drainTimer;
     req.on('data', (c) => {
       size += c.length;
-      if (tooBig) return;
+      if (tooBig) {
+        // Hard stop for a client that keeps sending.
+        if (size > MAX_BODY_BYTES * 4) req.destroy();
+        return;
+      }
       if (size > MAX_BODY_BYTES) {
         tooBig = true;
         chunks.length = 0;
-        res.setHeader('connection', 'close');
-        reply(res, 413, '{"type":"error","error":{"type":"request_too_large","message":"request body too large"}}');
-        return; // keep draining so the client can finish writing
+        drainTimer = setTimeout(() => req.destroy(), 5000);
+        return; // keep discarding; the 413 is sent on 'end' (lingering close, RFC 9112 9.6)
       }
       chunks.push(c);
     });
     req.on('error', () => { try { res.destroy(); } catch { /* ignore */ } });
+    req.on('close', () => clearTimeout(drainTimer));
     req.on('end', () => {
-      if (tooBig) return;
+      if (tooBig) {
+        clearTimeout(drainTimer);
+        res.setHeader('connection', 'close');
+        reply(res, 413, '{"type":"error","error":{"type":"request_too_large","message":"request body too large"}}');
+        return;
+      }
       const body = Buffer.concat(chunks);
       let reqModel;
       let maxTokens = DEFAULT_MAX_TOKENS;
