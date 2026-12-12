@@ -14,7 +14,7 @@ use sqlx::Row;
 
 use crate::auth::{bearer_secret, constant_time_eq, secret_hash, ClientIp};
 use crate::error::{AppError, AppResult};
-use crate::evidence::{build_evidence, log_tail, EvidenceRow, MAX_REPORTS};
+use crate::evidence::{build_evidence, evidence_response, log_tail, EvidenceRow, MAX_REPORTS};
 use crate::{AppState, MAX_BUNDLE_BYTES};
 
 /// Longest accepted `label`, `model` and `pr_url`.
@@ -40,7 +40,7 @@ fn parse<T: for<'de> Deserialize<'de>>(body: &Bytes) -> AppResult<T> {
 }
 
 fn text(field: &str, v: &str) -> AppResult<()> {
-    if v.trim().is_empty() || v.len() > MAX_TEXT {
+    if v.trim().is_empty() || v.chars().count() > MAX_TEXT {
         return Err(AppError::bad_request("invalid_body", format!("{field} must be 1 to {MAX_TEXT} characters")));
     }
     Ok(())
@@ -56,10 +56,11 @@ pub async fn evidence(
     gate(&state, &ip, &headers, &state.agent_evidence_token)?;
     let number: i32 = number.parse().ok().filter(|n| *n > 0).ok_or_else(|| AppError::not_found("issue"))?;
     let group = sqlx::query(
-        "SELECT id, title FROM groups WHERE issue_url LIKE '%/issues/' || $1::text
+        "SELECT id, title FROM groups WHERE issue_url = 'https://github.com/' || $2::text || '/issues/' || $1::text
          ORDER BY last_seen DESC, id DESC LIMIT 1",
     )
     .bind(number)
+    .bind(&state.github_repo)
     .fetch_optional(&state.db)
     .await?
     .ok_or_else(|| AppError::not_found("issue"))?;
@@ -77,6 +78,11 @@ pub async fn evidence(
     if found.is_empty() {
         return Err(AppError::not_found("evidence"));
     }
+    // Bundle reads are bounded like the ingest scans.
+    let _permit = match tokio::time::timeout(state.scan_wait, state.scan_permits.clone().acquire_owned()).await {
+        Ok(Ok(p)) => p,
+        _ => return Err(AppError::busy()),
+    };
     let mut rows = Vec::with_capacity(found.len());
     let mut tails = Vec::with_capacity(found.len());
     for r in &found {
@@ -88,7 +94,7 @@ pub async fn evidence(
         let key: String = r.get("object_key");
         tails.push(read_tail(&state, &key).await);
     }
-    Ok(Json(json!({ "issue_number": number, "title": title, "reports": build_evidence(rows, tails) })))
+    Ok(Json(evidence_response(number, &title, build_evidence(rows, tails))))
 }
 
 /// The log tail of a stored bundle; empty (and a warning) when it cannot be read, so one

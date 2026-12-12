@@ -69,6 +69,8 @@ pub struct AppState {
     pub agent_ledger_token: Option<Arc<str>>,
     /// Lowest `reports.consent_version` the evidence route returns.
     pub agent_min_consent_version: i32,
+    /// `GITHUB_REPO` (`owner/name`): the repository whose issues groups are linked to.
+    pub github_repo: String,
     /// Monthly agent spending cap (USD).
     pub agent_monthly_cap_usd: f64,
     /// Set while a reap pass runs, so passes never overlap.
@@ -93,6 +95,7 @@ impl AppState {
             agent_evidence_token: None,
             agent_ledger_token: None,
             agent_min_consent_version: config::DEFAULT_AGENT_MIN_CONSENT_VERSION,
+            github_repo: config::DEFAULT_GITHUB_REPO.to_string(),
             agent_monthly_cap_usd: config::DEFAULT_AGENT_MONTHLY_CAP_USD,
             reap_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             scan_permits: Arc::new(Semaphore::new(SCAN_PERMITS)),

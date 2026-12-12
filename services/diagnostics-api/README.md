@@ -40,6 +40,7 @@ All settings come from the environment; a bad or missing required one stops star
 | `AGENT_LEDGER_TOKEN` | unset | Bearer token for `GET /api/agent/budget`, `POST /api/agent/runs` and `POST /api/agent/runs/{id}/finish`; at least 32 characters, and not interchangeable with the evidence token (401). Unset: those routes answer 404. All agent routes share a 30 per hour per-IP limit. |
 | `AGENT_MIN_CONSENT_VERSION` | `2` | Evidence only includes complete reports whose consent version is at least this (legacy reports with none are never included). |
 | `AGENT_MONTHLY_CAP_USD` | `50` | Monthly agent spend cap reported by the budget route (UTC calendar month); must be greater than 0. |
+| `GITHUB_REPO` | `ElvisOkereke/ClipLite` | `owner/name`. The evidence route only matches groups whose `issue_url` is exactly `https://github.com/<repo>/issues/<n>`. |
 
 **Limits are per instance.** Every rate limiter (per install, per IP, the global create ceiling) lives in the memory of one process and resets on restart or scale-to-zero. The "all clients" guarantee of `GLOBAL_CREATES_PER_HOUR` therefore holds only with a **maximum of one instance** (Cloud Run `max-instances=1`); with N instances the effective ceiling is up to N times higher.
 

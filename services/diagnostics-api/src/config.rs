@@ -9,7 +9,8 @@
 //! `REAPER_MODE` (`internal` default, or `external`) and `REAPER_TOKEN` (at least 32
 //! characters, required with `external`), `AGENT_EVIDENCE_TOKEN` and `AGENT_LEDGER_TOKEN`
 //! (each at least 32 characters; each enables its own `/api/agent/*` routes),
-//! `AGENT_MIN_CONSENT_VERSION` (default 2) and `AGENT_MONTHLY_CAP_USD` (default 50).
+//! `AGENT_MIN_CONSENT_VERSION` (default 2), `AGENT_MONTHLY_CAP_USD` (default 50) and
+//! `GITHUB_REPO` (`owner/name`, default `ElvisOkereke/ClipLite`).
 //! Startup fails with a list of every missing or
 //! invalid variable.
 //!
@@ -58,6 +59,8 @@ pub const MIN_AGENT_TOKEN_LEN: usize = 32;
 /// Default for `AGENT_MIN_CONSENT_VERSION`: reports that agreed to an older consent text
 /// (or none) are never shown to the agent.
 pub const DEFAULT_AGENT_MIN_CONSENT_VERSION: i32 = 2;
+/// Default for `GITHUB_REPO`.
+pub const DEFAULT_GITHUB_REPO: &str = "ElvisOkereke/ClipLite";
 /// Default for `AGENT_MONTHLY_CAP_USD`.
 pub const DEFAULT_AGENT_MONTHLY_CAP_USD: f64 = 50.0;
 
@@ -98,6 +101,8 @@ pub struct Config {
     pub agent_min_consent_version: i32,
     /// Monthly spending cap of the agent, in USD (UTC calendar month).
     pub agent_monthly_cap_usd: f64,
+    /// The GitHub repository (`owner/name`) that groups' issue links must point into.
+    pub github_repo: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -257,6 +262,22 @@ impl Config {
                 DEFAULT_AGENT_MONTHLY_CAP_USD
             }),
         };
+        let github_repo = trimmed("GITHUB_REPO").unwrap_or_else(|| DEFAULT_GITHUB_REPO.to_string());
+        if !valid_repo(&github_repo) {
+            problems.push("GITHUB_REPO must look like owner/name".into());
+        }
+        let tokens = [
+            ("AGENT_EVIDENCE_TOKEN", &agent_evidence_token),
+            ("AGENT_LEDGER_TOKEN", &agent_ledger_token),
+            ("REAPER_TOKEN", &reaper_token),
+        ];
+        for (i, (a, ta)) in tokens.iter().enumerate() {
+            for (b, tb) in &tokens[i + 1..] {
+                if ta.is_some() && ta == tb {
+                    problems.push(format!("{a} and {b} must be different"));
+                }
+            }
+        }
         if !problems.is_empty() {
             return Err(ConfigError(problems));
         }
@@ -283,8 +304,15 @@ impl Config {
             agent_ledger_token,
             agent_min_consent_version,
             agent_monthly_cap_usd,
+            github_repo,
         })
     }
+}
+
+/// `owner/name`: two non-empty parts of letters, digits, `.`, `_` and `-`.
+fn valid_repo(s: &str) -> bool {
+    let part = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    s.split_once('/').is_some_and(|(o, n)| part(o) && part(n))
 }
 
 /// Where to read the client address from, in order of precedence:
@@ -362,6 +390,7 @@ impl fmt::Debug for Config {
             .field("agent_ledger_token", &self.agent_ledger_token.as_ref().map(|_| "<redacted>"))
             .field("agent_min_consent_version", &self.agent_min_consent_version)
             .field("agent_monthly_cap_usd", &self.agent_monthly_cap_usd)
+            .field("github_repo", &self.github_repo)
             .finish()
     }
 }
@@ -403,6 +432,31 @@ mod tests {
         assert_eq!(c.reaper_token, None);
         assert_eq!((c.agent_evidence_token, c.agent_ledger_token), (None, None));
         assert_eq!((c.agent_min_consent_version, c.agent_monthly_cap_usd), (2, 50.0));
+    }
+
+    #[test]
+    fn github_repo_defaults_and_is_validated() {
+        let mut m = full();
+        assert_eq!(load(&m).unwrap().github_repo, "ElvisOkereke/ClipLite");
+        m.insert("GITHUB_REPO", " octo/hello-world.rs ".into());
+        assert_eq!(load(&m).unwrap().github_repo, "octo/hello-world.rs");
+        for bad in ["octo", "a/b/c", "/x", "x/", "a b/c", "a/b?x", "https://github.com/a/b"] {
+            m.insert("GITHUB_REPO", bad.into());
+            assert!(load(&m).unwrap_err().to_string().contains("GITHUB_REPO"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_bearer_tokens_must_differ() {
+        let mut m = full();
+        let t = "t".repeat(32);
+        m.insert("AGENT_EVIDENCE_TOKEN", t.clone());
+        m.insert("AGENT_LEDGER_TOKEN", t.clone());
+        assert!(load(&m).unwrap_err().to_string().contains("must be different"));
+        m.insert("AGENT_LEDGER_TOKEN", "u".repeat(32));
+        assert!(load(&m).is_ok());
+        m.insert("REAPER_TOKEN", t);
+        assert!(load(&m).unwrap_err().to_string().contains("REAPER_TOKEN"));
     }
 
     #[test]
