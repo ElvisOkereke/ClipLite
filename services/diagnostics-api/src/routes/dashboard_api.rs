@@ -475,6 +475,56 @@ pub async fn report_logs(
     Ok(Json(page))
 }
 
+const AGENT_RUNS_LIMIT: i64 = 50;
+
+/// `GET /api/agent-runs`: month-to-date agent spend against the cap, and the newest runs.
+/// Spend counts finished cost plus still-reserved budget, like the admission check. Token
+/// hashes and evidence columns are never selected.
+pub async fn agent_runs(_s: Session, State(state): State<AppState>) -> AppResult<Json<Value>> {
+    let month = sqlx::query(
+        "SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM') AS month,
+                COALESCE(SUM(COALESCE(est_usd, 0) + reserved_usd), 0)::float8 AS spent
+         FROM agent_runs
+         WHERE started_at >= date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'",
+    )
+    .fetch_one(&state.db)
+    .await?;
+    let rows = sqlx::query(
+        "SELECT id, issue_number, label, model, started_at, finished_at, est_usd::float8 AS est_usd,
+                outcome, pr_url, llm_requests, cap_usd::float8 AS cap_usd, (reserved_usd > 0) AS in_flight
+         FROM agent_runs ORDER BY started_at DESC, id DESC LIMIT $1",
+    )
+    .bind(AGENT_RUNS_LIMIT)
+    .fetch_all(&state.db)
+    .await?;
+    let runs: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.get::<i64, _>("id"),
+                "issue_number": r.get::<i32, _>("issue_number"),
+                "label": r.get::<String, _>("label"),
+                "model": r.get::<String, _>("model"),
+                "started_at": r.get::<DateTime<Utc>, _>("started_at"),
+                "finished_at": r.get::<Option<DateTime<Utc>>, _>("finished_at"),
+                "est_usd": r.get::<Option<f64>, _>("est_usd"),
+                "outcome": r.get::<Option<String>, _>("outcome"),
+                "pr_url": r.get::<Option<String>, _>("pr_url"),
+                "llm_requests": r.get::<i32, _>("llm_requests"),
+                "cap_usd": r.get::<Option<f64>, _>("cap_usd"),
+                "in_flight": r.get::<bool, _>("in_flight"),
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({
+        "month": month.get::<String, _>("month"),
+        "spent_usd": month.get::<f64, _>("spent"),
+        "cap_usd": state.agent_monthly_cap_usd,
+        "github_repo": state.github_repo,
+        "runs": runs,
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

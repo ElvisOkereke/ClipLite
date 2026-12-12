@@ -111,6 +111,7 @@ fn dashboard(state: &AppState) -> Router<AppState> {
     let api = Router::new()
         .route("/me", get(auth::me))
         .route("/groups", get(dashboard_api::list_groups))
+        .route("/agent-runs", get(dashboard_api::agent_runs))
         .route("/groups/{id}", get(dashboard_api::get_group).patch(dashboard_api::patch_group))
         .route("/reports/{id}", get(dashboard_api::get_report))
         .route("/reports/{id}/download", get(dashboard_api::download_report))
@@ -128,6 +129,7 @@ fn dashboard(state: &AppState) -> Router<AppState> {
         .route("/", get(static_files::page))
         .route("/groups/{id}", get(static_files::page))
         .route("/reports/{id}", get(static_files::page))
+        .route("/agent", get(static_files::page))
         .nest("/api", api);
     if let Some(dir) = &state.dashboard.static_dir {
         r = r

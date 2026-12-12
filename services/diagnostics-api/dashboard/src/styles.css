@@ -276,3 +276,11 @@ mark { background: rgba(76, 201, 240, 0.3); color: var(--fg); border-radius: 2px
   padding: 28px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
 }
 .login-btn { width: 100%; padding: 10px 12px; }
+
+/* Agent page */
+.spend { display: flex; flex-direction: column; gap: 8px; }
+.spend-figures { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.spend-track { height: 10px; background: var(--line); border-radius: 5px; overflow: hidden; }
+.spend-fill { height: 100%; background: var(--accent); border-radius: 5px; }
+.spend-fill.warn { background: var(--warn); }
+.spend-fill.over { background: var(--rec); }

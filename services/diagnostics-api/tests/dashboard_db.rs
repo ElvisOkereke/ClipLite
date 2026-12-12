@@ -275,3 +275,81 @@ async fn log_viewer_pages_a_newline_bomb_within_budget(db: PgPool) {
     assert_eq!(v["lines"].as_array().unwrap().len(), 1);
     assert_eq!(v["next_offset"], Value::Null);
 }
+
+async fn insert_agent_run(db: &PgPool, issue: i32, started: &str, est: f64, reserved: f64, pr_url: Option<&str>) {
+    sqlx::query(
+        "INSERT INTO agent_runs (issue_number, label, model, started_at, est_usd, reserved_usd, pr_url, outcome,
+                                 llm_requests, cap_usd, token_hash)
+         VALUES ($1, 'agent:fix', 'claude-x', $2::timestamptz, $3::float8, $4::float8, $5, 'pr', 3, 5, 'secrethash' || $1::text)",
+    )
+    .bind(issue)
+    .bind(started)
+    .bind(est)
+    .bind(reserved)
+    .bind(pr_url)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn agent_runs_requires_session(db: PgPool) {
+    let d = dash_app(db, &[OWNER], OWNER, None);
+    let (st, _, _) = send(&d.t.router, dreq("GET", "/api/agent-runs", None, None)).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _, _) = get(&d, "/api/agent-runs").await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn agent_runs_lists_newest_first_with_month_spend(db: PgPool) {
+    // Old row (before this UTC month) is listed but not counted; a row from a later
+    // day sorts first.
+    insert_agent_run(&db, 1, "2000-01-15T00:00:00Z", 9.0, 0.0, None).await;
+    let month_start: String = sqlx::query_scalar(
+        "SELECT to_char(date_trunc('month', now() AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"00:00:00\"Z\"')",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    insert_agent_run(&db, 2, &month_start, 1.25, 0.0, Some("https://github.com/ElvisOkereke/ClipLite/pull/9")).await;
+    insert_agent_run(&db, 3, &month_start, 0.5, 0.75, None).await;
+    sqlx::query("UPDATE agent_runs SET started_at = started_at + interval '1 second' WHERE issue_number = 3")
+        .execute(&db)
+        .await
+        .unwrap();
+    let d = dash_app(db, &[OWNER], OWNER, None);
+    let (st, v, h) = get(&d, "/api/agent-runs").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(h["cache-control"], "no-store");
+    assert_eq!(v["cap_usd"], 50.0);
+    assert_eq!(v["spent_usd"], 2.5);
+    assert!(v["month"].as_str().unwrap().len() == 7);
+    let runs = v["runs"].as_array().unwrap();
+    let issues: Vec<i64> = runs.iter().map(|r| r["issue_number"].as_i64().unwrap()).collect();
+    assert_eq!(issues, [3, 2, 1]);
+    assert_eq!(runs[0]["in_flight"], true);
+    assert_eq!(runs[1]["in_flight"], false);
+    assert_eq!(runs[1]["est_usd"], 1.25);
+    assert_eq!(runs[1]["pr_url"], "https://github.com/ElvisOkereke/ClipLite/pull/9");
+    assert_eq!(runs[1]["llm_requests"], 3);
+    assert_eq!(runs[1]["cap_usd"], 5.0);
+    assert_eq!(runs[1]["outcome"], "pr");
+    for k in ["id", "label", "model", "started_at", "finished_at"] {
+        assert!(runs[1].get(k).is_some(), "missing {k}");
+    }
+    let s = v.to_string();
+    for secret in ["secrethash", "token_hash", "evidence"] {
+        assert!(!s.contains(secret), "{secret} leaked");
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn agent_runs_returns_only_newest_50(db: PgPool) {
+    for n in 1..=55 {
+        insert_agent_run(&db, n, "2000-01-01T00:00:00Z", 0.0, 0.0, None).await;
+    }
+    let d = dash_app(db, &[OWNER], OWNER, None);
+    let (_, v, _) = get(&d, "/api/agent-runs").await;
+    assert_eq!(v["runs"].as_array().unwrap().len(), 50);
+}

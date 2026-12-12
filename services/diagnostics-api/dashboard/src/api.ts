@@ -1,6 +1,6 @@
 // Dashboard API client. Same-origin only; the session cookie is HttpOnly, so the app
 // never sees it. State-changing requests carry the CSRF header the server requires.
-import type { Group, GroupDetail, LogPage, Me, ReportDetail, Status } from "./types";
+import type { AgentRuns, Group, GroupDetail, LogPage, Me, ReportDetail, Status } from "./types";
 
 export class ApiError extends Error {
   constructor(
@@ -31,6 +31,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export const api = {
   me: () => request<Me>("/api/me"),
+  agentRuns: () => request<AgentRuns>("/api/agent-runs"),
   groups: (q: { status?: string; since?: string }) => {
     const p = new URLSearchParams();
     if (q.status) p.set("status", q.status);

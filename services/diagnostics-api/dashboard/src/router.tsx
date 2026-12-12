@@ -1,4 +1,4 @@
-// A tiny History API router: the dashboard has four routes, no library needed.
+// A tiny History API router: the dashboard has a handful of routes, no library needed.
 import { useEffect, useState, type AnchorHTMLAttributes, type MouseEvent } from "react";
 
 const EVENT = "cliplite:navigate";
@@ -29,11 +29,13 @@ export type Route =
   | { name: "groups" }
   | { name: "group"; id: string }
   | { name: "report"; id: string }
+  | { name: "agent" }
   | { name: "notFound" };
 
 export function match(path: string): Route {
   if (path === "/login") return { name: "login" };
   if (path === "/" || path === "") return { name: "groups" };
+  if (path === "/agent" || path === "/agent/") return { name: "agent" };
   let m = /^\/groups\/([^/]+)\/?$/.exec(path);
   if (m) return { name: "group", id: decodeURIComponent(m[1]) };
   m = /^\/reports\/([^/]+)\/?$/.exec(path);
