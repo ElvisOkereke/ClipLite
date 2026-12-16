@@ -1614,8 +1614,7 @@ mod export_tests {
         let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("bin");
         let (ff, fp) = (bin.join("ffmpeg.exe"), bin.join("ffprobe.exe"));
         if !ff.exists() || !fp.exists() { eprintln!("skipped: no bundled ffmpeg/ffprobe"); return; }
-        let dir = std::env::temp_dir().join(format!("cliplite_export_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = cliplite_core::test_dir::TestDir::new("cliplite_export");
         let src = dir.join("src.mp4");
         let st = Process::new(&ff).args(["-y", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=30:duration=3",
             "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:v", "libx264", "-c:a", "aac", "-shortest"])
@@ -1640,7 +1639,6 @@ mod export_tests {
             eprintln!("{fmt}: codec={codec} duration={d:.3}");
             assert!((d - 2.0).abs() < 0.6, "{fmt}: duration {d}");
         }
-        std::fs::remove_dir_all(&dir).ok();
     }
 }
 

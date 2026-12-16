@@ -88,3 +88,6 @@ windows = { version = "0.58", features = [
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+
+[dev-dependencies]
+cliplite-core = { workspace = true, features = ["test-util"] }

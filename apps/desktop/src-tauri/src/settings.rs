@@ -538,8 +538,7 @@ mod tests {
 
     #[test]
     fn output_path_never_overwrites_an_existing_file() {
-        let dir = std::env::temp_dir().join(format!("cliplite_unique_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = cliplite_core::test_dir::TestDir::new("cliplite_unique");
         std::fs::write(dir.join("Valorant.mp4"), b"x").unwrap();
         let s = Settings {
             filename_template: "{app}".into(),
@@ -552,7 +551,6 @@ mod tests {
         assert_eq!(name(s.build_output_path(".mp4", Some("Valorant"))), "Valorant (2).mp4");
         assert_eq!(name(s.build_replay_output_path(".mp4", Some("Valorant"))), "Valorant (2).mp4");
         assert_eq!(name(s.build_output_path(".mp4", Some("Other"))), "Other.mp4");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

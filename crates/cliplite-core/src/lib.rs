@@ -9,4 +9,6 @@ pub mod ipc;
 pub mod paths;
 pub mod ring;
 pub mod telemetry;
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_dir;
 pub mod ts;

@@ -196,10 +196,8 @@ pub fn install_panic_hook() {
 mod tests {
     use super::*;
 
-    fn tmp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("cliplite crash {tag} {}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        d
+    fn tmp(tag: &str) -> cliplite_core::test_dir::TestDir {
+        cliplite_core::test_dir::TestDir::uncreated(&format!("cliplite crash {tag}"))
     }
 
     #[test]

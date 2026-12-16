@@ -120,13 +120,10 @@ mod rename {
     use crate::library::{self, ClipMeta};
     use rusqlite::Connection;
     use std::cell::Cell;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("cliplite rename {name} {}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn temp_dir(name: &str) -> cliplite_core::test_dir::TestDir {
+        cliplite_core::test_dir::TestDir::new(&format!("cliplite rename {name}"))
     }
 
     fn db() -> Connection {

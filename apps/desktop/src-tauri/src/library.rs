@@ -312,11 +312,8 @@ mod tests {
         CREATE INDEX IF NOT EXISTS idx_clips_created ON clips(created_at DESC);
     ";
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("cliplite lib {name} {}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn temp_dir(name: &str) -> cliplite_core::test_dir::TestDir {
+        cliplite_core::test_dir::TestDir::new(&format!("cliplite lib {name}"))
     }
 
     fn meta(size: i64) -> ClipMeta {
