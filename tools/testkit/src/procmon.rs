@@ -108,8 +108,7 @@ mod tests {
     #[test]
     fn dir_size_sees_bytes_of_files_still_open_for_writing() {
         use std::io::Write;
-        let dir = std::env::temp_dir().join("clip lite dirsize test");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = cliplite_core::test_dir::TestDir::uncreated("clip lite dirsize test");
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let mut f = std::fs::File::create(dir.join("sub").join("growing.mkv")).unwrap();
         f.write_all(&vec![7u8; 1024]).unwrap();

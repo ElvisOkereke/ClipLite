@@ -47,8 +47,7 @@ fn ui_audio_fills_only_missing_devices() {
 
 #[test]
 fn removes_only_legacy_replay_files() {
-    let dir = std::env::temp_dir().join(format!("cliplite legacy temp {}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = cliplite_core::test_dir::TestDir::new("cliplite legacy temp");
     std::fs::create_dir_all(dir.join("engine")).unwrap();
     std::fs::write(dir.join("engine").join("cliplite_replay_9.mkv"), b"x").unwrap();
     std::fs::write(dir.join("cliplite_replay_123.mkv"), b"x").unwrap();
@@ -61,5 +60,4 @@ fn removes_only_legacy_replay_files() {
     assert!(dir.join("cliplite_replay_1.txt").exists());
     assert!(dir.join("engine").join("cliplite_replay_9.mkv").exists(), "engine/ untouched");
     assert_eq!(remove_legacy_replay_files(&dir.join("missing")), 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }

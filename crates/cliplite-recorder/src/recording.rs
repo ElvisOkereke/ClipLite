@@ -105,12 +105,13 @@ mod tests {
         Chunk { epoch, start_pts_90k: 0, end_pts_90k: 90_000, data: Arc::from(vec![byte; 188]), frame_pts: vec![].into() }
     }
 
-    fn sink(name: &str) -> (RecordingSink, PathBuf) {
-        let dir = std::env::temp_dir()
-            .join("cliplite sink test")
-            .join(format!("{name}-{}", cliplite_core::telemetry::new_cid()));
+    /// A sink writing segments to `<tmp>/seg` and the clip to `<tmp>/seg.mp4`;
+    /// the returned TestDir removes both when the test ends.
+    fn sink(name: &str) -> (RecordingSink, PathBuf, cliplite_core::test_dir::TestDir) {
+        let tmp = cliplite_core::test_dir::TestDir::new(&format!("cliplite sink {name}"));
+        let dir = tmp.join("seg");
         let out = dir.with_extension("mp4");
-        (RecordingSink::new(dir.clone(), out).unwrap(), dir)
+        (RecordingSink::new(dir.clone(), out).unwrap(), dir, tmp)
     }
 
     fn read(p: &PathBuf) -> Vec<u8> {
@@ -119,7 +120,7 @@ mod tests {
 
     #[test]
     fn writes_psi_then_chunks_into_one_segment() {
-        let (mut s, dir) = sink("one");
+        let (mut s, dir, _tmp) = sink("one");
         s.on_chunk(&chunk(0, 1), &[9; 4]).unwrap();
         s.on_chunk(&chunk(0, 2), &[9; 4]).unwrap();
         let (segs, out) = s.finish().unwrap();
@@ -135,7 +136,7 @@ mod tests {
 
     #[test]
     fn new_segment_on_resume() {
-        let (mut s, dir) = sink("resume");
+        let (mut s, dir, _tmp) = sink("resume");
         s.on_chunk(&chunk(0, 1), &[9; 4]).unwrap();
         s.pause();
         s.on_chunk(&chunk(0, 2), &[9; 4]).unwrap(); // dropped while paused
@@ -151,7 +152,7 @@ mod tests {
 
     #[test]
     fn new_segment_on_epoch_change() {
-        let (mut s, dir) = sink("epoch");
+        let (mut s, dir, _tmp) = sink("epoch");
         s.on_chunk(&chunk(0, 1), &[8; 4]).unwrap();
         s.on_chunk(&chunk(1, 2), &[9; 4]).unwrap();
         s.on_chunk(&chunk(1, 3), &[9; 4]).unwrap();
@@ -164,7 +165,7 @@ mod tests {
 
     #[test]
     fn finish_without_chunks_is_an_error() {
-        let (mut s, dir) = sink("empty");
+        let (mut s, dir, _tmp) = sink("empty");
         s.pause();
         s.on_chunk(&chunk(0, 1), &[9; 4]).unwrap();
         assert!(s.finish().is_err());

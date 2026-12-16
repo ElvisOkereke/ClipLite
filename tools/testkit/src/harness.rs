@@ -469,9 +469,7 @@ mod tests {
 
     #[test]
     fn prepare_out_refuses_foreign_folders_and_clears_its_own() {
-        let dir = std::env::temp_dir().join("clip lite prepare out test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = cliplite_core::test_dir::TestDir::new("clip lite prepare out test");
         std::fs::write(dir.join("precious.mp4"), b"keep me").unwrap();
         assert!(prepare_out(&dir).is_err(), "must refuse a non-empty folder it did not create");
         assert!(dir.join("precious.mp4").exists());
@@ -514,9 +512,7 @@ mod tests {
 
     #[test]
     fn grace_window_catches_a_late_duplicate() {
-        let dir = std::env::temp_dir().join("clip lite grace test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = cliplite_core::test_dir::TestDir::new("clip lite grace test");
         let before = list_mp4(&dir);
         let d2 = dir.clone();
         std::thread::spawn(move || {
@@ -531,8 +527,7 @@ mod tests {
 
     #[test]
     fn new_clip_detection_ignores_existing_files() {
-        let dir = std::env::temp_dir().join("clip lite wait test");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = cliplite_core::test_dir::TestDir::uncreated("clip lite wait test");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("old.mp4"), b"x").unwrap();
         let before = list_mp4(&dir);

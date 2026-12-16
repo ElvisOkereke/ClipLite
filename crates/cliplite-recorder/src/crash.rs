@@ -69,8 +69,7 @@ mod tests {
 
     #[test]
     fn crash_record_is_written_with_all_fields() {
-        let dir = std::env::temp_dir().join(format!("cliplite crash test {}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = cliplite_core::test_dir::TestDir::uncreated("cliplite crash test");
         let r = record(1_700_000_000, "boom", "src/engine.rs:10:5", "0: main");
         let a = write_record(&dir, 1_700_000_000, &r).unwrap();
         let b = write_record(&dir, 1_700_000_000, &r).unwrap();
@@ -80,6 +79,5 @@ mod tests {
         assert_eq!(v, serde_json::json!({
             "when": 1_700_000_000u64, "message": "boom", "location": "src/engine.rs:10:5", "backtrace": "0: main"
         }));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

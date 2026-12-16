@@ -77,8 +77,7 @@ mod tests {
 
     #[test]
     fn identity_is_random_persistent_and_rotates() {
-        let dir = std::env::temp_dir().join(format!("cliplite identity {}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = cliplite_core::test_dir::TestDir::uncreated("cliplite identity");
         assert!(load(&dir).is_none());
         let a = load_or_create(&dir).unwrap();
         assert_eq!(uuid::Uuid::parse_str(&a.install_id).unwrap().get_version_num(), 4);

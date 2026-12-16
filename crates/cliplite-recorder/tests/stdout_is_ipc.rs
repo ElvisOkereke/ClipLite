@@ -5,9 +5,9 @@ use std::process::{Command, Stdio};
 
 #[test]
 fn every_stdout_line_is_an_event() {
-    let home = std::env::temp_dir().join("clip lite ipc test");
+    let home = cliplite_core::test_dir::TestDir::uncreated("clip lite ipc test");
     let mut child = Command::new(env!("CARGO_BIN_EXE_cliplite-recorder"))
-        .env("CLIPLITE_HOME", &home)
+        .env("CLIPLITE_HOME", &*home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
