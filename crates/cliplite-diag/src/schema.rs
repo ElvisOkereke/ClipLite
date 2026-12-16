@@ -125,6 +125,9 @@ pub struct ReportManifest {
     pub clip_timing: Option<ClipTiming>,
     pub note: Option<String>,
     pub fingerprint_inputs: FingerprintInputs,
+    /// Version of the consent text the user agreed to; absent from older clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent_version: Option<u32>,
 }
 
 impl ReportManifest {

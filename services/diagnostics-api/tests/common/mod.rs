@@ -2,6 +2,8 @@
 //! request builders, synthetic manifests and zip bundles.
 #![allow(dead_code)]
 
+pub mod oidc;
+
 use std::io::Write;
 use std::sync::Arc;
 
@@ -106,6 +108,7 @@ pub fn manifest(install_id: &str) -> ReportManifest {
         clip_timing: None,
         note: None,
         fingerprint_inputs: inputs(),
+        consent_version: None,
     }
 }
 

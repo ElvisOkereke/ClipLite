@@ -69,6 +69,8 @@ pub struct ReportCtx {
     /// The failure message behind the trigger (fingerprint error template).
     pub error_message: Option<String>,
     pub limits: Limits,
+    /// Privacy-policy version the consent was given under (`None` = none).
+    pub consent_version: Option<u32>,
 }
 
 /// Build the bundle for `trigger`; returns the zip's path.
@@ -124,6 +126,7 @@ pub fn build(trigger: Trigger, ctx: &ReportCtx) -> anyhow::Result<PathBuf> {
         clip_timing: ctx.clip_timing.clone(),
         note: ctx.note.as_deref().map(|n| scrubber.scrub(n)),
         fingerprint_inputs,
+        consent_version: ctx.consent_version,
     };
     let mut manifest = serde_json::to_value(&manifest)?;
     redact_leaks_json(&mut manifest);

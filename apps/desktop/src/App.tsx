@@ -62,8 +62,13 @@ function Shell() {
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   // Can this build send diagnostics? null until known; never asks for consent otherwise.
   const [uploadAvailable, setUploadAvailable] = useState<boolean | null>(null);
+  // False when the stored yes predates the current privacy policy (ask again).
+  const [consentVersionOk, setConsentVersionOk] = useState(true);
   useEffect(() => {
-    diagnosticsStatus().then(s => setUploadAvailable(s.upload_available)).catch(e => {
+    diagnosticsStatus().then(s => {
+      setUploadAvailable(s.upload_available);
+      setConsentVersionOk(s.consent_version_ok);
+    }).catch(e => {
       console.error(e);
       setUploadAvailable(false);
     });
@@ -174,6 +179,7 @@ function Shell() {
   // even if storing the answer fails.
   const answerConsent = useCallback((on: boolean) => {
     handleConsentChange(on);
+    setConsentVersionOk(true);
     setDiagnosticsConsent(on).catch(e => {
       console.error(e);
       if (on) toast({ title: "Could not turn on diagnostics", detail: String(e), kind: "error" });
@@ -213,7 +219,7 @@ function Shell() {
         onConsentChange={handleConsentChange}
       />
 
-      <ConsentModal open={consentNeeded(settings, settingsLoaded, uploadAvailable)} onAnswer={answerConsent} />
+      <ConsentModal open={consentNeeded({ ...settings, consent_version_ok: consentVersionOk }, settingsLoaded, uploadAvailable)} onAnswer={answerConsent} />
 
       <Dialog.Root open={confirmDiscard} onOpenChange={setConfirmDiscard}>
         <Dialog.Portal>

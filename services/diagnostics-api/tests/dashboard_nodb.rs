@@ -115,6 +115,7 @@ async fn api_requires_session() {
         ("GET", "/api/groups".to_string()),
         ("GET", "/api/groups?status=new&since=2026-12-01".to_string()),
         ("GET", "/api/groups/1".to_string()),
+        ("GET", "/api/agent-runs".to_string()),
         ("PATCH", "/api/groups/1".to_string()),
         ("GET", format!("/api/reports/{rid}")),
         ("GET", format!("/api/reports/{rid}/download")),
@@ -131,7 +132,7 @@ async fn api_requires_session() {
         }
     }
     // Pages redirect to the login page instead.
-    for page in ["/", "/groups/1", &format!("/reports/{rid}")] {
+    for page in ["/", "/groups/1", &format!("/reports/{rid}"), "/agent"] {
         let (st, _, h) = send(&d.t.router, dreq("GET", page, None, None)).await;
         assert_eq!(st, StatusCode::FOUND, "{page}");
         assert_eq!(location(&h), "/login");
@@ -214,7 +215,7 @@ async fn static_dashboard_serves_pages_and_public_assets() {
     assert!(body.to_lowercase().contains("diagnostics"), "{body}");
     // Signed in: the app shell for every page route.
     let cookie = Some(d.session_cookie(OWNER));
-    for page in ["/", "/groups/7", "/reports/abc"] {
+    for page in ["/", "/groups/7", "/reports/abc", "/agent"] {
         let (st, h, body) = get(page, cookie.clone()).await;
         assert_eq!(st, StatusCode::OK, "{page}");
         assert!(body.contains("ClipLite triage"));

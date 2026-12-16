@@ -7,8 +7,20 @@
 //! `CLIENT_IP_SOURCE`, `CLIENT_IP_TRUSTED_HOPS` (default 1), `TRUST_FLY_CLIENT_IP`,
 //! `GLOBAL_CREATES_PER_HOUR` (default 30), `PER_IP_CREATES_PER_HOUR` (default 6),
 //! `REAPER_MODE` (`internal` default, or `external`) and `REAPER_TOKEN` (at least 32
-//! characters, required with `external`). Startup fails with a list of every missing or
-//! invalid variable.
+//! characters, required with `external`), `AGENT_LEDGER_TOKEN` (at least 32 characters;
+//! enables the `/api/agent/*` ledger, session and run evidence routes),
+//! `AGENT_MIN_CONSENT_VERSION` (default 2), `AGENT_MONTHLY_CAP_USD` (default 50),
+//! `FUELIX_API_KEY` (the model gateway key; enables `/api/agent/llm/*`), `FUELIX_BASE_URL`
+//! (default `https://api.fuelix.ai`), `AGENT_PRICES_JSON` (a price table replacing the
+//! built-in one), `GITHUB_REPOSITORY_ID` (default `1226809013`), `OIDC_AUDIENCE` (default
+//! `PUBLIC_BASE_URL` without a trailing slash) and
+//! `GITHUB_REPO` (`owner/name`, default `ElvisOkereke/ClipLite`), the GitHub App that opens
+//! issues there: `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID` (both numeric) and
+//! `GITHUB_APP_PRIVATE_KEY` (a PKCS#1 or PKCS#8 PEM; literal `\n` escapes are accepted). All
+//! three enable `POST /internal/triage` with the external reaper; setting only some is an
+//! error. `TRIAGE_MIN_INSTALLS` (default 2) and `TRIAGE_MIN_REPORTS` (default 3).
+//! Startup fails with a list of every missing or
+//! invalid variable. The retired `AGENT_EVIDENCE_TOKEN` is ignored (with a startup warning).
 //!
 //! `CLIENT_IP_SOURCE` (`peer`, `fly` or `cloud_run`) decides where the per-IP rate limit
 //! gets the client address; see [`client_ip_source`] for how it is resolved when unset.
@@ -50,6 +62,24 @@ pub const MIN_GLOBAL_TO_PER_IP_RATIO: u32 = 5;
 /// Shortest accepted `REAPER_TOKEN` when the external reaper is on.
 pub const MIN_REAPER_TOKEN_LEN: usize = 32;
 
+/// Shortest accepted `AGENT_LEDGER_TOKEN`.
+pub const MIN_AGENT_TOKEN_LEN: usize = 32;
+/// Default for `AGENT_MIN_CONSENT_VERSION`: reports that agreed to an older consent text
+/// (or none) are never shown to the agent.
+pub const DEFAULT_AGENT_MIN_CONSENT_VERSION: i32 = 2;
+/// Default for `GITHUB_REPO`.
+pub const DEFAULT_GITHUB_REPO: &str = "ElvisOkereke/ClipLite";
+/// Defaults for `TRIAGE_MIN_INSTALLS` and `TRIAGE_MIN_REPORTS`: a group needs at least this
+/// many installs and reports before it becomes a GitHub issue.
+pub const DEFAULT_TRIAGE_MIN_INSTALLS: i64 = 2;
+pub const DEFAULT_TRIAGE_MIN_REPORTS: i64 = 3;
+/// Default for `AGENT_MONTHLY_CAP_USD`.
+pub const DEFAULT_AGENT_MONTHLY_CAP_USD: f64 = 50.0;
+/// Default for `FUELIX_BASE_URL`.
+pub const DEFAULT_FUELIX_BASE_URL: &str = "https://api.fuelix.ai";
+/// Default for `GITHUB_REPOSITORY_ID` (the numeric id of `ElvisOkereke/ClipLite`).
+pub const DEFAULT_GITHUB_REPOSITORY_ID: &str = "1226809013";
+
 /// Shortest accepted `SESSION_KEY` (bytes).
 pub const MIN_SESSION_KEY_LEN: usize = 32;
 
@@ -79,6 +109,41 @@ pub struct Config {
     pub reaper_mode: ReaperMode,
     /// Bearer token for `POST /internal/reap`; unset disables the endpoint.
     pub reaper_token: Option<String>,
+    /// `AGENT_EVIDENCE_TOKEN` was set: it is retired and ignored (main warns).
+    pub agent_evidence_token_ignored: bool,
+    /// The retired `GITHUB_ISSUES_TOKEN` is set (and ignored).
+    pub github_issues_token_ignored: bool,
+    /// Bearer token for the agent budget and run-ledger routes; unset disables them (and
+    /// the session and run evidence routes).
+    pub agent_ledger_token: Option<String>,
+    /// The model gateway key (a secret); unset disables `/api/agent/llm/*`.
+    pub fuelix_api_key: Option<String>,
+    /// The model gateway.
+    pub fuelix_base_url: url::Url,
+    /// Model prices (USD per million tokens).
+    pub agent_prices: crate::llm_proxy::Prices,
+    /// Numeric id of `github_repo`, which OIDC tokens must carry.
+    pub github_repository_id: String,
+    /// The `aud` OIDC tokens must carry.
+    pub oidc_audience: String,
+    /// Lowest `reports.consent_version` the evidence route returns.
+    pub agent_min_consent_version: i32,
+    /// Monthly spending cap of the agent, in USD (UTC calendar month).
+    pub agent_monthly_cap_usd: f64,
+    /// The GitHub repository (`owner/name`) that groups' issue links must point into.
+    pub github_repo: String,
+    /// The GitHub App (id, installation id and private key PEM) that opens and comments on
+    /// issues in `github_repo`. All three are set or none; unset disables
+    /// `POST /internal/triage`. The key has real newlines and is known to parse.
+    pub github_app_id: Option<u64>,
+    pub github_app_installation_id: Option<u64>,
+    pub github_app_private_key: Option<String>,
+    /// Installs a group needs before triage opens an issue for it.
+    pub triage_min_installs: i64,
+    /// Reports a group needs before triage opens an issue for it.
+    pub triage_min_reports: i64,
+    /// `PUBLIC_BASE_URL` without a trailing slash: where issue bodies link the dashboard.
+    pub dashboard_base: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,6 +280,116 @@ impl Config {
                 Some(_) => {}
             }
         }
+        let mut agent_token = |k: &str| {
+            let t = trimmed(k);
+            if t.as_ref().is_some_and(|t| t.len() < MIN_AGENT_TOKEN_LEN) {
+                problems.push(format!("{k} must be at least {MIN_AGENT_TOKEN_LEN} characters"));
+            }
+            t
+        };
+        let agent_evidence_token_ignored = trimmed("AGENT_EVIDENCE_TOKEN").is_some();
+        let github_issues_token_ignored = trimmed("GITHUB_ISSUES_TOKEN").is_some();
+        let agent_ledger_token = agent_token("AGENT_LEDGER_TOKEN");
+        let fuelix_api_key = trimmed("FUELIX_API_KEY");
+        if fuelix_api_key.as_ref().is_some_and(|k| k.chars().any(|c| c.is_control())) {
+            problems.push("FUELIX_API_KEY contains control characters".into());
+        }
+        let fuelix_base_url = trimmed("FUELIX_BASE_URL").unwrap_or_else(|| DEFAULT_FUELIX_BASE_URL.to_string());
+        let fuelix_base_url = match url::Url::parse(&fuelix_base_url) {
+            Ok(u) if matches!(u.scheme(), "http" | "https") && u.host().is_some() => u,
+            _ => {
+                problems.push("FUELIX_BASE_URL must be an http(s) URL".into());
+                url::Url::parse(DEFAULT_FUELIX_BASE_URL).expect("static URL")
+            }
+        };
+        let agent_prices = match get("AGENT_PRICES_JSON").filter(|v| !v.trim().is_empty()) {
+            None => crate::llm_proxy::default_prices(),
+            Some(v) => crate::llm_proxy::parse_prices(&v).unwrap_or_else(|e| {
+                problems.push(format!("AGENT_PRICES_JSON: {e}"));
+                crate::llm_proxy::default_prices()
+            }),
+        };
+        let github_repository_id =
+            trimmed("GITHUB_REPOSITORY_ID").unwrap_or_else(|| DEFAULT_GITHUB_REPOSITORY_ID.to_string());
+        if !github_repository_id.bytes().all(|b| b.is_ascii_digit()) {
+            problems.push("GITHUB_REPOSITORY_ID must be a numeric GitHub repository id".into());
+        }
+        let agent_min_consent_version = match trimmed("AGENT_MIN_CONSENT_VERSION") {
+            None => DEFAULT_AGENT_MIN_CONSENT_VERSION,
+            Some(v) => v.parse::<i32>().ok().filter(|n| *n >= 1).unwrap_or_else(|| {
+                problems.push("AGENT_MIN_CONSENT_VERSION must be a whole number, at least 1".into());
+                DEFAULT_AGENT_MIN_CONSENT_VERSION
+            }),
+        };
+        let agent_monthly_cap_usd = match trimmed("AGENT_MONTHLY_CAP_USD") {
+            None => DEFAULT_AGENT_MONTHLY_CAP_USD,
+            Some(v) => v.parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0).unwrap_or_else(|| {
+                problems.push("AGENT_MONTHLY_CAP_USD must be a number greater than 0".into());
+                DEFAULT_AGENT_MONTHLY_CAP_USD
+            }),
+        };
+        let github_repo = trimmed("GITHUB_REPO").unwrap_or_else(|| DEFAULT_GITHUB_REPO.to_string());
+        if !valid_repo(&github_repo) {
+            problems.push("GITHUB_REPO must look like owner/name".into());
+        }
+        let mut app_number = |k: &str| {
+            let v = trimmed(k)?;
+            match v.parse::<u64>().ok().filter(|n| *n >= 1) {
+                Some(n) => Some(n),
+                None => {
+                    problems.push(format!("{k} must be a whole number, at least 1"));
+                    None
+                }
+            }
+        };
+        let github_app_id = app_number("GITHUB_APP_ID");
+        let github_app_installation_id = app_number("GITHUB_APP_INSTALLATION_ID");
+        // Not `trimmed`: the PEM is multi-line, and the key's text must never reach an error.
+        let github_app_private_key = match get("GITHUB_APP_PRIVATE_KEY").filter(|v| !v.trim().is_empty()) {
+            None => None,
+            Some(v) => match crate::github::parse_private_key(&v) {
+                Ok(_) => Some(crate::github::normalize_pem(&v)),
+                Err(e) => {
+                    problems.push(format!("GITHUB_APP_PRIVATE_KEY is {e}"));
+                    None
+                }
+            },
+        };
+        let app_set = [
+            ("GITHUB_APP_ID", trimmed("GITHUB_APP_ID").is_some()),
+            ("GITHUB_APP_INSTALLATION_ID", trimmed("GITHUB_APP_INSTALLATION_ID").is_some()),
+            ("GITHUB_APP_PRIVATE_KEY", get("GITHUB_APP_PRIVATE_KEY").is_some_and(|v| !v.trim().is_empty())),
+        ];
+        if app_set.iter().any(|(_, set)| *set) && !app_set.iter().all(|(_, set)| *set) {
+            let missing: Vec<&str> = app_set.iter().filter(|(_, set)| !*set).map(|(k, _)| *k).collect();
+            problems.push(format!(
+                "the GitHub App needs GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID and GITHUB_APP_PRIVATE_KEY together; missing {}",
+                missing.join(", ")
+            ));
+        }
+        let mut min_count = |k: &str, default: i64| match trimmed(k) {
+            None => default,
+            Some(v) => v.parse::<i64>().ok().filter(|n| *n >= 1).unwrap_or_else(|| {
+                problems.push(format!("{k} must be a whole number, at least 1"));
+                default
+            }),
+        };
+        let triage_min_installs = min_count("TRIAGE_MIN_INSTALLS", DEFAULT_TRIAGE_MIN_INSTALLS);
+        let triage_min_reports = min_count("TRIAGE_MIN_REPORTS", DEFAULT_TRIAGE_MIN_REPORTS);
+        let dashboard_base = public_base_url.as_str().trim_end_matches('/').to_string();
+        let oidc_audience = trimmed("OIDC_AUDIENCE").unwrap_or_else(|| dashboard_base.clone());
+        let tokens = [
+            ("AGENT_LEDGER_TOKEN", &agent_ledger_token),
+            ("FUELIX_API_KEY", &fuelix_api_key),
+            ("REAPER_TOKEN", &reaper_token),
+        ];
+        for (i, (a, ta)) in tokens.iter().enumerate() {
+            for (b, tb) in &tokens[i + 1..] {
+                if ta.is_some() && ta == tb {
+                    problems.push(format!("{a} and {b} must be different"));
+                }
+            }
+        }
         if !problems.is_empty() {
             return Err(ConfigError(problems));
         }
@@ -237,8 +412,31 @@ impl Config {
             per_ip_creates_per_hour,
             reaper_mode,
             reaper_token,
+            agent_evidence_token_ignored,
+            github_issues_token_ignored,
+            agent_ledger_token,
+            fuelix_api_key,
+            fuelix_base_url,
+            agent_prices,
+            github_repository_id,
+            oidc_audience,
+            agent_min_consent_version,
+            agent_monthly_cap_usd,
+            github_repo,
+            github_app_id,
+            github_app_installation_id,
+            github_app_private_key,
+            triage_min_installs,
+            triage_min_reports,
+            dashboard_base,
         })
     }
+}
+
+/// `owner/name`: two non-empty parts of letters, digits, `.`, `_` and `-`.
+fn valid_repo(s: &str) -> bool {
+    let part = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    s.split_once('/').is_some_and(|(o, n)| part(o) && part(n))
 }
 
 /// Where to read the client address from, in order of precedence:
@@ -312,6 +510,23 @@ impl fmt::Debug for Config {
             .field("per_ip_creates_per_hour", &self.per_ip_creates_per_hour)
             .field("reaper_mode", &self.reaper_mode)
             .field("reaper_token", &self.reaper_token.as_ref().map(|_| "<redacted>"))
+            .field("agent_evidence_token_ignored", &self.agent_evidence_token_ignored)
+            .field("github_issues_token_ignored", &self.github_issues_token_ignored)
+            .field("agent_ledger_token", &self.agent_ledger_token.as_ref().map(|_| "<redacted>"))
+            .field("fuelix_api_key", &self.fuelix_api_key.as_ref().map(|_| "<redacted>"))
+            .field("fuelix_base_url", &self.fuelix_base_url.as_str())
+            .field("agent_prices", &self.agent_prices)
+            .field("github_repository_id", &self.github_repository_id)
+            .field("oidc_audience", &self.oidc_audience)
+            .field("agent_min_consent_version", &self.agent_min_consent_version)
+            .field("agent_monthly_cap_usd", &self.agent_monthly_cap_usd)
+            .field("github_repo", &self.github_repo)
+            .field("github_app_id", &self.github_app_id)
+            .field("github_app_installation_id", &self.github_app_installation_id)
+            .field("github_app_private_key", &self.github_app_private_key.as_ref().map(|_| "<redacted>"))
+            .field("triage_min_installs", &self.triage_min_installs)
+            .field("triage_min_reports", &self.triage_min_reports)
+            .field("dashboard_base", &self.dashboard_base)
             .finish()
     }
 }
@@ -341,6 +556,111 @@ mod tests {
     }
 
     #[test]
+    fn triage_settings_default_and_validate() {
+        let mut m = full();
+        let c = load(&m).unwrap();
+        assert_eq!((c.triage_min_installs, c.triage_min_reports), (2, 3));
+        assert_eq!((c.github_app_id, c.github_app_private_key.as_deref()), (None, None));
+        assert_eq!(c.dashboard_base.as_str(), "https://diag.example.com");
+        m.insert("TRIAGE_MIN_INSTALLS", "5".into());
+        m.insert("TRIAGE_MIN_REPORTS", "9".into());
+        let c = load(&m).unwrap();
+        assert_eq!((c.triage_min_installs, c.triage_min_reports), (5, 9));
+        for bad in ["0", "x", "-1"] {
+            m.insert("TRIAGE_MIN_REPORTS", bad.into());
+            assert!(load(&m).unwrap_err().to_string().contains("TRIAGE_MIN_REPORTS"), "{bad}");
+        }
+    }
+
+    fn with_app(m: &mut HashMap<&'static str, String>) {
+        m.insert("GITHUB_APP_ID", " 12345 ".into());
+        m.insert("GITHUB_APP_INSTALLATION_ID", "678".into());
+        m.insert("GITHUB_APP_PRIVATE_KEY", crate::github::tests::test_key().pkcs1.clone());
+    }
+
+    #[test]
+    fn github_app_settings_load_and_the_key_is_redacted() {
+        let k = crate::github::tests::test_key();
+        let mut m = full();
+        with_app(&mut m);
+        let c = load(&m).unwrap();
+        assert_eq!((c.github_app_id, c.github_app_installation_id), (Some(12345), Some(678)));
+        assert_eq!(c.github_app_private_key.as_deref(), Some(k.pkcs1.trim()));
+        let dbg = format!("{c:?}");
+        let body = k.pkcs1.lines().nth(1).unwrap();
+        assert!(!dbg.contains(body) && dbg.contains("<redacted>"));
+        // PKCS#8, and a key whose newlines arrive as literal `\n` escapes.
+        m.insert("GITHUB_APP_PRIVATE_KEY", k.pkcs8.replace('\n', "\\n"));
+        let c = load(&m).unwrap();
+        assert_eq!(c.github_app_private_key.as_deref(), Some(k.pkcs8.trim()));
+    }
+
+    #[test]
+    fn the_retired_issues_token_is_flagged_and_ignored() {
+        let mut m = full();
+        assert!(!load(&m).unwrap().github_issues_token_ignored);
+        m.insert("GITHUB_ISSUES_TOKEN", "ghp_old_secret".into());
+        let c = load(&m).unwrap();
+        assert!(c.github_issues_token_ignored);
+        assert_eq!(c.github_app_id, None);
+        assert!(!format!("{c:?}").contains("ghp_old_secret"));
+    }
+
+    #[test]
+    fn github_app_settings_are_all_or_none_and_validated() {
+        let k = crate::github::tests::test_key();
+        for drop in ["GITHUB_APP_ID", "GITHUB_APP_INSTALLATION_ID", "GITHUB_APP_PRIVATE_KEY"] {
+            let mut m = full();
+            with_app(&mut m);
+            m.remove(drop);
+            let e = load(&m).unwrap_err().to_string();
+            assert!(e.contains("together") && e.contains(drop), "{drop}: {e}");
+        }
+        for (name, bad) in [("GITHUB_APP_ID", "abc"), ("GITHUB_APP_ID", "0"), ("GITHUB_APP_INSTALLATION_ID", "-3")] {
+            let mut m = full();
+            with_app(&mut m);
+            m.insert(name, bad.into());
+            assert!(load(&m).unwrap_err().to_string().contains(name), "{name}={bad}");
+        }
+        let body = k.pkcs1.lines().nth(1).unwrap().to_string();
+        let corrupt = k.pkcs1.replace(&body, "AAAA");
+        let junk = "-----BEGIN RSA PRIVATE KEY-----\\nQUJD\\n-----END RSA PRIVATE KEY-----".to_string();
+        for bad in ["not a pem".to_string(), junk, corrupt] {
+            let mut m = full();
+            with_app(&mut m);
+            m.insert("GITHUB_APP_PRIVATE_KEY", bad);
+            let e = load(&m).unwrap_err().to_string();
+            assert!(e.contains("GITHUB_APP_PRIVATE_KEY"), "{e}");
+            assert!(!e.contains(&body) && !e.contains("QUJD") && !e.contains("not a pem"), "key echoed: {e}");
+        }
+    }
+
+    /// The Terraform deploy before `agent_loop_enabled` (R21): the plain agent env is set,
+    /// the five agent-loop secrets are not mounted. The server must start with every agent
+    /// feature off.
+    #[test]
+    fn starts_with_agent_features_off_when_no_agent_secret_is_mounted() {
+        let mut m = full();
+        m.insert("REAPER_MODE", "external".into());
+        m.insert("REAPER_TOKEN", "r".repeat(40));
+        for (k, v) in [
+            ("TRIAGE_MIN_INSTALLS", "2"),
+            ("TRIAGE_MIN_REPORTS", "3"),
+            ("AGENT_MIN_CONSENT_VERSION", "2"),
+            ("AGENT_MONTHLY_CAP_USD", "50"),
+            ("GITHUB_REPO", "ElvisOkereke/ClipLite"),
+            ("GITHUB_REPOSITORY_ID", "1226809013"),
+            ("FUELIX_BASE_URL", "https://api.fuelix.ai"),
+        ] {
+            m.insert(k, v.into());
+        }
+        let c = load(&m).unwrap();
+        assert_eq!((c.agent_ledger_token.as_deref(), c.fuelix_api_key.as_deref()), (None, None));
+        assert_eq!((c.github_app_id, c.github_app_installation_id), (None, None));
+        assert_eq!(c.github_app_private_key.as_deref(), None);
+    }
+
+    #[test]
     fn loads_a_full_environment() {
         let c = load(&full()).unwrap();
         assert_eq!(c.s3_bucket, "cliplite-diagnostics");
@@ -351,6 +671,121 @@ mod tests {
         assert_eq!(c.global_creates_per_hour, 30);
         assert_eq!(c.reaper_mode, ReaperMode::Internal);
         assert_eq!(c.reaper_token, None);
+        assert_eq!((c.agent_evidence_token_ignored, c.agent_ledger_token), (false, None));
+        assert_eq!((c.agent_min_consent_version, c.agent_monthly_cap_usd), (2, 50.0));
+        assert_eq!(c.fuelix_api_key, None);
+        assert_eq!(c.fuelix_base_url.as_str(), "https://api.fuelix.ai/");
+        assert_eq!(c.agent_prices, crate::llm_proxy::default_prices());
+        assert_eq!(c.github_repository_id, "1226809013");
+        assert_eq!(c.oidc_audience, "https://diag.example.com");
+    }
+
+    #[test]
+    fn model_proxy_and_oidc_settings() {
+        let mut m = full();
+        m.insert("FUELIX_API_KEY", " fx-secret-gateway-key ".into());
+        m.insert("FUELIX_BASE_URL", "http://127.0.0.1:9999/".into());
+        m.insert("GITHUB_REPOSITORY_ID", "42".into());
+        m.insert("OIDC_AUDIENCE", "https://aud.example".into());
+        let prices = r#"{"claude-sonnet-5-5":{"input":3,"output":15,"cache_read":0.3,"cache_write":3.75},
+                         "claude-opus-5-5":{"input":4,"output":20,"cache_read":0.2,"cache_write":5},
+                         "claude-haiku-5-5":{"input":0.1,"output":0.5,"cache_read":0.01,"cache_write":0.125}}"#;
+        m.insert("AGENT_PRICES_JSON", prices.into());
+        let c = load(&m).unwrap();
+        assert_eq!(c.fuelix_api_key.as_deref(), Some("fx-secret-gateway-key"));
+        assert_eq!(c.fuelix_base_url.as_str(), "http://127.0.0.1:9999/");
+        assert_eq!((c.github_repository_id.as_str(), c.oidc_audience.as_str()), ("42", "https://aud.example"));
+        assert_eq!(c.agent_prices["claude-sonnet-5-5"].input, 3.0);
+        assert!(!format!("{c:?}").contains("fx-secret-gateway-key"));
+        for (k, bad) in [
+            ("FUELIX_BASE_URL", "not a url"),
+            ("GITHUB_REPOSITORY_ID", "ElvisOkereke/ClipLite"),
+            ("GITHUB_REPOSITORY_ID", "-1"),
+            ("AGENT_PRICES_JSON", "{}"),
+            ("AGENT_PRICES_JSON", "not json"),
+            ("FUELIX_API_KEY", "fx-part-one\nfx-part-two"),
+        ] {
+            let mut m = full();
+            m.insert(k, bad.into());
+            let e = load(&m).unwrap_err().to_string();
+            assert!(e.contains(k), "{k}={bad}: {e}");
+            assert!(!e.contains("fx-part"), "{e}");
+        }
+    }
+
+    #[test]
+    fn the_retired_evidence_token_is_ignored() {
+        let mut m = full();
+        m.insert("AGENT_EVIDENCE_TOKEN", "short".into());
+        let c = load(&m).unwrap();
+        assert!(c.agent_evidence_token_ignored);
+        assert!(!format!("{c:?}").contains("short"));
+        m.insert("AGENT_EVIDENCE_TOKEN", " ".into());
+        assert!(!load(&m).unwrap().agent_evidence_token_ignored);
+    }
+
+    #[test]
+    fn github_repo_defaults_and_is_validated() {
+        let mut m = full();
+        assert_eq!(load(&m).unwrap().github_repo, "ElvisOkereke/ClipLite");
+        m.insert("GITHUB_REPO", " octo/hello-world.rs ".into());
+        assert_eq!(load(&m).unwrap().github_repo, "octo/hello-world.rs");
+        for bad in ["octo", "a/b/c", "/x", "x/", "a b/c", "a/b?x", "https://github.com/a/b"] {
+            m.insert("GITHUB_REPO", bad.into());
+            assert!(load(&m).unwrap_err().to_string().contains("GITHUB_REPO"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_bearer_tokens_must_differ() {
+        let mut m = full();
+        let t = "t".repeat(32);
+        m.insert("FUELIX_API_KEY", t.clone());
+        m.insert("AGENT_LEDGER_TOKEN", t.clone());
+        assert!(load(&m).unwrap_err().to_string().contains("must be different"));
+        m.insert("AGENT_LEDGER_TOKEN", "u".repeat(32));
+        assert!(load(&m).is_ok());
+        m.insert("REAPER_TOKEN", t);
+        assert!(load(&m).unwrap_err().to_string().contains("REAPER_TOKEN"));
+    }
+
+    #[test]
+    fn agent_settings() {
+        let mut m = full();
+        let l = "l".repeat(40);
+        m.insert("AGENT_LEDGER_TOKEN", format!(" {l} "));
+        m.insert("AGENT_MIN_CONSENT_VERSION", "3".into());
+        m.insert("AGENT_MONTHLY_CAP_USD", "12.5".into());
+        let c = load(&m).unwrap();
+        assert_eq!(c.agent_ledger_token, Some(l));
+        assert_eq!((c.agent_min_consent_version, c.agent_monthly_cap_usd), (3, 12.5));
+        // Blank means unset.
+        m.insert("AGENT_LEDGER_TOKEN", " ".into());
+        assert_eq!(load(&m).unwrap().agent_ledger_token, None);
+    }
+
+    #[test]
+    fn agent_tokens_must_be_long_when_set_and_values_valid() {
+        let k = "AGENT_LEDGER_TOKEN";
+        let mut m = full();
+        m.insert(k, "t".repeat(31));
+        let e = load(&m).unwrap_err().to_string();
+        assert!(e.contains(k) && e.contains("32"), "{e}");
+        m.insert(k, "t".repeat(32));
+        assert!(load(&m).is_ok());
+        for (k, bad) in [
+            ("AGENT_MIN_CONSENT_VERSION", "0"),
+            ("AGENT_MIN_CONSENT_VERSION", "x"),
+            ("AGENT_MONTHLY_CAP_USD", "0"),
+            ("AGENT_MONTHLY_CAP_USD", "-5"),
+            ("AGENT_MONTHLY_CAP_USD", "NaN"),
+            ("AGENT_MONTHLY_CAP_USD", "inf"),
+            ("AGENT_MONTHLY_CAP_USD", "lots"),
+        ] {
+            let mut m = full();
+            m.insert(k, bad.into());
+            assert!(load(&m).unwrap_err().to_string().contains(k), "{k}={bad}");
+        }
     }
 
     #[test]
@@ -549,9 +984,21 @@ mod tests {
     fn debug_never_prints_secrets() {
         let mut m = full();
         m.insert("REAPER_TOKEN", "reap-secret-token".into());
+        m.insert("AGENT_EVIDENCE_TOKEN", "evid-secret-token-0123456789-abcdefgh".into());
+        m.insert("AGENT_LEDGER_TOKEN", "ledg-secret-token-0123456789-abcdefgh".into());
+        m.insert("FUELIX_API_KEY", "fuelix-secret-key-0123456789".into());
         let s = format!("{:?}", load(&m).unwrap());
-        for secret in ["dbpass", "AKIDSECRETISH", "r2-secret-value", "kkkkkkkk", "gh-secret-value", "reap-secret-token"]
-        {
+        for secret in [
+            "dbpass",
+            "AKIDSECRETISH",
+            "r2-secret-value",
+            "kkkkkkkk",
+            "gh-secret-value",
+            "reap-secret-token",
+            "evid-secret",
+            "ledg-secret",
+            "fuelix-secret",
+        ] {
             assert!(!s.contains(secret), "{s}");
         }
     }

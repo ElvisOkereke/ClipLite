@@ -94,3 +94,9 @@ variable "killswitch_dry_run" {
   description = "When true the kill switch only logs what it would do. Set false only after the dry-run test passes (infra/terraform/README.md, section The kill switch)."
   default     = true
 }
+
+variable "agent_loop_enabled" {
+  type        = bool
+  description = "Mount the five agent-loop secrets (FUELIX_API_KEY, GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID, GITHUB_APP_PRIVATE_KEY, AGENT_LEDGER_TOKEN) on Cloud Run. The secrets and their IAM are always created; set true only after every one of them has a version (README.md, Agent loop setup)."
+  default     = false
+}

@@ -49,6 +49,11 @@ pub struct Settings {
     /// `Some(true)` = on, `Some(false)` = Not now / off. Changed only through
     /// `set_diagnostics_consent` and `delete_my_data` (`save_settings` keeps it).
     pub diagnostics_consent: Option<bool>,
+    /// Version of the privacy policy the `Some(true)` consent was given under
+    /// (`None` = before versions existed, or never accepted). Rust-owned like
+    /// `diagnostics_consent`. A yes under an older version than
+    /// [`CURRENT_CONSENT_VERSION`] builds and sends nothing until re-accepted.
+    pub diagnostics_consent_version: Option<u32>,
     /// Diagnostics server; empty disables uploading. Defaults to the build-time
     /// `CLIPLITE_DIAG_URL` and is stored only when changed from that, so a new
     /// build's endpoint applies to existing installs.
@@ -56,11 +61,33 @@ pub struct Settings {
     pub diagnostics_endpoint: String,
 }
 
+/// The diagnostics consent text/policy version. Bump it when the privacy
+/// policy changes in a way that needs a fresh yes (2 = names the processors,
+/// including the AI agent's).
+pub const CURRENT_CONSENT_VERSION: u32 = 2;
+
 impl Settings {
+    /// Was the stored consent given under the current policy version?
+    pub fn consent_version_ok(&self) -> bool {
+        self.diagnostics_consent_version.is_some_and(|v| v >= CURRENT_CONSENT_VERSION)
+    }
+
+    /// Is automatic diagnostics on? A yes counts only under the current version.
+    pub fn consent_effective(&self) -> bool {
+        self.diagnostics_consent == Some(true) && self.consent_version_ok()
+    }
+
+    /// Record a consent answer; a yes stores the current policy version.
+    pub fn set_consent(&mut self, consent: Option<bool>) {
+        self.diagnostics_consent = consent;
+        self.diagnostics_consent_version = (consent == Some(true)).then_some(CURRENT_CONSENT_VERSION);
+    }
+
     /// Fields only Rust changes (diagnostics consent and endpoint): a settings
     /// form saved from an older copy must not overwrite them.
     pub fn keep_owned_from(&mut self, current: &Settings) {
         self.diagnostics_consent = current.diagnostics_consent;
+        self.diagnostics_consent_version = current.diagnostics_consent_version;
         self.diagnostics_endpoint = current.diagnostics_endpoint.clone();
     }
 }
@@ -125,6 +152,7 @@ impl Default for Settings {
             overlay_rec_timer: true,
             overlay_sound: false,
             diagnostics_consent: None,
+            diagnostics_consent_version: None,
             diagnostics_endpoint: default_diag_endpoint(),
         }
     }
@@ -391,6 +419,44 @@ mod tests {
         assert_eq!(incoming.diagnostics_consent, Some(false));
         assert_eq!(incoming.diagnostics_endpoint, "https://custom.example");
         assert_eq!(incoming.default_fps, 60, "form fields are kept");
+    }
+
+    #[test]
+    fn old_consent_without_version_requires_reconsent() {
+        let old: Settings =
+            serde_json::from_value(serde_json::json!({ "settings_version": 2, "diagnostics_consent": true })).unwrap();
+        assert_eq!(old.diagnostics_consent_version, None);
+        assert!(!old.consent_version_ok(), "a yes given under the old policy is not enough");
+        assert!(!old.consent_effective(), "nothing is built or sent on it");
+        let stale = Settings { diagnostics_consent: Some(true), diagnostics_consent_version: Some(1), ..Settings::default() };
+        assert!(!stale.consent_version_ok());
+        let current = Settings {
+            diagnostics_consent: Some(true),
+            diagnostics_consent_version: Some(CURRENT_CONSENT_VERSION),
+            ..Settings::default()
+        };
+        assert!(current.consent_version_ok() && current.consent_effective());
+    }
+
+    #[test]
+    fn accepting_stores_current_version() {
+        let mut s = Settings::default();
+        s.set_consent(Some(true));
+        assert_eq!(s.diagnostics_consent, Some(true));
+        assert_eq!(s.diagnostics_consent_version, Some(CURRENT_CONSENT_VERSION));
+        assert_eq!(CURRENT_CONSENT_VERSION, 2);
+        assert!(s.consent_effective());
+        s.set_consent(Some(false));
+        assert_eq!(s.diagnostics_consent_version, None, "a no records no version");
+        assert!(!s.consent_effective());
+    }
+
+    #[test]
+    fn form_save_keeps_consent_version() {
+        let current = Settings { diagnostics_consent_version: Some(2), ..Settings::default() };
+        let mut incoming = Settings::default();
+        incoming.keep_owned_from(&current);
+        assert_eq!(incoming.diagnostics_consent_version, Some(2));
     }
 
     /// `asset_dirs()[0]` is `app_dir()/thumbnails`; other tests may set

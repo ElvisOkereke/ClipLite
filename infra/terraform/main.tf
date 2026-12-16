@@ -158,10 +158,25 @@ locals {
     "REAPER_TOKEN",
     "DASHBOARD_GITHUB_USER_IDS",
   ])
+
+  # Agent loop: the model gateway key, the GitHub App that opens issues, and the
+  # token the workflow's preflight and publish jobs use for the ledger. Always
+  # created (with their IAM), but mounted on Cloud Run only when
+  # var.agent_loop_enabled is true (run.tf): a revision cannot start while a
+  # mounted secret has no version.
+  agent_secret_ids = toset([
+    "FUELIX_API_KEY",
+    "GITHUB_APP_ID",
+    "GITHUB_APP_INSTALLATION_ID",
+    "GITHUB_APP_PRIVATE_KEY",
+    "AGENT_LEDGER_TOKEN",
+  ])
+
+  all_secret_ids = setunion(local.secret_ids, local.agent_secret_ids)
 }
 
 resource "google_secret_manager_secret" "app" {
-  for_each = local.secret_ids
+  for_each = local.all_secret_ids
 
   project   = var.project_id
   secret_id = each.value

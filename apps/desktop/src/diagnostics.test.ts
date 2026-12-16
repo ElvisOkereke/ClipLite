@@ -23,6 +23,21 @@ describe("consentNeeded", () => {
   });
 });
 
+describe("consentNeeded (policy version)", () => {
+  it("asks again when consent was given under an older policy", () => {
+    expect(consentNeeded({ ...SAMPLE, diagnostics_consent: true, consent_version_ok: false }, true, true)).toBe(true);
+  });
+  it("does not ask when the version is current or not reported", () => {
+    expect(consentNeeded({ ...SAMPLE, diagnostics_consent: true, consent_version_ok: true }, true, true)).toBe(false);
+    expect(consentNeeded({ ...SAMPLE, diagnostics_consent: true }, true, true)).toBe(false);
+  });
+  it("leaves a Not now answer alone, and respects loaded/available", () => {
+    expect(consentNeeded({ ...SAMPLE, diagnostics_consent: false, consent_version_ok: false }, true, true)).toBe(false);
+    expect(consentNeeded({ ...SAMPLE, diagnostics_consent: true, consent_version_ok: false }, false, true)).toBe(false);
+    expect(consentNeeded({ ...SAMPLE, diagnostics_consent: true, consent_version_ok: false }, true, false)).toBe(false);
+  });
+});
+
 describe("lastSentText", () => {
   const now = new Date("2027-01-10T12:00:00Z");
   it("says never when nothing was sent", () => {

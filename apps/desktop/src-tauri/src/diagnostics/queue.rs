@@ -412,6 +412,38 @@ impl Queue {
         Self::empty_dir(&self.preview_dir());
     }
 
+    /// Delete queued automatic reports built under a consent version below
+    /// `min` (or with none): they were collected under an older policy and are
+    /// not sent after re-consent. Manual reports (confirmed by the user) stay.
+    /// Returns how many were deleted.
+    pub fn purge_below_consent(&self, min: u32) -> usize {
+        let _g = self.guard();
+        let mut n = 0;
+        for (zip, side) in self.items() {
+            if side.manual {
+                continue;
+            }
+            let version = read_manifest(&zip).ok().and_then(|m| m.consent_version);
+            if version.is_none_or(|v| v < min) {
+                Self::remove_item(&zip);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Record a consent yes under policy version `min`: first delete reports
+    /// built under older versions, then run `store` (which makes the consent
+    /// effective). The order matters: once `store` ran, an upload pass may
+    /// send whatever is queued.
+    pub fn accept_consent<R>(&self, min: u32, store: impl FnOnce() -> R) -> R {
+        let n = self.purge_below_consent(min);
+        if n > 0 {
+            log::info!("diagnostics: {n} queued report(s) from an older consent version deleted");
+        }
+        store()
+    }
+
     /// When a report was last sent (unix s).
     pub fn last_sent(&self) -> Option<u64> {
         self.load_state().last_sent

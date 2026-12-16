@@ -10,6 +10,9 @@ use cliplite_diagnostics_api::config::Config;
 use cliplite_diagnostics_api::config::{source_warning, ReaperMode};
 use cliplite_diagnostics_api::dashboard::{Dashboard, HttpGitHub};
 use cliplite_diagnostics_api::db::pool_options;
+use cliplite_diagnostics_api::github::{GitHubIssues, GITHUB_API};
+use cliplite_diagnostics_api::llm_proxy::{self, LlmProxy};
+use cliplite_diagnostics_api::oidc::{HttpJwks, OidcPolicy, OidcVerifier};
 use cliplite_diagnostics_api::storage::S3Storage;
 use cliplite_diagnostics_api::{
     reaper, router, AppState, RateLimiter, PER_INSTALL_PER_HOUR, PER_IP_PER_HOUR, REAP_PER_IP_PER_HOUR,
@@ -37,6 +40,11 @@ async fn main() {
 async fn run(cfg: Config) -> anyhow::Result<()> {
     let db = pool_options().connect(&cfg.database_url).await.context("connect to Postgres")?;
     sqlx::migrate!("./migrations").run(&db).await.context("run migrations")?;
+    // Model calls in flight when the last instance stopped are charged their reservation.
+    let recovered = llm_proxy::recover_reservations(&db).await.context("recover agent reservations")?;
+    if recovered > 0 {
+        tracing::warn!(runs = recovered, "charged agent model reservations left by a previous instance");
+    }
     let storage =
         S3Storage::new(cfg.s3_endpoint.clone(), &cfg.s3_bucket, &cfg.s3_access_key_id, &cfg.s3_secret_access_key)?;
     let mut state = AppState::new(db, Arc::new(storage));
@@ -54,6 +62,36 @@ async fn run(cfg: Config) -> anyhow::Result<()> {
     ));
     state.reaper_mode = cfg.reaper_mode;
     state.reaper_token = cfg.reaper_token.as_deref().map(Arc::from);
+    if cfg.agent_evidence_token_ignored {
+        tracing::warn!("AGENT_EVIDENCE_TOKEN is retired and ignored: evidence is read with a run token");
+    }
+    if cfg.github_issues_token_ignored {
+        tracing::warn!("GITHUB_ISSUES_TOKEN is ignored; replaced by the GitHub App settings");
+    }
+    state.agent_ledger_token = cfg.agent_ledger_token.as_deref().map(Arc::from);
+    state.oidc = Some(Arc::new(OidcVerifier::new(
+        Arc::new(HttpJwks::new()?),
+        OidcPolicy::new(&cfg.oidc_audience, &cfg.github_repository_id, &cfg.github_repo),
+    )));
+    match &cfg.fuelix_api_key {
+        Some(key) => {
+            let proxy = LlmProxy::new(key.clone(), cfg.fuelix_base_url.clone(), cfg.agent_prices.clone())?;
+            state.llm = Some(Arc::new(proxy));
+        }
+        None => tracing::info!("FUELIX_API_KEY is unset: /api/agent/llm/* answers 404"),
+    }
+    state.agent_min_consent_version = cfg.agent_min_consent_version;
+    state.github_repo = cfg.github_repo.clone();
+    state.triage_min_installs = cfg.triage_min_installs;
+    state.triage_min_reports = cfg.triage_min_reports;
+    state.dashboard_base = cfg.dashboard_base.clone();
+    if let (Some(app_id), Some(installation_id), Some(key)) =
+        (cfg.github_app_id, cfg.github_app_installation_id, &cfg.github_app_private_key)
+    {
+        let gh = GitHubIssues::new(GITHUB_API, app_id, installation_id, key, cfg.github_repo.as_str())?;
+        state.issues = Some(Arc::new(gh));
+    }
+    state.agent_monthly_cap_usd = cfg.agent_monthly_cap_usd;
     state.dashboard = Arc::new(dashboard(&cfg)?);
     match cfg.reaper_mode {
         ReaperMode::Internal => {

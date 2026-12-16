@@ -61,6 +61,10 @@ A seventh, a 21 s save stall caused by an undrained FFmpeg stderr pipe, is alrea
 
 **Groundwork: automatic diagnostics 🔄 (built, not deployed).** The Cloud Run + Cloud Storage + Neon + Terraform + CI stack is first being used for an opt-in crash and performance reporting pipeline: the desktop app sends scrubbed health reports to an Axum API with an owner-only triage dashboard ([design](superpowers/specs/2026-12-09-auto-diagnostics-design.md), [architecture](../ARCHITECTURE.md#15-automatic-diagnostics)). The code, Terraform, Dockerfile and CI are in the repo; it goes live after the setup in [docs/diagnostics-setup.md](diagnostics-setup.md) is done. Sharing itself is still planned.
 
+## Agent loop 🔄 (built, not deployed)
+
+Label-gated Claude Code runs that fix diagnosed bugs and do upkeep, design and build work, ending in a draft PR for the owner to review. Spend is capped per run and at $50 a month by a metered model proxy on the diagnostics API; the runner holds no secrets. See [docs/agent-loop.md](agent-loop.md) and [ARCHITECTURE.md](../ARCHITECTURE.md#16-agent-loop). Next project: app self-update (signed installer and auto-update).
+
 ## Phase 5: Shorts and launch ⏳
 
 - Automatic vertical 9:16 Shorts that keep the action in frame, with burned-in captions from the transcript, and weekly highlight montages.

@@ -113,6 +113,7 @@ fn manifest(fp_detail: &str, app_version: &str) -> ReportManifest {
             capture_source: "ddagrab".into(),
             error_template: Some(fp_detail.into()),
         },
+        consent_version: None,
     }
 }
 
@@ -797,4 +798,35 @@ fn no_automatic_reports_in_a_build_that_cannot_send() {
         let cfg = UploadConfig { consent: true, endpoint: endpoint.into() };
         assert_eq!(q.build_ticket(|| cfg), None, "{endpoint:?}");
     }
+}
+
+#[test]
+fn purge_below_consent_version_keeps_current_and_manual() {
+    let root = tmp_root("purge consent");
+    let q = Queue::new(&root);
+    let mk = |n: u32, v: Option<u32>, manual: bool| {
+        let mut m = manifest(&format!("e{n}"), "1.0.0");
+        m.consent_version = v;
+        let p = write_report(&q, n, &m, 0);
+        q.enqueue(&p, manual, T0 + n as u64).unwrap();
+    };
+    mk(1, None, false);
+    mk(2, Some(1), false);
+    mk(3, Some(2), false);
+    mk(4, None, true);
+    assert_eq!(q.purge_below_consent(2), 2);
+    let left: Vec<String> = q.items().iter().map(|(z, _)| file_name(z)).collect();
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(left[0].ends_with("0003.zip") && left[1].ends_with("0004.zip"), "{left:?}");
+}
+
+#[test]
+fn accept_consent_purges_stale_reports_before_storing() {
+    let root = tmp_root("accept order");
+    let q = Queue::new(&root);
+    let p = write_report(&q, 1, &manifest("old", "1.0.0"), 0); // consent_version None
+    q.enqueue(&p, false, T0).unwrap();
+    // The moment the consent is stored an upload pass may run: nothing stale may be queued then.
+    let seen_at_store = q.accept_consent(2, || q.items().len());
+    assert_eq!(seen_at_store, 0, "stale report still queued when the consent was recorded");
 }

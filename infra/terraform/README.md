@@ -2,12 +2,12 @@
 
 Terraform for everything the diagnostics API needs on GCP, in one dedicated project (`cliplite-diag-<suffix>`). Postgres stays on Neon, outside Terraform.
 
-Cost: Secret Manager's free tier covers 6 active secret versions and this setup has 8, so about $0.12 a month. Cloud Run, Scheduler, Pub/Sub and Functions stay inside their free tiers at friend scale. The bucket lives in us-east4 (next to the service and to Neon), where Cloud Storage's Always Free tier does **not** apply (it covers only us-east1, us-west1 and us-central1), so bundles cost a few cents per GB-month, well inside the budget.
+Cost: Secret Manager's free tier covers 6 active secret versions and this setup has 13, so about $0.50 a month. Cloud Run, Scheduler, Pub/Sub and Functions stay inside their free tiers at friend scale. The bucket lives in us-east4 (next to the service and to Neon), where Cloud Storage's Always Free tier does **not** apply (it covers only us-east1, us-west1 and us-central1), so bundles cost a few cents per GB-month, well inside the budget.
 
 | File | Resources |
 |---|---|
 | `main.tf` | Enabled APIs; Artifact Registry repo `cliplite`; report bucket (uniform access, public access prevention, 90-day delete); `diag-storage` service account (owner of the HMAC key); the Secret Manager secrets, created **empty** |
-| `run.tf` | `diag-run` runtime service account; Cloud Run service `cliplite-diagnostics` (min 0, max 1, 1 vCPU, 512 MiB, concurrency 40, 120 s, public) |
+| `run.tf` | `diag-run` runtime service account; Cloud Run service `cliplite-diagnostics` (min 0, max 1, 1 vCPU, 512 MiB, concurrency 40, 900 s, public; plain env for the agent loop) |
 | `run.tf` (logging) | `google_logging_project_exclusion` `drop-cloud-run-request-logs`: Cloud Run request logs (client IP, user agent, URL with the install id) are never stored, which keeps `docs/privacy.md` true. App stdout logs still are |
 | `wif.tf` | Workload Identity pool `github` and provider `github-actions` (only `ElvisOkereke/ClipLite`, pinned by its immutable repository and owner ids, on `refs/heads/main` in the `production` environment); `diag-deployer` service account |
 | `budget.tf` | Pub/Sub topic `budget-alerts`; $5 monthly budget (emails at 50/90/100%); kill-switch Cloud Function `budget-killswitch` with its runtime, trigger and build service accounts, source bucket and build repository |
@@ -17,7 +17,7 @@ Cost: Secret Manager's free tier covers 6 active secret versions and this setup 
 | Principal | Role | On |
 |---|---|---|
 | `diag-storage` | `storage.objectAdmin` | the report bucket only |
-| `diag-run` | `secretmanager.secretAccessor` | each of the 8 app secrets (per secret) |
+| `diag-run` | `secretmanager.secretAccessor` | each of the 13 app secrets (per secret) |
 | `allUsers` | `run.invoker` | the Cloud Run service (the app does its own auth) |
 | GitHub OIDC principals of `attribute.repository_id/1226809013` (the provider also requires owner id `57872669`, environment `production` and ref `refs/heads/main`) | `iam.workloadIdentityUser` | `diag-deployer` |
 | `diag-deployer` | `artifactregistry.writer` | repo `cliplite` |
@@ -147,7 +147,79 @@ gh variable set GCP_WIF_PROVIDER --repo ElvisOkereke/ClipLite --body "projects/$
 gh variable set GCP_DEPLOYER_SA  --repo ElvisOkereke/ClipLite --body "diag-deployer@$P.iam.gserviceaccount.com"
 ```
 
-After rotating any secret, disable or destroy the old version (`gcloud secrets versions disable`): old versions stay enabled and billed. If you rotate `REAPER_TOKEN`, update the job's header too (`gcloud scheduler jobs update http diag-reap --update-headers ...`).
+After rotating any secret, disable or destroy the old version (`gcloud secrets versions disable`): old versions stay enabled and billed. If you rotate `REAPER_TOKEN`, update the headers of `diag-reap` and `diag-triage` too (`gcloud scheduler jobs update http <job> --update-headers ...`).
+
+## Agent loop setup (one time)
+
+The agent loop adds five empty secrets (`FUELIX_API_KEY`, `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY`, `AGENT_LEDGER_TOKEN`) and plain Cloud Run env (`TRIAGE_MIN_INSTALLS=2`, `TRIAGE_MIN_REPORTS=3`, `AGENT_MIN_CONSENT_VERSION=2`, `AGENT_MONTHLY_CAP_USD=50`, `GITHUB_REPO`, `GITHUB_REPOSITORY_ID`, `FUELIX_BASE_URL`). The triage thresholds are both required: an issue opens only when a problem is seen on at least 2 installs **and** in at least 3 reports. The request timeout is 900 s for streaming, and max instances stays 1 (startup recovery of run reservations assumes one instance). `OIDC_AUDIENCE` is unset, so it defaults to `PUBLIC_BASE_URL`. The old `AGENT_EVIDENCE_TOKEN` and `GITHUB_ISSUES_TOKEN` are retired; the service ignores them if set.
+
+The five secrets and their IAM grants are always created, but Cloud Run mounts them only when the Terraform variable `agent_loop_enabled` is `true` (default `false`). A revision can't start while a mounted secret has no version, and the server treats each missing value as "that feature is off", so the order is:
+
+1. `terraform apply` as usual. The five secrets are created empty and **not** mounted; the service keeps running with every agent feature off (no ledger, no model proxy, no triage).
+2. Add the values (steps 1-3 below). If the GitHub App doesn't exist yet, wait: all five must have a version before the next step.
+3. `terraform apply -var agent_loop_enabled=true` (or set `agent_loop_enabled = true` in your local `terraform.tfvars`, so a later plain apply doesn't unmount them). This rolls a revision that reads all five.
+
+Git Bash, same variables as above (`P`, `R`, `URL`). Every pipe strips `\r`, and no value is printed.
+
+```bash
+# 1. The Fuel iX key, from the owner's Claude Code settings (never echoed).
+python -c "import json,os;print(json.load(open(os.path.expanduser('~/.claude/settings.json')))['env']['ANTHROPIC_AUTH_TOKEN'],end='')" \
+  | tr -d '\r\n' | gcloud secrets versions add FUELIX_API_KEY --project "$P" --data-file=-
+
+# 2. The ledger token: one value, into Secret Manager and the GitHub environment
+#    `agent-ledger` (create the environment first, step 4).
+TOK=$(openssl rand -hex 32 | tr -d '\r\n')
+printf %s "$TOK" | gcloud secrets versions add AGENT_LEDGER_TOKEN --project "$P" --data-file=-
+printf %s "$TOK" | gh secret set AGENT_LEDGER_TOKEN --env agent-ledger --repo ElvisOkereke/ClipLite
+unset TOK
+
+# 3. The GitHub App (docs/agent-loop.md, "Owner steps"). The owner leaves
+#    github-app.txt (GITHUB_APP_ID=..., GITHUB_APP_INSTALLATION_ID=...) and
+#    github-app.pem in C:\tmp\cliplite-secrets; import them, then delete them.
+D=/c/tmp/cliplite-secrets
+for K in GITHUB_APP_ID GITHUB_APP_INSTALLATION_ID; do
+  grep "^$K=" "$D/github-app.txt" | cut -d= -f2- | tr -d '\r\n' \
+    | gcloud secrets versions add "$K" --project "$P" --data-file=-
+done
+tr -d '\r' < "$D/github-app.pem" | gcloud secrets versions add GITHUB_APP_PRIVATE_KEY --project "$P" --data-file=-
+rm -f "$D/github-app.txt" "$D/github-app.pem"
+
+# 4. GitHub environments, main only. `agent` holds no secrets; `agent-ledger`
+#    holds the ledger token. DIAG_API_URL is a repository variable, so preflight,
+#    the agent job and publish all read it (the workflow has no fallback URL).
+for E in agent agent-ledger; do
+  gh api -X PUT "repos/ElvisOkereke/ClipLite/environments/$E" --input - <<JSON
+{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}
+JSON
+  gh api -X POST "repos/ElvisOkereke/ClipLite/environments/$E/deployment-branch-policies" \
+    -f name=main -f type=branch   # an error saying main already exists is fine
+done
+gh variable set DIAG_API_URL --repo ElvisOkereke/ClipLite --body "$URL"
+gh variable delete DIAG_API_URL --env agent --repo ElvisOkereke/ClipLite   # an earlier setup's copy; "not found" is fine
+# Remove what the old design left in `agent` (a "not found" is fine):
+for S in FUELIX_API_KEY AGENT_LEDGER_TOKEN AGENT_EVIDENCE_TOKEN; do
+  gh secret delete "$S" --env agent --repo ElvisOkereke/ClipLite
+done
+gh variable delete FUELIX_BASE_URL --env agent --repo ElvisOkereke/ClipLite
+
+# 5. Hourly triage job, shaped like diag-reap, at minute 47.
+gcloud scheduler jobs create http diag-triage --project "$P" --location "$R" \
+  --schedule "47 * * * *" --time-zone UTC --http-method POST \
+  --uri "$URL/internal/triage" --attempt-deadline 120s \
+  --headers "Authorization=Bearer $(gcloud secrets versions access latest --secret REAPER_TOKEN --project "$P" | tr -d '\r\n')"
+# After a real deploy: gcloud scheduler jobs run diag-triage --location "$R" --project "$P"
+
+# 6. Labels (--force updates one that exists).
+for L in agent:fix agent:upkeep agent:design agent:build agent:opus agent:running agent:done \
+         agent:blocked agent:over-budget needs-hardware-check from-diagnostics bug; do
+  gh label create "$L" --repo ElvisOkereke/ClipLite --force
+done
+
+# 7. CodeQL default setup.
+gh api -X PATCH repos/ElvisOkereke/ClipLite/code-scanning/default-setup -f state=configured
+```
+
+Order: do steps 1-3 before applying with `agent_loop_enabled=true` (a revision cannot start while a mounted secret has no version). The server also refuses to start with only some of `GITHUB_APP_*` set, so give all three a value. Don't deploy (apply or `gcloud run deploy`) while an agent run is in flight: see `docs/agent-loop.md`, Known limits. How the loop works and how to use it: [`docs/agent-loop.md`](../../docs/agent-loop.md).
 
 ## The kill switch
 

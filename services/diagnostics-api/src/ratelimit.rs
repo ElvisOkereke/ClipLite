@@ -20,6 +20,12 @@ pub const PER_IP_CREATES_PER_HOUR: u32 = 6;
 /// `POST /internal/reap` calls per client IP per hour.
 pub const REAP_PER_IP_PER_HOUR: u32 = 10;
 
+/// `POST /internal/triage` calls per client IP per hour.
+pub const TRIAGE_PER_IP_PER_HOUR: u32 = 10;
+
+/// `/api/agent/*` calls per client IP per hour (all agent routes share it).
+pub const AGENT_PER_IP_PER_HOUR: u32 = 30;
+
 /// The per-IP limiter key: an IPv4 address, or the /64 of an IPv6 address (one
 /// subscriber usually gets a whole /64). IPv4-mapped IPv6 counts as IPv4.
 pub fn ip_key(ip: IpAddr) -> String {
@@ -143,6 +149,10 @@ pub struct RateLimiter {
     pub global_create: TokenBuckets<()>,
     /// `POST /internal/reap` per client IP, separate from `per_ip`.
     pub per_ip_reap: TokenBuckets<String>,
+    /// `POST /internal/triage` per client IP, separate from `per_ip`.
+    pub per_ip_triage: TokenBuckets<String>,
+    /// All `/api/agent/*` routes per client IP, separate from `per_ip`.
+    pub per_ip_agent: TokenBuckets<String>,
 }
 
 impl RateLimiter {
@@ -182,6 +192,8 @@ impl RateLimiter {
             per_ip_create: TokenBuckets::new(per_ip_creates_per_hour),
             global_create: TokenBuckets::new(global_creates_per_hour),
             per_ip_reap: TokenBuckets::new(reap_per_ip_per_hour),
+            per_ip_triage: TokenBuckets::new(TRIAGE_PER_IP_PER_HOUR),
+            per_ip_agent: TokenBuckets::new(AGENT_PER_IP_PER_HOUR),
         }
     }
 
@@ -192,6 +204,8 @@ impl RateLimiter {
         self.per_ip_create.prune(now);
         self.global_create.prune(now);
         self.per_ip_reap.prune(now);
+        self.per_ip_triage.prune(now);
+        self.per_ip_agent.prune(now);
     }
 }
 

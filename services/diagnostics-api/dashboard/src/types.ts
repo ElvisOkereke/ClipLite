@@ -2,7 +2,7 @@
 import type { HealthSample } from "./lib/chart";
 import type { LogLine } from "./lib/logs";
 
-export const STATUSES = ["new", "investigating", "known", "fixed"] as const;
+export const STATUSES = ["new", "investigating", "known", "fixed", "regressed"] as const;
 export type Status = (typeof STATUSES)[number];
 
 export interface Me {
@@ -127,4 +127,30 @@ export interface LogPage {
   /** The page stopped early at the server's byte budget. */
   truncated: boolean;
   lines: LogLine[];
+}
+
+export interface AgentRun {
+  id: number;
+  issue_number: number;
+  label: string;
+  model: string;
+  started_at: string;
+  finished_at: string | null;
+  est_usd: number | null;
+  outcome: string | null;
+  pr_url: string | null;
+  llm_requests: number;
+  cap_usd: number | null;
+  /** Budget is still reserved: the run has not settled. */
+  in_flight: boolean;
+}
+
+export interface AgentRuns {
+  /** UTC month, `YYYY-MM`. */
+  month: string;
+  /** Month-to-date settled plus reserved spend. */
+  spent_usd: number;
+  cap_usd: number;
+  github_repo: string;
+  runs: AgentRun[];
 }

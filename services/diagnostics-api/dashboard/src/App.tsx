@@ -6,6 +6,7 @@ import Login from "./views/Login";
 import Groups from "./views/Groups";
 import GroupDetail from "./views/GroupDetail";
 import ReportDetail from "./views/ReportDetail";
+import Agent from "./views/Agent";
 
 export default function App() {
   const { path, search } = useLocation();
@@ -16,6 +17,7 @@ export default function App() {
       {route.name === "groups" && <Groups />}
       {route.name === "group" && <GroupDetail key={route.id} id={route.id} />}
       {route.name === "report" && <ReportDetail key={route.id} id={route.id} />}
+      {route.name === "agent" && <Agent />}
       {route.name === "notFound" && (
         <div className="empty">
           Nothing here. <Link href="/">Back to groups</Link>
@@ -45,6 +47,7 @@ function Shell({ children }: { children: ReactNode }) {
         </Link>
         <nav className="nav">
           <Link href="/">Groups</Link>
+          <Link href="/agent">Agent</Link>
         </nav>
         <span className="spacer" />
         {me && <span className="who mono">@{me.login}</span>}

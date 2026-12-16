@@ -3,11 +3,15 @@ import type { Settings } from "./types";
 /** The privacy notice (docs/privacy.md). */
 export const PRIVACY_URL = "https://github.com/ElvisOkereke/ClipLite/blob/main/docs/privacy.md";
 
-/** Show the one-time consent screen? Only once the real settings loaded, only
- *  when this build can send reports (`available`; null = not known yet), and
- *  only when the user never answered (a missing field counts as never asked). */
+/** Show the consent screen? Only once the real settings loaded, only when
+ *  this build can send reports (`available`; null = not known yet), and only
+ *  when the user never answered (a missing field counts as never asked) or
+ *  said yes under an older policy version (`consent_version_ok === false`).
+ *  A "Not now" is left alone. */
 export function consentNeeded(settings: Settings, loaded: boolean, available: boolean | null): boolean {
-  return loaded && available === true && (settings.diagnostics_consent ?? null) === null;
+  if (!loaded || available !== true) return false;
+  const consent = settings.diagnostics_consent ?? null;
+  return consent === null || (consent === true && settings.consent_version_ok === false);
 }
 
 /** Shown in Settings → Diagnostics when this build has no diagnostics server. */

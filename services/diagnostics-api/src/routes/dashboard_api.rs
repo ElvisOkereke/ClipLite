@@ -22,7 +22,7 @@ use crate::error::{AppError, AppResult};
 use crate::{logs, AppState, MAX_BUNDLE_BYTES};
 
 /// Triage states a group can be in.
-pub const STATUSES: [&str; 4] = ["new", "investigating", "known", "fixed"];
+pub const STATUSES: [&str; 5] = ["new", "investigating", "known", "fixed", "regressed"];
 pub const TREND_DAYS: usize = 14;
 const MAX_GROUPS: i64 = 500;
 const MAX_GROUP_REPORTS: i64 = 200;
@@ -50,10 +50,10 @@ pub struct GroupSummary {
     pub trend: Vec<i64>,
 }
 
-const GROUP_COLS: &str =
+pub(crate) const GROUP_COLS: &str =
     "id, title, status, note, issue_url, fixed_in, first_seen, last_seen, report_count, install_count";
 
-fn group_row(r: &sqlx::postgres::PgRow) -> GroupSummary {
+pub(crate) fn group_row(r: &sqlx::postgres::PgRow) -> GroupSummary {
     GroupSummary {
         id: r.get("id"),
         title: r.get("title"),
@@ -311,7 +311,7 @@ fn validate_patch(p: &GroupPatch) -> AppResult<()> {
     let bad = |m: &str| Err(AppError::bad_request("invalid_request", m));
     if let Some(s) = &p.status {
         if !STATUSES.contains(&s.as_str()) {
-            return bad("status must be one of new, investigating, known, fixed");
+            return bad("status must be one of new, investigating, known, fixed, regressed");
         }
     }
     if let (_, Some(n)) = p.note.parts() {
@@ -473,6 +473,57 @@ pub async fn report_logs(
     .await
     .map_err(|e| AppError::internal("read bundle", e))??;
     Ok(Json(page))
+}
+
+const AGENT_RUNS_LIMIT: i64 = 50;
+
+/// `GET /api/agent-runs`: month-to-date agent spend against the cap, and the newest runs.
+/// Spend counts finished cost plus still-reserved budget, like the admission check. Token
+/// hashes and evidence columns are never selected. `in_flight` can be true for a run from
+/// an earlier month, which the month sum (filtered on `started_at`) excludes, as admission does.
+pub async fn agent_runs(_s: Session, State(state): State<AppState>) -> AppResult<Json<Value>> {
+    let month = sqlx::query(
+        "SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM') AS month,
+                COALESCE(SUM(COALESCE(est_usd, 0) + reserved_usd), 0)::float8 AS spent
+         FROM agent_runs
+         WHERE started_at >= date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'",
+    )
+    .fetch_one(&state.db)
+    .await?;
+    let rows = sqlx::query(
+        "SELECT id, issue_number, label, model, started_at, finished_at, est_usd::float8 AS est_usd,
+                outcome, pr_url, llm_requests, cap_usd::float8 AS cap_usd, (reserved_usd > 0) AS in_flight
+         FROM agent_runs ORDER BY started_at DESC, id DESC LIMIT $1",
+    )
+    .bind(AGENT_RUNS_LIMIT)
+    .fetch_all(&state.db)
+    .await?;
+    let runs: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.get::<i64, _>("id"),
+                "issue_number": r.get::<i32, _>("issue_number"),
+                "label": r.get::<String, _>("label"),
+                "model": r.get::<String, _>("model"),
+                "started_at": r.get::<DateTime<Utc>, _>("started_at"),
+                "finished_at": r.get::<Option<DateTime<Utc>>, _>("finished_at"),
+                "est_usd": r.get::<Option<f64>, _>("est_usd"),
+                "outcome": r.get::<Option<String>, _>("outcome"),
+                "pr_url": r.get::<Option<String>, _>("pr_url"),
+                "llm_requests": r.get::<i32, _>("llm_requests"),
+                "cap_usd": r.get::<Option<f64>, _>("cap_usd"),
+                "in_flight": r.get::<bool, _>("in_flight"),
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({
+        "month": month.get::<String, _>("month"),
+        "spent_usd": month.get::<f64, _>("spent"),
+        "cap_usd": state.agent_monthly_cap_usd,
+        "github_repo": state.github_repo,
+        "runs": runs,
+    })))
 }
 
 #[cfg(test)]

@@ -21,6 +21,7 @@ use crate::error::{AppError, AppResult};
 use crate::grouping::{
     clear_empty_titles, is_valid_fingerprint, refresh_counts, server_fingerprint, title, upsert_group,
 };
+use crate::regress::reopen_if_regressed;
 use crate::{bundle, AppState, MAX_BUNDLE_BYTES, MAX_MANIFEST_BYTES, UPLOAD_URL_EXPIRY};
 
 /// Create body: the manifest plus a little room for the other two fields.
@@ -158,8 +159,8 @@ pub async fn create_report(
     let group_id = upsert_group(&mut tx, fp_version, &fingerprint, &title(&title_inputs)).await?;
     sqlx::query(
         "INSERT INTO reports (id, install_id, group_id, app_version, git_sha, trigger, manifest, object_key,
-                              bundle_bytes, server_redacted)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                              bundle_bytes, server_redacted, consent_version)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(report_id)
     .bind(install_id)
@@ -171,6 +172,8 @@ pub async fn create_report(
     .bind(&key)
     .bind(req.bundle_bytes as i64)
     .bind(manifest_redactions > 0)
+    // Out of range means unknown, like an old client: NULL, never a huge consented version.
+    .bind(m.consent_version.and_then(|v| i32::try_from(v).ok()))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -292,11 +295,11 @@ pub async fn complete_report(
         .await
         .map_err(|e| AppError::internal("PUT bundle", format!("{e:#}")))?;
     let new_state = if cleaned.redactions > 0 { "redacted" } else { "complete" };
-    let group_id: i64 = sqlx::query_scalar(
+    let (group_id, app_version): (i64, String) = sqlx::query_as(
         "UPDATE reports SET state = $2, server_redacted = server_redacted OR $3, object_key = $4,
                 completed_at = now()
          WHERE id = $1
-         RETURNING group_id",
+         RETURNING group_id, app_version",
     )
     .bind(report_id)
     .bind(new_state)
@@ -304,6 +307,11 @@ pub async fn complete_report(
     .bind(&final_key)
     .fetch_one(&mut *tx)
     .await?;
+    // Only a verified, clean report is evidence of a regression (not a pending or
+    // redacted one).
+    if new_state == "complete" {
+        reopen_if_regressed(&mut tx, group_id, &app_version).await?;
+    }
     refresh_counts(&mut tx, group_id).await?;
     // If the commit fails, the bundle under `final_key` has no completed row and the
     // reaper removes it.
@@ -372,6 +380,7 @@ pub async fn seen_again(
     .execute(&mut *tx)
     .await?;
     for g in groups {
+        reopen_if_regressed(&mut tx, g, &req.app_version).await?;
         refresh_counts(&mut tx, g).await?;
     }
     tx.commit().await?;
@@ -423,6 +432,15 @@ pub async fn delete_install(
     }
     // A title built from this install's error text does not outlive its reports.
     clear_empty_titles(&mut tx, &groups).await?;
+    // Nor do agent evidence snapshots holding its reports. 'cleared' (not 'none') makes a
+    // run in progress fail closed instead of looking as if it had no evidence.
+    sqlx::query(
+        "UPDATE agent_runs SET evidence_snapshot = NULL, evidence_install_ids = NULL, evidence_state = 'cleared'
+         WHERE $1 = ANY(evidence_install_ids)",
+    )
+    .bind(install_id)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
 
     // Objects after the commit: anything a racing request writes later has no row and is
