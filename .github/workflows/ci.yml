@@ -35,7 +35,7 @@ jobs:
 
       # tauri-build bundles apps/desktop/src-tauri/bin/* (FFmpeg is not in git):
       # fetch the pinned, checksum-verified build; cache it by the script's hash.
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: apps/desktop/src-tauri/bin
           key: ffmpeg-${{ hashFiles('scripts/fetch-ffmpeg.ps1') }}
