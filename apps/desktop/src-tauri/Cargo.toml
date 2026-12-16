@@ -30,7 +30,7 @@ rusqlite         = { version = "0.31", features = ["bundled"] }
 tokio            = { version = "1", features = ["full"] }
 anyhow           = "1"
 chrono           = { version = "0.4", features = ["serde"] }
-dirs             = "5"
+dirs             = "6"
 which            = "6"
 regex            = "1"
 log              = "0.4"
