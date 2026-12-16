@@ -584,7 +584,7 @@ dependencies = [
  "cliplite-core",
  "cliplite-diag",
  "dirs 5.0.1",
- "getrandom 0.3.4",
+ "getrandom 0.4.2",
  "hex",
  "log",
  "regex",
