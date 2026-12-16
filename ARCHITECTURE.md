@@ -529,7 +529,7 @@ cargo build --release --bin cliplite-recorder
 
 ## 15. Automatic Diagnostics
 
-**Status:** built and tested; **deployed: no** (pending the owner checklist in [docs/diagnostics-setup.md](docs/diagnostics-setup.md)). Design: [`docs/superpowers/specs/2026-12-09-auto-diagnostics-design.md`](docs/superpowers/specs/2026-12-09-auto-diagnostics-design.md).
+**Status:** built, tested and **deployed** on Cloud Run (setup in [docs/diagnostics-setup.md](docs/diagnostics-setup.md)); only builds compiled with `CLIPLITE_DIAG_URL` send reports. Design: [`docs/superpowers/specs/2026-12-09-auto-diagnostics-design.md`](docs/superpowers/specs/2026-12-09-auto-diagnostics-design.md).
 
 ```
 recorder health samples (1 Hz ring)        crates/cliplite-recorder, cliplite-core

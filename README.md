@@ -11,22 +11,27 @@ ClipLite records your screen and keeps a rolling replay buffer, so you can save 
 
 The project is being rebuilt in public. The roadmap turns it into an **AI highlight engine that runs entirely on your PC**: it finds the moments for you, makes your clip library searchable by what was said and shown, and cuts Shorts automatically. Every step is measured by a hardware-in-the-loop test rig.
 
-> **Status (Dec 2026):** Phase 1 · WS0 (foundation, observability and test kit) is complete and under review in [PR #2](https://github.com/ElvisOkereke/ClipLite/pull/2). WS1 (hotkeys) and the library-first UI redesign are built on branches and awaiting hardware and manual verification; capture-in-fullscreen is next. See the [roadmap](docs/ROADMAP.md).
+> **Status (Dec 2026):** Phase 1 · WS0 (foundation, observability and test kit) is done. The WS2 ring-buffer replay engine, the WS1 hotkey rewrite, the library-first UI and in-game pop-ups are merged to `main` and tested in CI, but the hardware matrix has not been re-run on them yet. The automatic diagnostics backend is live on Google Cloud Run, and the label-gated agent loop is merged and waiting for its first run. Next: hardware verification and the published before/after benchmarks. See the [roadmap](docs/ROADMAP.md).
+
+![ClipLite's library window: replay buffer status and Save clip in the top bar, clips grouped by day with source-app filters, and a detail panel with the player, trim handles and clip actions](docs/images/library.webp)
 
 ---
 
 ## What it does today
 
-- **Instant replay:** a background buffer of 1–5 minutes, saved with a global hotkey.
-- **Recording:** start, stop, pause and resume, with system audio loopback and a microphone mixed natively through WASAPI.
+- **Instant replay:** a background buffer of 1–5 minutes, saved with a global hotkey. One capture runs all the time into an in-memory ring capped by seconds and bytes (512 MB by default), and a save snapshots the ring, so the buffer keeps recording through it with no gap. Optionally the saved part is dropped so the next clip doesn't overlap.
+- **Self-healing capture:** a supervisor restarts FFmpeg with backoff if it exits, and a stall watchdog restarts capture when video stops (for example after a game takes the display).
+- **Recording:** start, stop, pause and resume, sharing the replay buffer's capture instead of starting a second one, with system audio loopback and a microphone mixed natively through WASAPI.
 - **Hardware encoding:** automatic NVENC / AMF / QSV detection with a libx264 fallback, and screen capture through DXGI Desktop Duplication.
 - **Library-first window:** a clip library with a sidebar (all, replays, recordings, favorites, source app, folder), search, sort, and clips grouped by day, with a slim top bar for capture status and settings in a side panel.
 - **Clip actions:** rename (renames the file too), favorites, delete to the Recycle Bin or from the library only, reveal in Explorer, copy the file to the clipboard, and the source app recorded per clip.
 - **Previews and trimming:** hover previews, thumbnails, tags, and a trim/export panel (lossless MP4 stream copy, WebM, GIF).
-- **Global hotkeys and tray mode:** configurable keybinds; the app runs from the system tray.
+- **Global hotkeys and tray mode:** any chord, including mouse buttons and modifier-only combinations, handled in Rust; the app runs from the system tray.
+- **In-game pop-ups:** a click-through overlay, excluded from capture, that confirms saved clips and shows a REC timer.
+- **Opt-in diagnostics:** with consent, scrubbed health and crash reports (no names, video or audio) go to a triage backend.
 
 **Known issues** (measured, and scheduled in the roadmap):
-- Capture can stop when a game switches to exclusive fullscreen.
+- Capture can stop when a game switches to exclusive fullscreen. The WS2 watchdog now restarts capture after `DXGI_ERROR_ACCESS_LOST`, but that restart has **not yet been verified** on hardware.
 - Hotkeys didn't reach ClipLite while a game running as administrator had focus (1/60). The WS1 rewrite adds a second delivery path and an in-app notice, but it is **not yet verified** on hardware.
 
 Both are documented with evidence in the [baseline report](docs/benchmarks/raw/baseline/README.md).
@@ -60,7 +65,9 @@ flowchart LR
   | `apps/desktop` | Tauri app (React UI and Rust commands) |
   | `crates/cliplite-core` | IPC protocol, FFmpeg command builder and discovery, WASAPI, paths, telemetry (no Tauri dependency) |
   | `crates/cliplite-recorder` | The standalone capture process |
+  | `crates/cliplite-diag` | Diagnostics report schema, scrubber and fingerprint, shared with the backend (no Windows dependency) |
   | `tools/testkit` | Hardware-in-the-loop test kit |
+  | `services/diagnostics-api` | Axum ingestion API and owner triage dashboard, on Google Cloud Run (its own workspace) |
 
 - **Observability:** structured JSON logs (`tracing`) in both processes, with a correlation id that follows each action from hotkey → UI → IPC → recorder → FFmpeg → saved clip. The recorder also forwards FFmpeg's own diagnostics into its log.
 
@@ -94,7 +101,7 @@ All numbers are from the [baseline report](docs/benchmarks/raw/baseline/README.m
 ### Build and release hygiene
 
 - **Characterization tests** pinned behaviour before the big refactor: 26 FFmpeg command snapshots, golden IPC wire-format tests and hotkey parsing.
-- **385 automated tests** (287 Rust, 98 frontend), all passing; CI on Windows builds with zero warnings allowed.
+- **About 910 automated tests**: 408 Rust and 108 frontend tests in the app workspace, plus 354 Rust tests (many against a real Postgres) and 41 dashboard tests in the diagnostics service; CI on Windows builds with zero warnings allowed, plus cargo-deny and Dependabot.
 - **Pinned FFmpeg:** a checksum-verified build is downloaded rather than committed. The newest builds need NVIDIA driver 610 or later, which is documented in the fetch script.
 - **Installer:** the release build packages the app, the recorder and FFmpeg.
 
@@ -102,10 +109,11 @@ All numbers are from the [baseline report](docs/benchmarks/raw/baseline/README.m
 
 | Phase | Focus | Status |
 |---|---|---|
-| **1 · Foundation** | Workspace, telemetry, test rig, baseline (WS0) · in-game hotkeys (WS1) · crash-resilient ring-buffer replay with one shared capture (WS2) · encoder fallback and driver-aware diagnostics (WS3) · published benchmarks (WS4) · docs and CI (WS5) | WS0 ✅ · WS1–WS6 planned |
-| **2 · Local AI search** | On-device transcription, auto-titles and tags, meaning-based search over clips ("the moment Jake rage-quit") | Planned |
+| **1 · Foundation** | Workspace, telemetry, test rig, baseline (WS0) · in-game hotkeys (WS1) · crash-resilient ring-buffer replay with one shared capture (WS2) · encoder fallback and driver-aware diagnostics (WS3) · published benchmarks (WS4) · docs and CI (WS5) | WS0 ✅ · WS1, WS2 built, hardware checks pending · WS3–WS6 planned |
+| **2 · Local AI search** | On-device transcription, auto-titles and tags, meaning-based search over clips ("the moment Jake rage-quit") | Library UI and in-game pop-ups built · AI planned |
 | **3 · Live highlights + MLOps** | Real-time highlight detection during play; labelled eval set, model registry, quantized ONNX models, CI gates on accuracy and performance | Planned |
-| **4 · Cloud** | Share links that play inside Discord; shared group library (Rust/Axum on Google Cloud Run, Cloud Storage, Postgres on Neon, Terraform). The diagnostics backend on this stack is built, not deployed | Planned |
+| **4 · Cloud** | Share links that play inside Discord; shared group library (Rust/Axum on Google Cloud Run, Cloud Storage, Postgres on Neon, Terraform). The diagnostics backend on this stack is live | Sharing planned |
+| **Agent loop** | Label-gated Claude Code runs that turn triaged issues into draft PRs, capped at $50 a month by a metered proxy | Merged, first run pending |
 | **5 · Shorts + launch** | Auto 9:16 Shorts with captions and montages; signed installer, auto-update, landing page | Planned |
 
 Details, goals and design decisions: [docs/ROADMAP.md](docs/ROADMAP.md) and the [Phase 1 design](docs/superpowers/specs/2026-11-11-phase1-foundation-design.md).
@@ -168,23 +176,28 @@ Use this section to describe the project accurately. Everything under **Built an
 - **Root-caused and fixed a 21 s save stall**, now under 1 s (about 30× faster), caused by an undrained FFmpeg stderr pipe. Evidence: `docs/benchmarks/raw/baseline/README.md`, `docs/benchmarks/raw/phase1-ws0-checks/`.
 - **Diagnosed the "hotkeys/capture fail in fullscreen" reports** as two separate causes, each with evidence: UIPI blocking the keyboard hook for elevated games (1/60 vs 60/60), and `DXGI_ERROR_ACCESS_LOST` ending capture in exclusive fullscreen. These are diagnosed, not yet fixed in a verified way.
 - **Benchmarked performance cost:** −2.5 % average fps / −8.6 % 1%-low fps, about 650 MB, about 1 % CPU core, flat memory over 2 h.
-- **Build and release:** CI on Windows with zero warnings, 385 tests (287 Rust, 98 frontend), pinned and checksum-verified FFmpeg (including a driver-compatibility analysis), and an installer that bundles the recorder.
+- **Build and release:** CI on Windows with zero warnings, about 910 tests (app and diagnostics service), pinned and checksum-verified FFmpeg (including a driver-compatibility analysis), and an installer that bundles the recorder.
 
-**Built, hardware verification pending**
-- **WS1 hotkeys rewrite** (branch `phase1/ws1`): hooks plus `RegisterHotKey` on one Rust input thread (registrations are exclusive, so they're held only while an elevated app or ClipLite itself is focused), Rust-side action dispatch, capture of any chord (mouse, modifier-only) through the hook, conflict warnings, and an elevated-foreground banner. Unit-tested, but the 20/20 hardware matrix, the elevated matrix and a real-game check have not been run, so do not claim the hotkey problem is fixed. Evidence and open items: `docs/adr/0003-hotkeys.md`.
+**Built and merged, hardware verification pending**
+- **WS2 replay engine** (PR #6, hardening in PR #8): one always-on FFmpeg capture writing MPEG-TS, cut into keyframe-aligned chunks in a ring capped by seconds and bytes; saves snapshot and remux the ring without stopping it; recording is a second consumer of the same capture; a supervisor restarts FFmpeg with backoff, and a stall watchdog restarts capture when video stops while FFmpeg stays alive. Covered by unit and headless engine integration tests (including one that reproduces "video stops, process stays alive"). A real `ACCESS_LOST` restart on hardware, the capture-source spike (ADR 0001) and the full HIL suite for after-numbers have not been run.
 
-- **Library-first UI redesign** (branch `phase2/ui-redesign`): a top bar for capture, a library with sidebar filters, day-grouped clip grid and hover previews, a detail panel with the player, rename, tags and trim/export, per-clip source app, favorites, Recycle Bin delete, reveal in Explorer, copy file, and a settings side panel. Unit-tested (library helpers, file naming and collision rules, schema migration, settings diffing), and design-reviewed against the spec in `docs/superpowers/specs/2026-12-06-library-first-ui-design.md`. The owner's manual check of the UI has not been run, so do not describe it as verified in use.
+- **WS1 hotkeys rewrite** (PR #7): hooks plus `RegisterHotKey` on one Rust input thread (registrations are exclusive, so they're held only while an elevated app or ClipLite itself is focused), Rust-side action dispatch, capture of any chord (mouse, modifier-only) through the hook, conflict warnings, and an elevated-foreground banner. Unit-tested, but the 20/20 hardware matrix, the elevated matrix and a real-game check have not been run, so do not claim the hotkey problem is fixed. Evidence and open items: `docs/adr/0003-hotkeys.md`.
 
-- **In-game pop-ups** (branch `phase2/overlay`): a capture-excluded, never-focused, click-through overlay window driven from Rust (seq-acked hide) that shows clip, recording and buffer notices and a REC timer, with an optional sound cue. Unit-tested (placement, notice buffering, seq-ack hide, recording clock, notice policy). Hardware checks pending: transparency under `--disable-gpu-compositing`, no focus steal over borderless games, and absence from `ddagrab` and `gfxcapture` clips. Games in exclusive fullscreen cannot show it (the optional sound cue still plays). Do not describe it as verified in use.
+- **Library-first UI redesign** (PR #9): a top bar for capture, a library with sidebar filters, day-grouped clip grid and hover previews, a detail panel with the player, rename, tags and trim/export, per-clip source app, favorites, Recycle Bin delete, reveal in Explorer, copy file, and a settings side panel. Unit-tested (library helpers, file naming and collision rules, schema migration, settings diffing), and design-reviewed against the spec in `docs/superpowers/specs/2026-12-06-library-first-ui-design.md`. The owner's manual check of the UI has not been run, so do not describe it as verified in use.
 
-**Built and tested, not deployed**
-- **Automatic diagnostics pipeline**: the desktop app watches recorder health (fps, stalls, restarts, crashes, save failures), and with consent builds a scrubbed report bundle (no user name, machine name or device names; no video, screenshots or audio), queues it offline and uploads it through presigned URLs to an Axum API, which re-redacts, groups by fingerprint and stores bundles in Google Cloud Storage and metadata in Postgres (Neon). An owner-only React dashboard (GitHub OAuth allowlist) triages the groups. Terraform manages the Google Cloud side (Cloud Run, bucket, Secret Manager, keyless deploys, a $5 budget with a kill switch), and CI tests the service, validates the Terraform and deploys to Cloud Run. **Deployed: no.** The project, secrets and first deploy wait on `docs/diagnostics-setup.md`; whether Cloud Storage enforces the signed upload content-length is a post-deploy check. Evidence: `services/diagnostics-api/`, `crates/cliplite-diag/`, `apps/desktop/src-tauri/src/diagnostics/`, `infra/terraform/`, the design specs in `docs/superpowers/specs/2026-12-09-auto-diagnostics-design.md` and `docs/superpowers/specs/2026-12-10-diagnostics-on-gcp-design.md`. Do not describe it as running in production.
+- **In-game pop-ups** (PR #10): a capture-excluded, never-focused, click-through overlay window driven from Rust (seq-acked hide) that shows clip, recording and buffer notices and a REC timer, with an optional sound cue. Unit-tested (placement, notice buffering, seq-ack hide, recording clock, notice policy). Hardware checks pending: transparency under `--disable-gpu-compositing`, no focus steal over borderless games, and absence from `ddagrab` and `gfxcapture` clips. Games in exclusive fullscreen cannot show it (the optional sound cue still plays). Do not describe it as verified in use.
+
+**Built and deployed**
+- **Automatic diagnostics pipeline**: the desktop app watches recorder health (fps, stalls, restarts, crashes, save failures), and with consent builds a scrubbed report bundle (no user name, machine name or device names; no video, screenshots or audio), queues it offline and uploads it through presigned URLs to an Axum API, which re-redacts, groups by fingerprint and stores bundles in Google Cloud Storage and metadata in Postgres (Neon). An owner-only React dashboard (GitHub OAuth allowlist) triages the groups. Terraform manages the Google Cloud side (Cloud Run, bucket, Secret Manager, keyless deploys, a $5 budget with a kill switch), and CI tests the service, validates the Terraform and deploys to Cloud Run. **Deployed: yes**, on Cloud Run (CI deploys from `main`). There is no release workflow yet, so only local builds compiled with `CLIPLITE_DIAG_URL` send reports; whether Cloud Storage enforces the signed upload content-length is a post-deploy check. Evidence: `services/diagnostics-api/`, `crates/cliplite-diag/`, `apps/desktop/src-tauri/src/diagnostics/`, `infra/terraform/`, the design specs in `docs/superpowers/specs/2026-12-09-auto-diagnostics-design.md` and `docs/superpowers/specs/2026-12-10-diagnostics-on-gcp-design.md`. Do not describe it as having real users yet.
+
+**Built and merged, not yet run**
+- **Agent loop** (PR #16): an owner-applied `agent:*` label on an issue starts a headless Claude Code run that ends in a draft PR (the agent never merges). Triage opens public, non-identifying issues from diagnostics groups through a GitHub App. Spend is capped per run and at $50 a month by a metered model proxy on the diagnostics API, and the runner holds no secrets. Evidence: `.github/workflows/agent.yml`, `docs/agent-loop.md`, ARCHITECTURE.md §16. No run has happened yet.
 
 **Planned (do not describe as built)**
 - AI or ML features of any kind (transcription, search, highlight detection), the model registry, eval sets, and quantization.
-- Cloud sharing (share links, the shared library). The diagnostics backend above is built but not deployed; it is not the sharing backend.
+- Cloud sharing (share links, the shared library). The diagnostics backend above is live, but it is not the sharing backend.
 - Shorts and montage generation, code signing, auto-update.
-- The fixes for the fullscreen issues above (WS1–WS3).
+- Verified fixes for the fullscreen issues above (WS1 and WS2 are built but unverified on hardware), encoder fallback (WS3) and the published before/after benchmarks (WS4).
 
 Skills demonstrated so far: systems programming in Rust on Windows (Win32, DXGI/D3D11, Job Objects, named pipes, low-level keyboard hooks, UIPI), desktop app architecture (Tauri), media pipelines (FFmpeg, NVENC, WASAPI), test infrastructure and hardware-in-the-loop testing, performance benchmarking and statistics, observability, CI/CD, and root-cause debugging.
 

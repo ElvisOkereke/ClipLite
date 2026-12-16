@@ -2,7 +2,7 @@
 
 The diagnostics pipeline (desktop reports, the ingestion API, the triage dashboard) is built and tested. This page says how it is deployed on Google Cloud and who does what. The exact commands live in [`infra/terraform/README.md`](../infra/terraform/README.md); they are not repeated here.
 
-Until the steps below are done, **nothing is deployed**.
+**Status:** deployed. The service runs on Cloud Run and CI deploys it from `main`. The steps below are kept for rebuilding the project from scratch.
 
 ## What runs where
 
