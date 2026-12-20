@@ -134,6 +134,7 @@ Tests:
 
 ```powershell
 cargo test --workspace                       # unit, snapshot and integration tests
+$env:CLIPLITE_KEEP_TEST_DIRS = "1"           # optional: keep a failing test's temp folder (tests clean up otherwise)
 target\debug\hil.exe self-test               # clip validator against real FFmpeg
 target\release\hil.exe matrix --app <path\to\cliplite.exe> --out <new folder>   # takes over the screen
 ```

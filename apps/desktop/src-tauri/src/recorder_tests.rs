@@ -82,8 +82,7 @@ fn find_in_ancestors(start: &std::path::Path, name: &str) -> Option<std::path::P
 
 #[test]
 fn find_in_ancestors_walks_up_to_the_binary() {
-    let root = std::env::temp_dir().join(format!("cliplite find exe {}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = cliplite_core::test_dir::TestDir::uncreated("cliplite find exe");
     let deep = root.join("a").join("b").join("c");
     std::fs::create_dir_all(&deep).unwrap();
     std::fs::write(deep.join("test.exe"), b"x").unwrap();
@@ -91,7 +90,6 @@ fn find_in_ancestors_walks_up_to_the_binary() {
     std::fs::write(root.join("a").join("cliplite-recorder.exe"), b"x").unwrap();
     assert_eq!(find_in_ancestors(&deep.join("test.exe"), "cliplite-recorder.exe"),
                Some(root.join("a").join("cliplite-recorder.exe")));
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// The recorder binary: the nearest ancestor of this test executable that
@@ -109,17 +107,22 @@ fn recorder_exe() -> std::path::PathBuf {
              (cargo test --workspace builds it)", exe.display(), target.display()))
 }
 
+/// A fresh `CLIPLITE_HOME` for one engine test, removed when the returned
+/// guard drops. `CLIPLITE_HOME` is process-wide, so the guard also holds a lock
+/// that keeps these tests from running at the same time.
 #[cfg(windows)]
-fn isolated_home() {
-    let home = std::env::temp_dir().join("cliplite engine client test");
-    std::fs::create_dir_all(&home).unwrap();
-    std::env::set_var("CLIPLITE_HOME", &home);
+fn isolated_home(name: &str) -> (std::sync::MutexGuard<'static, ()>, cliplite_core::test_dir::TestDir) {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = cliplite_core::test_dir::TestDir::new(&format!("cliplite engine client {name}"));
+    std::env::set_var("CLIPLITE_HOME", &*home);
+    (lock, home)
 }
 
 #[cfg(windows)]
 #[test]
 fn engine_client_matches_responses_by_cid() {
-    isolated_home();
+    let _home = isolated_home("cid");
     let unsolicited = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let u = unsolicited.clone();
     let client = std::sync::Arc::new(
@@ -148,7 +151,7 @@ fn engine_client_matches_responses_by_cid() {
 #[cfg(windows)]
 #[test]
 fn engine_client_reports_dead_recorder() {
-    isolated_home();
+    let _home = isolated_home("dead");
     let client = EngineClient::spawn(&recorder_exe(), |_| {}).expect("spawn recorder");
     client.kill_for_test();
     let t0 = std::time::Instant::now();

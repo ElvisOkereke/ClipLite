@@ -2,10 +2,8 @@ use super::*;
 use cliplite_diag::{AudioDevice, AudioKind, DisplayInfo, GpuInfo, GpuVendor, HealthSample, SystemInfo, TriggerKind};
 use std::io::Read;
 
-fn tmp_dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("cliplite report {tag} {}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    d
+fn tmp_dir(tag: &str) -> cliplite_core::test_dir::TestDir {
+    cliplite_core::test_dir::TestDir::uncreated(&format!("cliplite report {tag}"))
 }
 
 fn known() -> KnownSecrets {

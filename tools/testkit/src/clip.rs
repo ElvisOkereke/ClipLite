@@ -80,9 +80,15 @@ pub fn validate(ffprobe: &Path, ffmpeg: &Path, file: &Path) -> Result<ClipReport
 /// Generate a black clip and a test-pattern clip (paths contain a space) and
 /// check the validator classifies both correctly.
 pub fn self_test(ffmpeg_dir: &Path) -> Result<()> {
-    let (ffmpeg, ffprobe) = (ffmpeg_dir.join("ffmpeg.exe"), ffmpeg_dir.join("ffprobe.exe"));
-    let dir = std::env::temp_dir().join("clip lite validator test");
+    let dir = std::env::temp_dir().join(format!("clip lite validator test {}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
+    let result = self_test_in(ffmpeg_dir, &dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+fn self_test_in(ffmpeg_dir: &Path, dir: &Path) -> Result<()> {
+    let (ffmpeg, ffprobe) = (ffmpeg_dir.join("ffmpeg.exe"), ffmpeg_dir.join("ffprobe.exe"));
     for (name, src, want_black) in [("black clip.mp4", "color=black:s=320x240:d=3", true), ("test clip.mp4", "testsrc2=s=320x240:d=3", false)] {
         let f = dir.join(name);
         let st = no_window(&mut Command::new(&ffmpeg))

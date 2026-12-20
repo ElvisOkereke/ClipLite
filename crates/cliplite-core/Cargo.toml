@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# Test helpers (`test_dir`) for other crates' tests; enable from [dev-dependencies] only.
+test-util = []
+
 [dependencies]
 anyhow.workspace = true
 cliplite-diag.workspace = true

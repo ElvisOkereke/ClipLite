@@ -13,11 +13,8 @@ const BASE: &str = "https://diag.example";
 const T0: u64 = 1_800_000_000;
 const HOUR: u64 = 3600;
 
-fn tmp_root(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("cliplite queue {tag} {}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn tmp_root(tag: &str) -> cliplite_core::test_dir::TestDir {
+    cliplite_core::test_dir::TestDir::new(&format!("cliplite queue {tag}"))
 }
 
 type Responder = Box<dyn Fn(&HttpRequest) -> Result<HttpResponse, TransportError> + Send + Sync>;

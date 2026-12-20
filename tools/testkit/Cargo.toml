@@ -40,3 +40,6 @@ windows = { version = "0.58", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+cliplite-core = { workspace = true, features = ["test-util"] }

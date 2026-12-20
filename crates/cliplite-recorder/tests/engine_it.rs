@@ -69,7 +69,7 @@ struct Rec {
     stdin: ChildStdin,
     events: Receiver<Value>,
     unclaimed: Vec<Value>,
-    home: PathBuf,
+    home: cliplite_core::test_dir::TestDir,
     next_cid: u32,
 }
 
@@ -79,13 +79,9 @@ impl Rec {
     }
 
     fn spawn_with_env(name: &str, env: &[(&str, &str)]) -> Rec {
-        let home = std::env::temp_dir()
-            .join("cliplite engine it")
-            .join(format!("{name} {}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).unwrap();
+        let home = cliplite_core::test_dir::TestDir::new(&format!("cliplite engine it {name}"));
         let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_cliplite-recorder"))
-            .env("CLIPLITE_HOME", &home)
+            .env("CLIPLITE_HOME", &*home)
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -164,9 +160,8 @@ impl Drop for Rec {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        if !std::thread::panicking() {
-            let _ = std::fs::remove_dir_all(&self.home); // kept on failure for diagnosis
-        }
+        // `home` (a TestDir) is removed after this, once the recorder has exited;
+        // set CLIPLITE_KEEP_TEST_DIRS=1 to keep it when a test fails.
     }
 }
 
